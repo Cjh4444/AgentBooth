@@ -124,7 +124,7 @@ impl Panel {
         panel
     }
 
-    /// `None` when there is nothing acpx knows how to ask; the request is then cancelled.
+    /// `None` when there is nothing booth knows how to ask; the request is then cancelled.
     pub fn question(message: String, schema: &Json, reply: Reply<Answers>) -> Option<Self> {
         let fields = fields(schema);
         if fields.is_empty() {
@@ -270,7 +270,7 @@ impl Panel {
         }
     }
 
-    /// The turn was cancelled or acpx is closing.
+    /// The turn was cancelled or booth is closing.
     pub fn cancel(self) {
         match self.kind {
             Kind::Permission { reply, .. } => reply(None),

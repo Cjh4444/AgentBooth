@@ -126,7 +126,7 @@ pub struct App {
     pub switch: Option<Session>,
     /// The session the user must choose again, and since when.
     switch_armed: Option<(Session, Instant)>,
-    /// Whether the main loop should start acpx again in this window.
+    /// Whether the main loop should start booth again in this window.
     pub reload: bool,
     /// Something to say once the agent is ready, below what it replays.
     pub greeting: Option<String>,
@@ -305,7 +305,7 @@ impl App {
         }
         let from = std::mem::take(&mut self.news.ring).join(", ");
         self.transcript.push(Item::Notice(format!("✉ message from {from}")));
-        let wake = format!("New acpx message from {from}. Use the acpx read_messages tool.");
+        let wake = format!("New booth message from {from}. Use the booth read_messages tool.");
         self.send(ToAgent::Prompt(vec![wake.into()]));
         self.state = State::Working;
         self.own_turn = false;
@@ -490,7 +490,7 @@ impl App {
         }
     }
 
-    /// How to allow a request once, if it's for acpx's own messaging tools. The
+    /// How to allow a request once, if it's for booth's own messaging tools. The
     /// user already chose to let messages flow; the thread limit is the brake.
     fn own_tool(&self, r: &RequestPermissionRequest) -> Option<String> {
         self.bus.as_ref()?;
@@ -729,7 +729,7 @@ impl App {
         self.transcript.push(Item::Error(format!("Couldn't reload, so nothing was closed. {}", clean(why))));
     }
 
-    /// The arguments that start acpx again where this window is now. An agent has
+    /// The arguments that start booth again where this window is now. An agent has
     /// nothing to resume before the first prompt, so then only the name is kept.
     pub fn reload_args(&self, resumed: Option<&str>) -> Vec<String> {
         let spoken = self.transcript.items().any(|i| matches!(i, Item::User(_)));
@@ -757,7 +757,7 @@ impl App {
 
     pub fn resume_command(&self) -> Option<String> {
         let id = self.session.as_deref()?;
-        valid_id(id).then(|| format!("acpx {} --resume {id}", self.agent))
+        valid_id(id).then(|| format!("booth {} --resume {id}", self.agent))
     }
 
     // ---- From the user ----
@@ -1178,9 +1178,9 @@ impl App {
                 list.push((":name".into(), "Rename this agent".into()));
                 list.push((":continue".into(), "Let paused agent messages go on".into()));
             }
-            list.push((":reload".into(), "Start acpx and the agent again, in this session".into()));
+            list.push((":reload".into(), "Start booth and the agent again, in this session".into()));
             list.push((":help".into(), "Keys and commands".into()));
-            list.push((":quit".into(), "Close acpx".into()));
+            list.push((":quit".into(), "Close booth".into()));
             list
         };
         let all = match text.chars().next() {
@@ -1391,7 +1391,7 @@ impl App {
         }
         if self.composer.text.is_empty() {
             let hint = match self.queue.len() {
-                0 => format!("Message {}   / agent commands   : acpx commands", self.agent),
+                0 => format!("Message {}   / agent commands   : booth commands", self.agent),
                 n => format!("{n} queued: {}", one_line(&self.queue[n - 1])),
             };
             let hint: String = hint.chars().take(inner).collect();
@@ -1689,10 +1689,10 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
-:reload starts acpx and the agent again in this session, with new versions and settings
+:reload starts booth and the agent again in this session, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 drag to select and copy · click [ Copy ] on a box to copy all of it
-/ lists the agent's commands · : lists acpx's own";
+/ lists the agent's commands · : lists booth's own";
 
 /// Terminals may send pasted line ends as carriage returns.
 fn clean_paste(text: &str) -> String {

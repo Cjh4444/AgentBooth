@@ -90,7 +90,7 @@ pub fn now() -> i64 {
 }
 
 pub fn default_path() -> Result<PathBuf> {
-    Ok(crate::config::home()?.join(".local/share/acpx/acpx.db"))
+    Ok(crate::config::home()?.join(".local/share/booth/booth.db"))
 }
 
 /// The git root, or the folder itself outside a repo.
@@ -140,7 +140,7 @@ fn open(path: &Path, wait: Duration) -> Result<Connection> {
     match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
         0 => tx.execute_batch(SCHEMA)?,
         VERSION => {}
-        _ => bail!("the message store was made by a newer acpx; restart this window"),
+        _ => bail!("the message store was made by a newer booth; restart this window"),
     }
     tx.commit()?;
     db.busy_timeout(wait)?;
@@ -250,7 +250,7 @@ impl Bus {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?
-            .context("this acpx session has ended")?;
+            .context("this booth session has ended")?;
         Ok(Self { db, id, key: key.to_owned(), name, project, written: None })
     }
 
@@ -446,7 +446,7 @@ impl Bus {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .context("this acpx session has ended")?;
+            .context("this booth session has ended")?;
         let (recipient, open): (i64, bool) = tx
             .query_row(
                 "SELECT id, seen > ?3 FROM sessions WHERE project = ?1 AND name = ?2",
@@ -562,7 +562,7 @@ mod tests {
             Self(tempfile::tempdir().unwrap())
         }
         fn path(&self) -> PathBuf {
-            self.0.path().join("data/acpx.db")
+            self.0.path().join("data/booth.db")
         }
         fn join(&self, agent: &str, name: Option<&str>) -> Bus {
             let b = Bus::join(&self.path(), "/p".into(), agent, name, None).unwrap();

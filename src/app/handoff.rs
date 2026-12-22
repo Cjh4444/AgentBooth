@@ -20,7 +20,7 @@ use crate::{
 
 const ASK: &str = "Write a handoff for another agent that hasn't seen this conversation: the goal, what is done, \
     what is left, the files involved and anything that would surprise them. Reply with the handoff only, under 12 KB. \
-    Don't send it yourself; acpx will.";
+    Don't send it yourself; booth will.";
 const CUT: &str = "\n[cut to fit the size limit]";
 /// How much the stand-in for a summary takes; together they stay under the message limit.
 const PROMPTS: usize = 5;
@@ -30,7 +30,7 @@ const FILES_BYTES: usize = 4 * 1024;
 pub(super) enum Handoff {
     /// The agent is writing the summary, after this transcript entry.
     Asked { to: String, from: usize },
-    /// The agent can't, so git is listing changes for acpx's own version.
+    /// The agent can't, so git is listing changes for booth's own version.
     Gathering { to: String, upto: usize, files: mpsc::Receiver<String> },
 }
 
@@ -61,7 +61,7 @@ impl App {
             Ok(None) => {
                 return self.transcript.push(Item::Notice(format!(
                     "No agent here is called {to}. Open one in another terminal in this project, then try again:\n\
-                     acpx claude --name {to}"
+                     booth claude --name {to}"
                 )));
             }
             Err(e) => return self.say(&format!("Couldn't hand off: {e}")),
@@ -122,7 +122,7 @@ impl App {
         let cwd = self.cwd.clone();
         std::thread::spawn(move || _ = tx.send(changed_files(&cwd)));
         self.handoff = Some(Handoff::Gathering { to, upto, files });
-        self.say("The agent can't write a summary, so sending what acpx has...");
+        self.say("The agent can't write a summary, so sending what booth has...");
     }
 
     pub(super) fn handoff_step(&mut self) {
@@ -146,7 +146,7 @@ impl App {
         prompts.drain(..prompts.len().saturating_sub(PROMPTS));
         let session = self.session.as_deref().map_or_else(|| "none".into(), one_line);
         let body = format!(
-            "Handoff from {}. It couldn't write a summary, so this is what acpx knows.\n\
+            "Handoff from {}. It couldn't write a summary, so this is what booth knows.\n\
              Agent: {} · session id: {session}\n\n\
              Changed files (git status):\n{files}\n\n\
              The user's recent prompts, oldest first:\n\n{}",

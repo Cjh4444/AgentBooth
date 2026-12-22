@@ -40,7 +40,7 @@ pub type Reply<T> = Box<dyn FnOnce(Option<T>) + Send>;
 pub enum FromAgent {
     /// Whether the agent takes images. Comes before `Ready`.
     Images(bool),
-    /// Something acpx itself looked up for the prompt.
+    /// Something booth itself looked up for the prompt.
     Found(Found),
     Ready {
         session: String,
@@ -93,7 +93,7 @@ async fn connect(
     let (updates, permissions, questions) = (events.clone(), events.clone(), events.clone());
     Client
         .v1()
-        .name("acpx")
+        .name("booth")
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
                 _ = updates.send(FromAgent::Update(Box::new(n.update)));
@@ -137,7 +137,7 @@ async fn connect(
                 .send_request(
                     InitializeRequest::new(ProtocolVersion::V1)
                         .client_capabilities(ClientCapabilities::new().elicitation(elicitation))
-                        .client_info(Implementation::new("acpx", env!("CARGO_PKG_VERSION"))),
+                        .client_info(Implementation::new("booth", env!("CARGO_PKG_VERSION"))),
                 )
                 .block_task()
                 .await?;

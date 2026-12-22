@@ -3,27 +3,6 @@
 version = 4
 
 [[package]]
-name = "acpx"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "anyhow",
- "clap",
- "png",
- "pulldown-cmark",
- "ratatui",
- "rusqlite",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "toml",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -329,6 +308,27 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "booth"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "clap",
+ "png",
+ "pulldown-cmark",
+ "ratatui",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

@@ -51,7 +51,7 @@ const TICK: Duration = Duration::from_millis(500);
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Agent to run: claude, gemini, or one from ~/.config/acpx/config.toml
+    /// Agent to run: claude, gemini, or one from ~/.config/booth/config.toml
     #[arg(default_value = "claude")]
     agent: String,
     /// Pick up an earlier session, chosen from a list if you don't name one
@@ -112,12 +112,12 @@ fn main() -> Result<()> {
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
     let resume = result?;
-    // The new acpx takes over this process, so this comes back only if it can't start.
+    // The new booth takes over this process, so this comes back only if it can't start.
     let failed = reload.map(|mut again| std::os::unix::process::CommandExt::exec(&mut again));
     if let Some(command) = resume {
         println!("To pick up again: {command}");
     }
-    failed.map_or(Ok(()), |e| Err(e).context("Can't start acpx again"))
+    failed.map_or(Ok(()), |e| Err(e).context("Can't start booth again"))
 }
 
 /// Shows that a restart or `:reload` really picked up what was just installed.
@@ -128,16 +128,16 @@ fn new_version(age: Duration) -> Option<String> {
         1 => "1 minute ago".into(),
         _ => format!("{minutes} minutes ago"),
     };
-    (minutes < 15).then(|| format!("Running the new acpx, installed {ago}."))
+    (minutes < 15).then(|| format!("Running the new booth, installed {ago}."))
 }
 
-/// The installed acpx, which may be newer than this one. Fails if it couldn't
+/// The installed booth, which may be newer than this one. Fails if it couldn't
 /// start with the current settings.
 fn again(agent: &str) -> Result<Command> {
     config::agent(agent)?;
     status::Status::load()?;
     let program = std::env::current_exe()?;
-    anyhow::ensure!(program.is_file(), "acpx is no longer at {}", program.display());
+    anyhow::ensure!(program.is_file(), "booth is no longer at {}", program.display());
     Ok(Command::new(program))
 }
 
@@ -158,7 +158,7 @@ fn edit(text: &str) -> Result<String> {
     }
     // A folder only this user can open, removed when dropped.
     let folder = tempfile::tempdir()?;
-    let path = folder.path().join("acpx.md");
+    let path = folder.path().join("booth.md");
     std::fs::File::create_new(&path)?.write_all(text.as_bytes())?;
     println!("Editing in {name}. Save and close the file to come back.");
     let status = Command::new(program).args(args).arg(&path).status().with_context(|| format!("can't start {name}"))?;
@@ -228,7 +228,7 @@ async fn run(
         }
         let picked: Option<Session> = chosen.take();
         if let Some(s) = &picked {
-            // As if acpx had been started there: agents may look at the process's own folder.
+            // As if booth had been started there: agents may look at the process's own folder.
             match can_open(s).and_then(|config| Ok((config, std::env::set_current_dir(&s.folder)?))) {
                 Ok((found, ())) => config = found,
                 Err(e) => {
@@ -330,7 +330,7 @@ fn start(
     let (event_tx, events) = mpsc::unbounded_channel();
     let tools = bus.as_ref().ok().and_then(|bus| {
         let args = ["mcp", "--session", &bus.key].map(String::from).to_vec();
-        Some(McpServer::Stdio(McpServerStdio::new("acpx", std::env::current_exe().ok()?).args(args)))
+        Some(McpServer::Stdio(McpServerStdio::new("booth", std::env::current_exe().ok()?).args(args)))
     });
     let mut app = app::App::new(cli.agent.clone(), cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
     app.context = context.filter(|_| cli.resume.is_none());

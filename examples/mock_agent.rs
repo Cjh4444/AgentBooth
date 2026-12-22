@@ -26,7 +26,7 @@ fn say(text: &str) {
     update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}));
 }
 
-/// Call one tool on the server acpx passed in, as a real agent would.
+/// Call one tool on the server booth passed in, as a real agent would.
 fn call_tool(server: &Value, name: &str, arguments: Value) -> String {
     let args = server["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let mut child = Command::new(server["command"].as_str().expect("no tools were passed in"))
@@ -91,7 +91,7 @@ fn main() {
                         say(&call_tool(&server, "send_message", json!({"to": to, "kind": "task", "body": body})));
                         end(&mut turn, "end_turn");
                     }
-                    // How acpx says there is mail.
+                    // How booth says there is mail.
                     "New" => {
                         say(&call_tool(&server, "read_messages", json!({})));
                         end(&mut turn, "end_turn");
@@ -112,7 +112,7 @@ fn main() {
                         say(&format!("got {}: {}", kinds.join(" "), texts.join(" + ")));
                         end(&mut turn, "end_turn");
                     }
-                    // acpx's handoff request, answered as claude-agent-acp does at a usage limit.
+                    // booth's handoff request, answered as claude-agent-acp does at a usage limit.
                     "Write" => {
                         say("You've hit your limit");
                         let data = json!({"errorKind": "rate_limit", "rateLimit": {"status": "rejected"}});

@@ -81,14 +81,14 @@ pub struct Picker {
 
 /// Whether a session can be opened here. `store` is the one windows register in.
 pub fn check(session: &Session, store: &Path) -> Result<()> {
-    ensure!(valid_id(&session.id), "This session's id has characters acpx doesn't accept");
-    ensure!(!session.folder.as_os_str().is_empty(), "acpx doesn't know which folder this session was in");
+    ensure!(valid_id(&session.id), "This session's id has characters booth doesn't accept");
+    ensure!(!session.folder.as_os_str().is_empty(), "booth doesn't know which folder this session was in");
     ensure!(
         session.folder.is_absolute() && session.folder.is_dir(),
         "Its folder is gone: {}",
         one_line(&session.folder.to_string_lossy())
     );
-    // Without the store acpx still runs, it just can't see other windows.
+    // Without the store booth still runs, it just can't see other windows.
     ensure!(
         !Bus::is_open(store, &session.agent, &session.id).unwrap_or(false),
         "This session is already open in another window"
@@ -613,7 +613,7 @@ pub mod tests {
     #[test]
     fn sessions_that_cannot_be_opened_are_refused() {
         let room = tempfile::tempdir().unwrap();
-        let store = room.path().join("acpx.db");
+        let store = room.path().join("booth.db");
         let refusal = |id: &str, folder: &Path| {
             check(&hit("claude", id, "", folder).session, &store).err().map(|e| e.to_string()).unwrap_or_default()
         };
@@ -662,6 +662,6 @@ pub mod tests {
         answered(&mut p).await;
         let Outcome::Resume(s) = p.press(KeyCode::Enter) else { panic!("nothing was opened") };
         assert_eq!((s.agent.as_str(), s.id.as_str(), &s.folder), ("claude", "here", &root.join("here")));
-        check(&s, &root.join("acpx.db")).unwrap();
+        check(&s, &root.join("booth.db")).unwrap();
     }
 }

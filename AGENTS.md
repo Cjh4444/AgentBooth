@@ -1,15 +1,17 @@
-# acpx
+# AgentBooth (`booth`)
 
-A native Rust TUI that runs any ACP agent, one agent per terminal window. Local tool: never publish to npm or crates.io.
+A native Rust TUI that runs any ACP agent, showing one agent per terminal window. Local tool: never publish to npm or crates.io.
 
 ## Rules
-- No panes, sidebar or multiplexer. The TUI owns the whole window and reports the mouse: scrolling, selection, buttons and copy are all drawn and handled by acpx, with no terminal-specific features.
-- `/` commands belong to the agent. acpx's own commands use `:`.
+- One agent is shown per window. A window may run several agents; the others keep working in the background, and booth shows which ones need you. Side by side is iTerm's job: no panes or split views.
+- Keys and clicks reach only the agent on screen. Switching to an agent counts as showing its pending approval, so the approval delay starts again.
+- The TUI owns the whole window and reports the mouse: scrolling, selection, buttons and copy are all drawn and handled by booth, with no terminal-specific features.
+- `/` commands belong to the agent. booth's own commands use `:`.
 - All agent text passes through the one sanitizer before it reaches the terminal, a title, a notification or the clipboard.
 - Never launch an agent with a flag that skips permissions. Never read or store agent credentials; never show or log account emails.
 - Message bodies from other agents reach an agent only as a tool result, never as a user prompt.
 - Copy actions use the original text, never what is on screen.
-- Expected load: about 6 windows and a few hundred past conversations.
+- Expected load: about 6 windows, 20-30 agents running in all (one window must cope with all of them), and a few hundred past conversations. No fixed cap on agents per window.
 
 ## Workflow
 `just check`, `just test` and `just clippy` must pass before a commit. `just install` updates the copy in daily use.

@@ -1,6 +1,6 @@
-# acpx
+# AgentBooth (`booth`)
 
-A terminal app, written in Rust, that runs any [ACP](https://agentclientprotocol.com) coding agent. Each terminal window holds one agent. acpx draws the whole window itself, so scrolling, selecting, buttons and copying work the same in any terminal. It copies with `pbcopy`, so copying needs macOS.
+A terminal app, written in Rust, that runs any [ACP](https://agentclientprotocol.com) coding agent. Each terminal window holds one agent. AgentBooth draws the whole window itself, so scrolling, selecting, buttons and copying work the same in any terminal. It copies with `pbcopy`, so copying needs macOS.
 
 It is a local tool and isn't published to crates.io or npm.
 
@@ -14,18 +14,18 @@ just install
 
 ## Start an agent
 
-acpx has two agents built in. Each needs its own program on your `PATH`, already signed in.
+booth has two agents built in. Each needs its own program on your `PATH`, already signed in.
 
 | Command | Agent | Program it runs |
 |---|---|---|
-| `acpx` or `acpx claude` | Claude | `claude-agent-acp` |
-| `acpx gemini` | Gemini | `agy acp` |
+| `booth` or `booth claude` | Claude | `claude-agent-acp` |
+| `booth gemini` | Gemini | `agy acp` |
 
-Both start in `auto` mode if the agent offers it. When you quit, acpx prints the command that picks the session up again (`acpx claude --resume <session>`).
+Both start in `auto` mode if the agent offers it. When you quit, booth prints the command that picks the session up again (`booth claude --resume <session>`).
 
 ## Find an earlier session
 
-`acpx claude --resume` without a session lists earlier ones to choose from. Name the agent first: in `acpx --resume gemini`, `gemini` is read as a session. Inside acpx, `:resume` opens the same list and `:search <words>` searches it. The chosen session replaces the one in the window. If that would drop running work, queued prompts, an unsent review or an unsent prompt, acpx asks you to press enter again.
+`booth claude --resume` without a session lists earlier ones to choose from. Name the agent first: in `booth --resume gemini`, `gemini` is read as a session. Inside booth, `:resume` opens the same list and `:search <words>` searches it. The chosen session replaces the one in the window. If that would drop running work, queued prompts, an unsent review or an unsent prompt, booth asks you to press enter again.
 
 | Key | In the list |
 |---|---|
@@ -36,7 +36,7 @@ Both start in `auto` mode if the agent offers it. When you quit, acpx prints the
 | shift+tab | this project, or all folders |
 | esc | close |
 
-`acpx search <words>` prints the matches in the shell. The list covers Claude, Gemini and messages between agents. The index at `~/.local/share/acpx/search.db` holds a copy of that text, including any secrets in it. Only your user can read it, and you can delete it at any time.
+`booth search <words>` prints the matches in the shell. The list covers Claude, Gemini and messages between agents. The index at `~/.local/share/booth/search.db` holds a copy of that text, including any secrets in it. Only your user can read it, and you can delete it at any time.
 
 ## Files, images and the editor
 
@@ -44,13 +44,13 @@ Type `@` and part of a name to link a project file. The agent gets a link and re
 
 ## Name and message agents
 
-Each window gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `acpx --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
+Each window gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
 
-Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives. acpx approves its own messaging tools without asking you. Everything else the receiving agent wants to do still follows its own approvals.
+Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives. booth approves its own messaging tools without asking you. Everything else the receiving agent wants to do still follows its own approvals.
 
-`:messages` shows what the agents said to each other, and `:messages <words>` searches it. A thread pauses after 10 messages until you type `:continue`. Messages are kept in `~/.local/share/acpx/acpx.db`.
+`:messages` shows what the agents said to each other, and `:messages <words>` searches it. A thread pauses after 10 messages until you type `:continue`. Messages are kept in `~/.local/share/booth/booth.db`.
 
-`:handoff <name>` asks this agent for a summary of the work and sends it to another agent in the project. If the agent can't write one, for example at a usage limit, acpx sends your last five prompts and the names of the changed files instead. Either way you see exactly what was sent. The other agent may belong to another company.
+`:handoff <name>` asks this agent for a summary of the work and sends it to another agent in the project. If the agent can't write one, for example at a usage limit, booth sends your last five prompts and the names of the changed files instead. Either way you see exactly what was sent. The other agent may belong to another company.
 
 ## Review a plan
 
@@ -71,7 +71,7 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 
 ## Keys and commands
 
-`/` commands belong to the agent. `:` commands belong to acpx.
+`/` commands belong to the agent. `:` commands belong to booth.
 
 | Key | What it does |
 |---|---|
@@ -99,14 +99,14 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | `:name <name>` | rename this agent |
 | `:continue` | let paused messages go on |
 | `:help` | keys and commands |
-| `:reload` | start acpx and the agent again in this session, to use a new version or changed settings |
-| `:quit` | close acpx |
+| `:reload` | start booth and the agent again in this session, to use a new version or changed settings |
+| `:quit` | close booth |
 
 Settings the agent offers, such as `:mode` and `:model`, show up in the list when you type `:`.
 
 ## Config
 
-Optional, at `~/.config/acpx/config.toml`. `command` is the program and its arguments, run directly without a shell. `mode` is the mode to switch to at the start. An entry named `claude` or `gemini` replaces the built-in one completely, so set `mode` again if you want it.
+Optional, at `~/.config/booth/config.toml`. `command` is the program and its arguments, run directly without a shell. `mode` is the mode to switch to at the start. An entry named `claude` or `gemini` replaces the built-in one completely, so set `mode` again if you want it.
 
 ```toml
 [agents.gemini]
@@ -117,7 +117,7 @@ mode = "auto"
 command = ["qwen", "--acp"]
 ```
 
-Start the second one with `acpx qwen`.
+Start the second one with `booth qwen`.
 
 Two settings go above the `[agents...]` entries:
 

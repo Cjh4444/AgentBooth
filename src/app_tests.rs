@@ -280,7 +280,7 @@ fn on_bus(r: &mut Rig, path: &Path, agent: &str) {
 #[test]
 fn mail_wakes_an_idle_agent_but_never_carries_the_message() {
     let room = tempfile::tempdir().unwrap();
-    let path = room.path().join("acpx.db");
+    let path = room.path().join("booth.db");
     let (mut a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
     on_bus(&mut a, &path, "claude");
     on_bus(&mut b, &path, "gemini");
@@ -319,25 +319,25 @@ fn messaging_tools_never_ask_but_everything_else_does() {
         let tx = tx.clone();
         r.app.agent_event(FromAgent::Permission(request(server), Box::new(move |o| tx.send(o).unwrap())));
     };
-    ask(&mut r, "acpx");
-    assert!(answer.try_recv().is_err(), "acpx passed no tools in, so this isn't its own");
+    ask(&mut r, "booth");
+    assert!(answer.try_recv().is_err(), "booth passed no tools in, so this isn't its own");
     r.app.cancel_panels();
     answer.try_recv().unwrap();
-    on_bus(&mut r, &room.path().join("acpx.db"), "gemini");
-    ask(&mut r, "acpx");
+    on_bus(&mut r, &room.path().join("booth.db"), "gemini");
+    ask(&mut r, "booth");
     assert_eq!(answer.try_recv().unwrap().as_deref(), Some("once"));
     ask(&mut r, "other");
     assert!(answer.try_recv().is_err());
     let u = json!({"sessionUpdate": "tool_call", "toolCallId": "m", "title": "x", "name": "run_command"});
     r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(u).unwrap())));
-    ask(&mut r, "acpx");
+    ask(&mut r, "booth");
     assert!(answer.try_recv().is_err(), "the call was announced as a different tool");
 }
 
 #[test]
 fn every_window_shows_who_needs_you() {
     let room = tempfile::tempdir().unwrap();
-    let path = room.path().join("acpx.db");
+    let path = room.path().join("booth.db");
     let (mut a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
     on_bus(&mut a, &path, "claude");
     on_bus(&mut b, &path, "gemini");
@@ -535,7 +535,7 @@ impl Live {
 async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_context() {
     use clap::Parser;
     let room = tempfile::tempdir().unwrap();
-    let store = room.path().join("acpx.db");
+    let store = room.path().join("booth.db");
     let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
     let open = |args: &[&str]| {
         let cli = crate::Cli::parse_from(args);
@@ -547,7 +547,7 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
         rig.app = app;
         Live { rig, events, agent }
     };
-    let mut l = open(&["acpx", "mock"]);
+    let mut l = open(&["booth", "mock"]);
     l.see("Auto").await;
     l.prompt("hello");
     l.see("[ Copy ]").await;
@@ -562,7 +562,7 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
     crate::close(l.rig.app, l.agent).await;
     assert!(!Bus::is_open(&store, "mock", &first).unwrap());
 
-    let mut l = open(&["acpx", &chosen.agent, "--resume", &chosen.id]);
+    let mut l = open(&["booth", &chosen.agent, "--resume", &chosen.id]);
     let screen = l.see("old answer").await;
     assert!(!screen.contains("hello"), "{screen}");
     l.see("Auto").await;
@@ -577,7 +577,7 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
 async fn a_usage_limit_on_the_wire_makes_a_handoff_use_the_fallback() {
     let (room, _a, mut b) = pair();
     let mut l = Live::start(None);
-    l.rig.app.use_bus(Ok(Bus::join(&room.path().join("acpx.db"), "/p".into(), "mock", None, None).unwrap()));
+    l.rig.app.use_bus(Ok(Bus::join(&room.path().join("booth.db"), "/p".into(), "mock", None, None).unwrap()));
     l.rig.app.cwd = room.path().join("repo");
     l.see("Auto").await;
     l.prompt("fix the parser");
@@ -743,7 +743,7 @@ fn an_approval_that_was_hidden_ignores_the_first_keys_after_it_shows() {
 #[test]
 fn a_window_stays_open_to_the_others_while_an_editor_blocks_it() {
     let room = tempfile::tempdir().unwrap();
-    let path = room.path().join("acpx.db");
+    let path = room.path().join("booth.db");
     let mut r = Rig::new(80, 24);
     on_bus(&mut r, &path, "claude");
     let open = || Bus::is_open(&path, "claude", "claude").unwrap();
@@ -827,7 +827,7 @@ async fn resuming_replays_and_a_crash_says_how_to_return() {
     assert!(screen.contains("❯ old question"), "{screen}");
     l.see("Auto").await;
     l.prompt("crash");
-    l.see("acpx mock --resume mock-1").await;
+    l.see("booth mock --resume mock-1").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -882,7 +882,7 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
 fn reloading_keeps_the_session_and_asks_before_losing_work() {
     let room = tempfile::tempdir().unwrap();
     let mut r = Rig::new(90, 20);
-    r.app.use_bus(Ok(Bus::join(&room.path().join("acpx.db"), "/p".into(), "mock", Some("helper"), None).unwrap()));
+    r.app.use_bus(Ok(Bus::join(&room.path().join("booth.db"), "/p".into(), "mock", Some("helper"), None).unwrap()));
     r.run(":reload");
     assert!(r.app.reload);
     assert_eq!(r.app.reload_args(None), ["mock", "--name", "helper"], "there's nothing to resume yet");
@@ -907,7 +907,7 @@ fn a_new_version_says_so_once() {
     for _ in 0..2 {
         r.app.agent_event(FromAgent::Ready { session: "s1".into(), options: Vec::new() });
     }
-    assert_eq!(r.draw().join("\n").matches("new acpx, installed 2 minutes ago").count(), 1);
+    assert_eq!(r.draw().join("\n").matches("new booth, installed 2 minutes ago").count(), 1);
     assert_eq!(crate::new_version(Duration::from_secs(3600)), None);
 }
 
@@ -1142,7 +1142,7 @@ async fn context_goes_once_as_its_own_block() {
 /// Two windows in one project, with `claude` in a git repository of its own.
 fn pair() -> (tempfile::TempDir, Rig, Rig) {
     let room = tempfile::tempdir().unwrap();
-    let path = room.path().join("acpx.db");
+    let path = room.path().join("booth.db");
     let (mut a, mut b) = (Rig::new(80, 40), Rig::new(80, 40));
     on_bus(&mut a, &path, "claude");
     on_bus(&mut b, &path, "gemini");
@@ -1224,7 +1224,7 @@ fn a_long_summary_is_cut_and_says_so() {
 fn handoff_sends_nothing_when_stopped_or_aimed_at_nobody() {
     let (_room, mut a, mut b) = pair();
     a.run(":handoff nobody");
-    assert!(a.draw().join("\n").contains("acpx claude --name nobody"));
+    assert!(a.draw().join("\n").contains("booth claude --name nobody"));
     a.run(":handoff x;rm");
     a.run(":handoff claude");
     assert!(a.sent.try_recv().is_err());
@@ -1274,7 +1274,7 @@ fn searching_covers_the_window_without_answering_the_agent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_a_session_ends_its_agent_before_another_starts() {
     let room = tempfile::tempdir().unwrap();
-    let store = room.path().join("acpx.db");
+    let store = room.path().join("booth.db");
     let mut l = Live::start(None);
     l.rig.app.use_bus(Ok(Bus::join(&store, "/p".into(), "mock", None, None).unwrap()));
     l.see("Auto").await;
@@ -1286,6 +1286,6 @@ async fn closing_a_session_ends_its_agent_before_another_starts() {
     let running = || Command::new("kill").args(["-0", &pid]).output().unwrap().status.success();
     assert!(running() && Bus::is_open(&store, "mock", &id).unwrap());
     let resume = crate::close(l.rig.app, l.agent).await;
-    assert_eq!(resume, Some(format!("acpx mock --resume {id}")));
+    assert_eq!(resume, Some(format!("booth mock --resume {id}")));
     assert!(!running() && !Bus::is_open(&store, "mock", &id).unwrap());
 }

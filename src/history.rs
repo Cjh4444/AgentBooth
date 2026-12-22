@@ -1,5 +1,5 @@
 //! Full-text search over old conversations. The index is a copy, built from the
-//! agents' own transcripts and acpx's messages, and can be deleted at any time.
+//! agents' own transcripts and booth's messages, and can be deleted at any time.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +32,7 @@ const HITS: usize = 200;
 const WORDS: usize = 32;
 
 /// A text's rowid is its session's id, then this many bits: 0 for the title,
-/// then the transcript, then acpx messages from `MAIL` up.
+/// then the transcript, then booth messages from `MAIL` up.
 const BITS: i64 = 32;
 const MAIL: i64 = 1 << 31;
 
@@ -159,7 +159,7 @@ struct Found {
 }
 
 pub fn default_path() -> Result<PathBuf> {
-    Ok(crate::config::home()?.join(".local/share/acpx/search.db"))
+    Ok(crate::config::home()?.join(".local/share/booth/search.db"))
 }
 
 /// Bring the index up to date. Slow the first time.
@@ -167,7 +167,7 @@ pub fn update() -> Result<()> {
     History::open(&default_path()?, &crate::config::home()?)?.refresh()
 }
 
-/// `acpx search`: what matches, as text. `bold` marks the matching words for a terminal.
+/// `booth search`: what matches, as text. `bold` marks the matching words for a terminal.
 pub fn report(words: &str, bold: bool) -> Result<String> {
     let mut history = History::open(&default_path()?, &crate::config::home()?)?;
     if let Err(e) = history.refresh() {
@@ -186,7 +186,7 @@ pub fn report(words: &str, bold: bool) -> Result<String> {
         )?;
         _ = writeln!(
             out,
-            "{} · {} · {day} · {}\n  {snippet}\n  acpx {} --resume {}\n",
+            "{} · {} · {day} · {}\n  {snippet}\n  booth {} --resume {}\n",
             s.title,
             s.agent,
             s.folder.display(),
@@ -449,7 +449,7 @@ impl History {
         }
         ensure!(
             version(&db)? == VERSION,
-            "the search index was made by another version of acpx; delete {} to rebuild it",
+            "the search index was made by another version of booth; delete {} to rebuild it",
             path.display()
         );
         db.pragma_update(None, "synchronous", "NORMAL")?;
@@ -680,7 +680,7 @@ impl History {
 
     /// Add new messages between agents to the sessions of both.
     fn read_mail(&mut self) -> Result<()> {
-        let path = self.home.join(".local/share/acpx/acpx.db");
+        let path = self.home.join(".local/share/booth/booth.db");
         let ino = match std::fs::metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             other => other?.ino() as i64,
@@ -967,7 +967,7 @@ mod tests {
     fn messages_are_found_under_both_sessions() {
         let home = Home::new();
         append(&home.claude("one"), &user("hello"));
-        let store = home.0.path().join(".local/share/acpx/acpx.db");
+        let store = home.0.path().join(".local/share/booth/booth.db");
         let mut a = Bus::join(&store, "/work/app".into(), "claude", None, None).unwrap();
         let b = Bus::join(&store, "/work/app".into(), "qwen", None, None).unwrap();
         a.ready("one").unwrap();

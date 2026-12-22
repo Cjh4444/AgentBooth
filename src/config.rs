@@ -1,4 +1,4 @@
-//! `~/.config/acpx/config.toml`. Works without one.
+//! `~/.config/booth/config.toml`. Works without one.
 
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -33,7 +33,7 @@ pub fn agent(name: &str) -> Result<AgentConfig> {
 }
 
 pub fn read() -> Result<Config> {
-    let path = home()?.join(".config/acpx/config.toml");
+    let path = home()?.join(".config/booth/config.toml");
     let text = match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         other => other.with_context(|| format!("Can't read {}", path.display()))?,

@@ -1,4 +1,4 @@
-//! `acpx mcp`: the tools an agent uses to talk to other agents, over stdio.
+//! `booth mcp`: the tools an agent uses to talk to other agents, over stdio.
 
 use std::{
     io::{BufRead, Write},
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::bus::Bus;
 
-const ABOUT: &str = "acpx is the terminal the user runs you in. Other agents may be open in the same project. \
+const ABOUT: &str = "booth is the terminal the user runs you in. Other agents may be open in the same project. \
 Use these tools to talk to them when the user asks, or when a message asks you something. \
 You are woken when a message arrives, so never wait or poll. \
 In your replies to the user, put anything they would copy (a command, a config, a message) in its own fenced block, one per step.";
@@ -33,11 +33,11 @@ fn tools() -> Value {
 
 const NAMES: [&str; 3] = ["list_agents", "send_message", "read_messages"];
 
-/// Whether a permission request is for one of acpx's own tools and nothing else.
+/// Whether a permission request is for one of booth's own tools and nothing else.
 /// `name` is the agent's internal tool name, if it gave one. Anything unfamiliar is false.
 pub fn is_own_tool(name: Option<&str>, title: &str, input: Option<&Value>) -> bool {
     // Claude names each server's tools.
-    if let Some(tool) = name.and_then(|n| n.strip_prefix("mcp__acpx__")) {
+    if let Some(tool) = name.and_then(|n| n.strip_prefix("mcp__booth__")) {
         return NAMES.contains(&tool);
     }
     // agy has one tool that calls any server. Its input must have exactly these parts.
@@ -46,7 +46,7 @@ pub fn is_own_tool(name: Option<&str>, title: &str, input: Option<&Value>) -> bo
     let known = name.map_or_else(|| title == format!("MCP Tool {tool}"), |n| n == "call_mcp_tool");
     known
         && NAMES.contains(&tool)
-        && input.get("ServerName").is_some_and(|s| s == "acpx")
+        && input.get("ServerName").is_some_and(|s| s == "booth")
         && input.keys().all(|k| ["Arguments", "ServerName", "ToolName"].contains(&k.as_str()))
 }
 
@@ -72,7 +72,7 @@ pub fn serve(path: &Path, key: &str, input: impl BufRead, mut output: impl Write
             Some("initialize") => json!({
                 "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}}, "instructions": ABOUT,
-                "serverInfo": {"name": "acpx", "version": env!("CARGO_PKG_VERSION")}}),
+                "serverInfo": {"name": "booth", "version": env!("CARGO_PKG_VERSION")}}),
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools": tools()}),
             Some("tools/call") => {
@@ -103,18 +103,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_acpx_tools_count_as_its_own() {
+    fn only_booth_tools_count_as_its_own() {
         let agy = |server: &str, tool: &str| json!({"Arguments": {}, "ServerName": server, "ToolName": tool});
         let title = "MCP Tool read_messages";
-        let own = agy("acpx", "read_messages");
-        assert!(is_own_tool(Some("mcp__acpx__send_message"), "", None));
+        let own = agy("booth", "read_messages");
+        assert!(is_own_tool(Some("mcp__booth__send_message"), "", None));
         assert!(is_own_tool(Some("call_mcp_tool"), title, Some(&own)));
         assert!(is_own_tool(None, title, Some(&own)));
 
-        assert!(!is_own_tool(Some("mcp__acpx__delete"), "", None));
-        assert!(!is_own_tool(Some("mcp__acpx_evil__send_message"), "", None));
+        assert!(!is_own_tool(Some("mcp__booth__delete"), "", None));
+        assert!(!is_own_tool(Some("mcp__booth_evil__send_message"), "", None));
         assert!(!is_own_tool(Some("call_mcp_tool"), title, Some(&agy("other", "read_messages"))));
-        assert!(!is_own_tool(Some("call_mcp_tool"), "MCP Tool run", Some(&agy("acpx", "run"))));
+        assert!(!is_own_tool(Some("call_mcp_tool"), "MCP Tool run", Some(&agy("booth", "run"))));
         assert!(!is_own_tool(Some("run_command"), title, Some(&own)), "another tool with a matching input");
         assert!(!is_own_tool(None, "rm -rf ~", Some(&own)));
         let mut extra = own.clone();

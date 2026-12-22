@@ -2,24 +2,24 @@
 # Drives the real binary in tmux against the mock agent. The clipboard is a stand-in.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --quiet --example mock_agent --bin acpx
+cargo build --quiet --example mock_agent --bin booth
 root=$PWD
-dir=$(mktemp -d "${TMPDIR:-/tmp}/acpx.XXXXXX")
+dir=$(mktemp -d "${TMPDIR:-/tmp}/booth.XXXXXX")
 S="tmux -S $dir/sock"
 trap '$S kill-server 2>/dev/null || true; rm -rf "$dir"' EXIT
-mkdir -p "$dir/bin" "$dir/home/.config/acpx"
+mkdir -p "$dir/bin" "$dir/home/.config/booth"
 printf '#!/bin/sh\ncat > "%s/clip"\n' "$dir" > "$dir/bin/pbcopy"
 printf '#!/bin/sh\necho "2. added in the editor" >> "$1"\n' > "$dir/bin/editor"
 printf '#!/bin/sh\necho "«data PNGf89504E470D0A1A0A00»"\n' > "$dir/bin/osascript"
 chmod +x "$dir/bin/pbcopy" "$dir/bin/editor" "$dir/bin/osascript"
-printf '[agents.mock]\ncommand = ["%s/target/debug/examples/mock_agent"]\nmode = "auto"\n' "$root" > "$dir/home/.config/acpx/config.toml"
+printf '[agents.mock]\ncommand = ["%s/target/debug/examples/mock_agent"]\nmode = "auto"\n' "$root" > "$dir/home/.config/booth/config.toml"
 
 start() {
     $S kill-server 2>/dev/null || true
     # The new tmux server passes this environment on, so PATH needs no quoting.
     T=main
     HOME="$dir/home" PATH="$dir/bin:$PATH" VISUAL="$dir/bin/editor" $S -f /dev/null new-session -d -s main -x 44 -y 30 \
-        "'$root/target/debug/acpx' mock $*; sleep 30"
+        "'$root/target/debug/booth' mock $*; sleep 30"
 }
 see() {
     for _ in $(seq 50); do
@@ -92,7 +92,7 @@ see "echo hidden"
 type_in crash
 see "To pick up again"
 $S send-keys -t $T C-d
-see "acpx mock --resume mock-"
+see "booth mock --resume mock-"
 
 start --resume mock-1
 see "old question"; see "old answer"; see ready
@@ -105,7 +105,7 @@ type_in hello
 see "[ Copy ]"
 sleep 0.6
 type_in ":reload"
-# The mock replays only its old conversation, so the new reply goes once acpx has started again.
+# The mock replays only its old conversation, so the new reply goes once booth has started again.
 for _ in $(seq 50); do
     $S capture-pane -t $T -p | grep -qF "[ Copy ]" || break
     sleep 0.1
@@ -119,7 +119,7 @@ see "Find a session"; see "Type to search"
 start
 see ready
 # The server already has the test environment, so a second window gets it too.
-$S new-session -d -s other -x 60 -y 30 "'$root/target/debug/acpx' mock --name helper; sleep 30"
+$S new-session -d -s other -x 60 -y 30 "'$root/target/debug/booth' mock --name helper; sleep 30"
 T=other
 see "helper  "; see ready
 T=main
