@@ -1,5 +1,6 @@
 mod agent;
 mod app;
+mod attach;
 mod bus;
 mod composer;
 mod config;
@@ -108,7 +109,7 @@ fn edit(text: &str) -> Result<String> {
     }
     // A folder only this user can open, removed when dropped.
     let folder = tempfile::tempdir()?;
-    let path = folder.path().join("plan.md");
+    let path = folder.path().join("acpx.md");
     std::fs::File::create_new(&path)?.write_all(text.as_bytes())?;
     println!("Editing in {name}. Save and close the file to come back.");
     let status = Command::new(program).args(args).arg(&path).status().with_context(|| format!("can't start {name}"))?;
@@ -175,6 +176,7 @@ async fn run(
         Some(McpServer::Stdio(McpServerStdio::new("acpx", std::env::current_exe().ok()?).args(args)))
     });
     let mut app = app::App::new(cli.agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    app.attach.events = Some(event_tx.clone());
     let agent = tokio::spawn(agent::run(config, cwd, cli.resume, tools, command_rx, event_tx));
     app.use_bus(bus);
     let mut title = String::new();

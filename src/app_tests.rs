@@ -59,6 +59,21 @@ impl Rig {
         self.app.agent_event(FromAgent::Permission(Box::new(r), Box::new(move |o| tx.send(o).unwrap())));
         rx
     }
+    /// The blocks of the prompt just sent, as JSON.
+    fn blocks(&mut self) -> Value {
+        let Ok(ToAgent::Prompt(blocks)) = self.sent.try_recv() else { panic!("nothing sent") };
+        serde_json::to_value(blocks).unwrap()
+    }
+    fn prompted(&mut self) -> String {
+        self.blocks()[0]["text"].as_str().unwrap().to_owned()
+    }
+    fn ctrl(&mut self, c: char) {
+        self.app.input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)));
+    }
+    fn image(&mut self, data: &str) {
+        self.app.agent_event(FromAgent::Images(true));
+        self.app.agent_event(FromAgent::Found(Found::Image(Ok(data.into()))));
+    }
 }
 
 fn find(screen: &[String], text: &str) -> (u16, u16) {
@@ -179,7 +194,7 @@ fn a_plan_opens_for_comments_which_refuse_it_and_follow_as_one_prompt() {
     assert_eq!(answer.try_recv().unwrap().as_deref(), Some("keep"));
     assert!(r.sent.try_recv().is_err(), "waits for the refused turn to end");
     r.app.agent_event(FromAgent::Turn(Ok(StopReason::Cancelled)));
-    let Ok(ToAgent::Prompt(text)) = r.sent.try_recv() else { panic!("nothing sent") };
+    let text = r.prompted();
     assert!(text.contains("> 1. delete everything\n\nonly the cache"), "{text}");
 }
 
@@ -279,7 +294,7 @@ fn mail_wakes_an_idle_agent_but_never_carries_the_message() {
     assert!(b.sent.try_recv().is_err(), "not over an approval");
     b.app.cancel_panels();
     b.app.tick();
-    let Ok(ToAgent::Prompt(text)) = b.sent.try_recv() else { panic!("never woken") };
+    let text = b.prompted();
     assert!(text.contains("from claude") && !text.contains("SECRET"), "{text}");
     b.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
     b.app.tick();
@@ -345,13 +360,97 @@ fn prompts_queue_while_working_and_return_on_stop() {
         r.kind(text);
         r.press(KeyCode::Enter);
     }
-    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Prompt(t)) if t == "one"));
+    assert_eq!(r.prompted(), "one");
     assert!(r.sent.try_recv().is_err());
     r.press(KeyCode::Esc);
     assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
     assert_eq!(r.app.composer.text, "two");
     r.app.agent_event(FromAgent::Turn(Ok(StopReason::Cancelled)));
     assert!(r.sent.try_recv().is_err());
+}
+
+#[test]
+fn an_at_sign_picks_a_project_file() {
+    let room = tempfile::tempdir().unwrap();
+    for f in ["alpha.rs", "beta one.rs"] {
+        std::fs::write(room.path().join(f), "x").unwrap();
+    }
+    let mut r = Rig::new(80, 24);
+    r.app.cwd = room.path().into();
+    let (tx, mut events) = unbounded_channel();
+    r.app.attach.events = Some(tx);
+    r.kind("read @");
+    r.app.agent_event(events.blocking_recv().unwrap());
+    r.kind("alp");
+    assert!(r.draw().join("\n").contains("@alpha.rs"));
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.composer.text, "read @alpha.rs ", "enter picks, it doesn't send");
+    r.kind("and @bet");
+    r.click("@\"beta one.rs\"");
+    r.press(KeyCode::Enter);
+    let sent = r.blocks();
+    assert_eq!(sent[0]["text"], "read @alpha.rs and @\"beta one.rs\" ");
+    assert_eq!((&sent[1]["type"], &sent[1]["name"]), (&json!("resource_link"), &json!("alpha.rs")));
+    assert!(sent[2]["uri"].as_str().unwrap().ends_with("/beta%20one.rs"));
+}
+
+#[test]
+fn images_stay_with_their_prompt_through_queue_question_and_stop() {
+    let mut r = Rig::new(80, 24);
+    r.kind("first");
+    r.press(KeyCode::Enter);
+    r.blocks();
+    r.image("AAAA");
+    r.press(KeyCode::Enter);
+    r.kind("half ");
+    let schema = json!({"properties": {"q": {"type": "string"}}});
+    r.app.agent_event(FromAgent::Question { message: "?".into(), schema, reply: Box::new(|_| ()) });
+    r.image("BBBB");
+    assert_eq!(r.app.composer.text, "", "an image never lands in an answer");
+    r.app.interrupt();
+    assert_eq!(r.app.composer.text, "[image 1]\nhalf [image 2]");
+    r.image("CCCC");
+    r.press(KeyCode::Backspace);
+    assert_eq!(r.app.composer.text, "[image 1]\nhalf [image 2]", "one key removes an image");
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
+    r.app.agent_event(FromAgent::Turn(Ok(StopReason::Cancelled)));
+    r.press(KeyCode::Enter);
+    let sent = r.blocks();
+    assert_eq!(
+        (&sent[1]["data"], &sent[2]["data"], sent.as_array().unwrap().len()),
+        (&json!("AAAA"), &json!("BBBB"), 3)
+    );
+}
+
+#[test]
+fn an_agent_without_images_is_never_sent_one_and_text_pastes_as_before() {
+    let mut r = Rig::new(80, 24);
+    r.image("AAAA");
+    r.app.agent_event(FromAgent::Images(false));
+    r.press(KeyCode::Enter);
+    assert!(r.sent.try_recv().is_err());
+    assert_eq!(r.app.composer.text, "[image 1]");
+    r.ctrl('v');
+    assert!(r.draw().last().unwrap().contains("doesn't take images"));
+    r.app.composer.set(String::new());
+    r.app.input(Event::Paste("a\r\nb".into()));
+    assert_eq!(r.app.composer.text, "a\nb");
+}
+
+#[test]
+fn the_prompt_can_be_changed_in_an_editor() {
+    let mut r = Rig::new(80, 24);
+    // A closed review must not swallow the result.
+    r.app.open_review(Origin::Other, "x".into(), "x".into());
+    r.app.reviewing = false;
+    r.kind("draft");
+    r.ctrl('g');
+    assert_eq!(r.app.edit.take().as_deref(), Some("draft"));
+    r.app.edited(Ok("longer\u{1b}[2J\ndraft\n".into()));
+    assert_eq!(r.app.composer.text, "longer\ndraft");
+    r.ctrl('g');
+    r.app.edited(Err("no".into()));
+    assert_eq!(r.app.composer.text, "longer\ndraft");
 }
 
 #[test]
@@ -449,6 +548,12 @@ async fn a_whole_session_with_a_real_process() {
     l.see("working on it").await;
     l.rig.press(KeyCode::Esc);
     l.see("Stopped.").await;
+
+    l.rig.app.agent_event(FromAgent::Found(Found::Image(Ok("AAAA".into()))));
+    let file = std::env::current_exe().unwrap();
+    l.rig.app.composer.set(format!("blocks [image 1] @{}", file.display()));
+    l.rig.press(KeyCode::Enter);
+    l.see("got text resource_link image").await;
 
     l.prompt("hostile");
     let screen = l.see("echo hidden").await;

@@ -13,16 +13,16 @@ use agent_client_protocol::{
             ElicitationFormCapabilities, ElicitationMode, Implementation, InitializeRequest, LoadSessionRequest,
             McpServer, NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionValue,
-            SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+            SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
         },
     },
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::{config::AgentConfig, text::clean};
+use crate::{attach::Found, config::AgentConfig, text::clean};
 
 pub enum ToAgent {
-    Prompt(String),
+    Prompt(Vec<ContentBlock>),
     Cancel,
     Set { id: String, value: String },
 }
@@ -32,10 +32,21 @@ pub type Answers = BTreeMap<String, ElicitationContentValue>;
 pub type Reply<T> = Box<dyn FnOnce(Option<T>) + Send>;
 
 pub enum FromAgent {
-    Ready { session: String, options: Vec<SessionConfigOption> },
+    /// Whether the agent takes images. Comes before `Ready`.
+    Images(bool),
+    /// Something acpx itself looked up for the prompt.
+    Found(Found),
+    Ready {
+        session: String,
+        options: Vec<SessionConfigOption>,
+    },
     Update(Box<SessionUpdate>),
     Permission(Box<RequestPermissionRequest>, Reply<String>),
-    Question { message: String, schema: serde_json::Value, reply: Reply<Answers> },
+    Question {
+        message: String,
+        schema: serde_json::Value,
+        reply: Reply<Answers>,
+    },
     Turn(Result<StopReason, String>),
     Options(Vec<SessionConfigOption>),
     Failed(String),
@@ -115,13 +126,15 @@ async fn connect(
         )
         .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
             let elicitation = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
-            cx.send_request(
-                InitializeRequest::new(ProtocolVersion::V1)
-                    .client_capabilities(ClientCapabilities::new().elicitation(elicitation))
-                    .client_info(Implementation::new("acpx", env!("CARGO_PKG_VERSION"))),
-            )
-            .block_task()
-            .await?;
+            let about = cx
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(ClientCapabilities::new().elicitation(elicitation))
+                        .client_info(Implementation::new("acpx", env!("CARGO_PKG_VERSION"))),
+                )
+                .block_task()
+                .await?;
+            _ = events.send(FromAgent::Images(about.agent_capabilities.prompt_capabilities.image));
             let tools: Vec<McpServer> = tools.into_iter().collect();
             let (session, options) = match resume {
                 Some(id) => {
@@ -140,8 +153,7 @@ async fn connect(
             _ = events.send(FromAgent::Ready { session: session.to_string(), options: options.unwrap_or_default() });
             while let Some(command) = commands.recv().await {
                 match command {
-                    ToAgent::Prompt(text) => {
-                        let prompt = vec![ContentBlock::Text(TextContent::new(text))];
+                    ToAgent::Prompt(prompt) => {
                         let request = cx.send_request(PromptRequest::new(session.clone(), prompt));
                         let events = events.clone();
                         // The turn runs beside this loop so it can be cancelled.

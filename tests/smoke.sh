@@ -10,7 +10,8 @@ trap '$S kill-server 2>/dev/null || true; rm -rf "$dir"' EXIT
 mkdir -p "$dir/bin" "$dir/home/.config/acpx"
 printf '#!/bin/sh\ncat > "%s/clip"\n' "$dir" > "$dir/bin/pbcopy"
 printf '#!/bin/sh\necho "2. added in the editor" >> "$1"\n' > "$dir/bin/editor"
-chmod +x "$dir/bin/pbcopy" "$dir/bin/editor"
+printf '#!/bin/sh\necho "«data PNGf89504E470D0A1A0A00»"\n' > "$dir/bin/osascript"
+chmod +x "$dir/bin/pbcopy" "$dir/bin/editor" "$dir/bin/osascript"
 printf '[agents.mock]\ncommand = ["%s/target/debug/examples/mock_agent"]\nmode = "auto"\n' "$root" > "$dir/home/.config/acpx/config.toml"
 
 start() {
@@ -61,6 +62,16 @@ type_in "too short"
 see "└ too short"
 $S send-keys -t $T s
 see "Please update the plan"
+
+$S send-keys -t $T -l "blocks @Cargo.to"
+see "@Cargo.toml"
+$S send-keys -t $T Enter
+$S send-keys -t $T C-v
+see "[image 1]"
+$S send-keys -t $T C-g
+see "added in the editor"
+$S send-keys -t $T Enter
+see "got text resource_link image"
 
 type_in hang
 see "working on it"

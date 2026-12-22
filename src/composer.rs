@@ -43,7 +43,7 @@ impl Composer {
             KeyCode::Enter => self.insert("\n"),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
             KeyCode::Backspace if alt || ctrl => self.delete(Composer::word_left),
-            KeyCode::Backspace => self.delete(Composer::left),
+            KeyCode::Backspace => self.delete(Composer::back),
             KeyCode::Delete => self.delete(Composer::right),
             KeyCode::Char('w') if ctrl => self.delete(Composer::word_left),
             KeyCode::Char('u') if ctrl => self.delete(Composer::home),
@@ -81,6 +81,33 @@ impl Composer {
 
     pub fn left(&mut self) {
         self.cursor -= self.before();
+    }
+
+    /// Left by one character, or over a whole `[image 1]`.
+    fn back(&mut self) {
+        let head = &self.text[..self.cursor];
+        let image = head.rfind("[image ").filter(|i| {
+            let number = head[i + 7..].strip_suffix(']');
+            number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        });
+        match image {
+            Some(start) => self.cursor = start,
+            None => self.left(),
+        }
+    }
+
+    /// What was typed so far after an `@`, with the cursor at its end.
+    pub fn mention(&self) -> Option<&str> {
+        let (head, tail) = self.text.split_at(self.cursor);
+        let word = head.rsplit(char::is_whitespace).next()?;
+        let ends = tail.chars().next().is_none_or(char::is_whitespace);
+        word.strip_prefix('@').filter(|_| ends && !self.text.starts_with(':'))
+    }
+
+    /// Replace the word at the cursor.
+    pub fn complete(&mut self, word: &str) {
+        self.delete(Composer::word_left);
+        self.insert(word);
     }
 
     pub fn right(&mut self) {
