@@ -5,6 +5,7 @@
 use std::{
     io::{BufRead, Write, stdin, stdout},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 use serde_json::{Value, json};
@@ -14,13 +15,55 @@ fn send(v: Value) {
     writeln!(out, "{v}").and_then(|()| out.flush()).expect("client closed the pipe");
 }
 
+/// The session that was loaded, if one was.
+static LOADED: OnceLock<String> = OnceLock::new();
+
 /// Real agents never reuse a session id, so neither does this one.
 fn session() -> String {
-    format!("mock-{}", std::process::id())
+    LOADED.get().cloned().unwrap_or_else(|| format!("mock-{}", std::process::id()))
 }
 
 fn update(u: Value) {
-    send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session(), "update": u}}));
+    update_in(&session(), u);
+}
+
+fn update_in(session: &str, u: Value) {
+    send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": u}}));
+}
+
+/// A subagent's session id.
+fn kid(name: &str) -> String {
+    format!("{}-{name}", session())
+}
+
+/// Say how a subagent is doing, as claude-agent-acp does: in its parent's session.
+fn kid_state(name: &str, state: Value) {
+    update(json!({"sessionUpdate": "subagent_update", "sessionId": kid(name), "state": state}));
+}
+
+/// Start two subagents whose updates interleave. No `tool_call` tells the parent.
+fn start_kids() {
+    for name in ["api-fix", "tests"] {
+        update(json!({"sessionUpdate": "subagent_update", "sessionId": kid(name), "title": name,
+            "description": "general-purpose", "capabilities": {"cancel": {}}, "state": {"state": "running"}}));
+        let told = json!({"sessionUpdate": "session_message", "messageId": format!("call-{name}"),
+            "senderSessionId": session(), "recipientSessionId": kid(name),
+            "content": [{"type": "text", "text": format!("please do {name}")}]});
+        update(told.clone());
+        update_in(&kid(name), told);
+        update_in(&kid(name), json!({"sessionUpdate": "config_option_update", "configOptions": mode("plan")}));
+    }
+    for step in 0..2 {
+        for name in ["api-fix", "tests"] {
+            // Both use the same call ids, which only their sessions tell apart.
+            update_in(
+                &kid(name),
+                json!({"sessionUpdate": "tool_call", "toolCallId": format!("t{step}"),
+                    "title": format!("{name} step {step}"), "status": "in_progress"}),
+            );
+        }
+    }
+    update_in(&kid("nobody"), json!({"sessionUpdate": "tool_call", "toolCallId": "t0", "title": "stray step"}));
 }
 
 fn say(text: &str) {
@@ -54,6 +97,8 @@ fn main() {
     // The prompt waiting for an answer or a cancel.
     let mut turn: Option<Value> = None;
     let mut server = Value::Null;
+    // Whether the client knows subagents, and whether the turn waits for them.
+    let (mut kids_ok, mut waits) = (false, false);
     let end = |turn: &mut Option<Value>, reason: &str| {
         if let Some(id) = turn.take() {
             send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": reason}}));
@@ -63,9 +108,12 @@ fn main() {
         let m: Value = serde_json::from_str(&line.expect("stdin")).expect("json");
         let reply = |r: Value| send(json!({"jsonrpc": "2.0", "id": m["id"], "result": r}));
         match m["method"].as_str() {
-            Some("initialize") => reply(json!({"protocolVersion": 1,
-                "_meta": {"steering": {"supported": std::env::args().any(|a| a == "steering")}},
-                "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}})),
+            Some("initialize") => {
+                kids_ok = m["params"]["clientCapabilities"]["subagents"].is_object();
+                reply(json!({"protocolVersion": 1,
+                    "_meta": {"steering": {"supported": std::env::args().any(|a| a == "steering")}},
+                    "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}}));
+            }
             Some("session/new") => {
                 server = m["params"]["mcpServers"][0].clone();
                 reply(json!({"sessionId": session(), "configOptions": mode("default")}));
@@ -73,6 +121,7 @@ fn main() {
                     "availableCommands": [{"name": "review", "description": "Review changes"}]}));
             }
             Some("session/load") => {
+                _ = LOADED.set(m["params"]["sessionId"].as_str().expect("a session id").to_owned());
                 update(
                     json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old question"}}),
                 );
@@ -82,7 +131,19 @@ fn main() {
             Some("session/set_config_option") => {
                 reply(json!({"configOptions": mode(m["params"]["value"].as_str().unwrap_or("default"))}));
             }
-            Some("session/cancel") => end(&mut turn, "cancelled"),
+            // Stops the turn and the subagents it waits for, or only the subagent it names.
+            Some("session/cancel") => {
+                let id = m["params"]["sessionId"].as_str().unwrap_or("");
+                for name in ["api-fix", "tests"] {
+                    if id == kid(name) || (waits && id == session()) {
+                        kid_state(name, json!({"state": "idle", "stopReason": "cancelled"}));
+                    }
+                }
+                if id == session() {
+                    waits = false;
+                    end(&mut turn, "cancelled");
+                }
+            }
             Some("_session/steering") => {
                 let p = &m["params"];
                 assert_eq!(p["sessionId"], session());
@@ -154,6 +215,28 @@ fn main() {
                         let error = json!({"code": -32003, "message": "Quota exceeded", "data": data});
                         send(json!({"jsonrpc": "2.0", "id": turn.take(), "error": error}));
                     }
+                    // Subagents in the background go on after the turn; the others hold it open.
+                    "kids" => {
+                        assert!(kids_ok, "the client doesn't know subagents");
+                        start_kids();
+                        waits = text == "kids wait";
+                        if !waits {
+                            say("they are at it");
+                            end(&mut turn, "end_turn");
+                        }
+                    }
+                    "kid-asks" => {
+                        kid_state("api-fix", json!({"state": "requires_action"}));
+                        send(
+                            json!({"jsonrpc": "2.0", "id": "kid-perm", "method": "session/request_permission", "params": {
+                        "sessionId": kid("api-fix"),
+                        "toolCall": {"toolCallId": "t9", "title": "Remove the build", "kind": "execute",
+                            "rawInput": {"command": "rm -rf ./build"}},
+                        "options": [{"optionId": "yes", "name": "Yes", "kind": "allow_once"},
+                            {"optionId": "no", "name": "No", "kind": "reject_once"}]}}),
+                        );
+                        end(&mut turn, "end_turn");
+                    }
                     "hang" => say("working on it"),
                     "crash" => std::process::exit(3),
                     "ask" => {
@@ -185,6 +268,15 @@ fn main() {
                         end(&mut turn, "end_turn");
                     }
                 }
+            }
+            None if m["id"] == "kid-perm" => {
+                kid_state("api-fix", json!({"state": "running"}));
+                let text = format!("fixed after {}", m["result"]["outcome"]["optionId"]);
+                update_in(
+                    &kid("api-fix"),
+                    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+                );
+                kid_state("api-fix", json!({"state": "idle", "stopReason": "end_turn"}));
             }
             None if m["id"] == "perm" => {
                 say(&format!("outcome: {}", m["result"]["outcome"]));

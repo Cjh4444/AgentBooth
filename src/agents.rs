@@ -47,14 +47,25 @@ pub enum Losing {
     Reload,
 }
 
+/// The subagents the grid shows instead of the window's agents.
+struct Level {
+    /// The `Running::id` of their agent.
+    agent: usize,
+    /// Only those of one live line, as (the subagent that shows it, its entry).
+    line: Option<(Option<usize>, usize)>,
+}
+
 /// Never empty: a window without agents closes.
 pub struct Agents {
     /// In the order they started.
     pub list: Vec<Running>,
     /// Which of the list is on screen. Private, so `show` is the only way to change it.
     shown: usize,
+    /// Which of its subagents is on screen instead of it.
+    child: Option<usize>,
     /// Open over the agent on screen, which then gets no input.
     pub grid: Option<Grid>,
+    level: Option<Level>,
     /// The user closed the last agent from the grid, so the window should close.
     pub ended: bool,
     /// Whether one more is about to be added, once it's checked.
@@ -80,7 +91,9 @@ impl Agents {
         let mut agents = Self {
             list: Vec::new(),
             shown: 0,
+            child: None,
             grid: None,
+            level: None,
             ended: false,
             opening: false,
             switched: None,
@@ -120,8 +133,13 @@ impl Agents {
     /// Put an agent on screen. What it asks counts as new, so keys and clicks meant for
     /// what was there before can't answer it.
     pub fn show(&mut self, id: usize) {
+        self.show_at(id, None);
+    }
+
+    /// The same for one of its subagents.
+    fn show_at(&mut self, id: usize, child: Option<usize>) {
         if let Some(at) = self.at(id) {
-            self.shown = at;
+            (self.shown, self.child) = (at, child);
             self.shown().unsettle();
             self.switched = Some(Instant::now());
         }
@@ -140,7 +158,7 @@ impl Agents {
     /// Say why an agent couldn't be opened, where the user asked for it and where they look now.
     pub fn refused(&mut self, by: usize, why: &str) {
         self.get(by).refused(why);
-        if self.grid.is_some() || self.shown_id() != by {
+        if self.grid.is_some() || self.child.is_some() || self.shown_id() != by {
             self.shown().say(why);
         }
     }
@@ -198,11 +216,12 @@ impl Agents {
         }
         let seen = self.shown_id();
         let gone = self.list.remove(at);
-        let next = if seen == id { self.list[at.min(self.list.len() - 1)].id } else { seen };
+        let (next, child) =
+            if seen == id { (self.list[at.min(self.list.len() - 1)].id, None) } else { (seen, self.child) };
         let name = gone.app.name().to_owned();
         let resume = self.end_one(gone).map(|c| format!(" To pick up again: {c}")).unwrap_or_default();
-        self.show(next);
-        self.shown().note(&format!("Closed {name}.{resume}"));
+        self.show_at(next, child);
+        self.get(next).note(&format!("Closed {name}.{resume}"));
         if self.grid.is_some() {
             // The command is too long for one row, which couldn't be copied from either.
             let left = if resume.is_empty() { "" } else { " How to pick it up again is in the conversation" };
@@ -213,6 +232,9 @@ impl Agents {
 
     /// Let one agent exit without the window waiting for it. Returns how to pick it up again.
     fn end_one(&mut self, gone: Running) -> Option<String> {
+        if self.level.take_if(|level| level.agent == gone.id).is_some() {
+            self.grid = Some(Grid::new(true));
+        }
         let session = gone.app.open_session().map(|(agent, id)| (agent.to_owned(), id.to_owned()));
         let (resume, bus) = leave(gone.app);
         self.closing.retain(|(_, task)| !task.is_finished());
@@ -272,17 +294,26 @@ impl Agents {
         (self.list.iter().map(|r| r.app.launch()).collect(), self.shown)
     }
 
+    /// The agents and subagents that need the user. With `all`, also the one on screen.
+    fn waiting(&self, all: bool) -> impl Iterator<Item = &App> {
+        let seen = (self.shown, self.child);
+        self.list.iter().enumerate().flat_map(move |(i, r)| {
+            let own = r.app.needs_you().then_some((None, &r.app));
+            let children = r.app.waiting_children().map(|(at, app)| (Some(at), app));
+            own.into_iter().chain(children).filter(move |(at, _)| all || (i, *at) != seen).map(|(_, app)| app)
+        })
+    }
+
     /// Draw the agent on screen, which also says who waits behind it, or the grid.
     pub fn draw(&mut self, frame: &mut Frame) {
         // The grid hides every agent.
-        let (all, shown) = (self.grid.is_some(), self.shown);
-        let hidden = self.list.iter().enumerate().filter(|(i, r)| (all || *i != shown) && r.app.needs_you());
-        let names: Vec<&str> = hidden.map(|(_, r)| r.app.name()).collect();
-        let waiting = match names[..] {
-            [] => None,
-            [one] => Some(format!("{one} needs you")),
-            [first, ..] => Some(format!("{first} and {} more need you", names.len() - 1)),
-        };
+        let mut hidden = self.waiting(self.grid.is_some());
+        let first = hidden.next().map(App::who);
+        let more = hidden.count();
+        let waiting = first.map(|first| match more {
+            0 => format!("{first} needs you"),
+            _ => format!("{first} and {more} more need you"),
+        });
         let cards = self.cards();
         let Some(grid) = &mut self.grid else {
             self.shown().waiting = waiting.map(|w| format!("{w} · ←"));
@@ -291,7 +322,10 @@ impl Agents {
         // The card of an agent that waits may be scrolled out of view, so the last row names it.
         let [room, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
         grid.draw(frame, room, &cards);
-        let line = self.list[self.shown].app.toast().map(str::to_owned).or(waiting).unwrap_or_default();
+        let toast = self.shown().toast().map(str::to_owned);
+        let level = self.level.as_ref().and_then(|level| self.at(level.agent));
+        let whose = level.map(|at| format!("Subagents of {} · ← goes back", self.list[at].app.name()));
+        let line = toast.or(waiting).or(whose).unwrap_or_default();
         let width = usize::from(status.width.saturating_sub(1));
         frame.buffer_mut().set_stringn(status.x + 1, status.y, line, width, Style::new().fg(Color::Yellow));
     }
@@ -300,35 +334,64 @@ impl Agents {
         if self.grid.is_none() {
             return Vec::new();
         }
+        if let Some(level) = &self.level {
+            let Some(at) = self.at(level.agent) else { return Vec::new() };
+            let children = self.list[at].app.children.iter().enumerate();
+            let children = children.filter(|(_, app)| level.line.is_none_or(|line| app.started_in(line)));
+            let current = |i| (at, Some(i)) == (self.shown, self.child);
+            return children.map(|(i, app)| app.card(i, current(i))).collect();
+        }
         self.list.iter().enumerate().map(|(i, r)| r.app.card(r.id, i == self.shown)).collect()
     }
 
     fn grid_input(&mut self, event: &Event) {
         let cards = self.cards();
         let Some(grid) = &mut self.grid else { return };
-        match grid.input(event, &cards) {
-            // Only subagents can be gone into, and they don't have cards yet.
-            grid::Outcome::None | grid::Outcome::Into(_) => {}
-            grid::Outcome::Close(id) => self.ended = !self.close_id(id),
-            grid::Outcome::Show(id) => {
+        let outcome = grid.input(event, &cards);
+        // In a level, a card's id is the subagent's place in its agent's list.
+        match (outcome, self.level.as_ref().map(|level| level.agent)) {
+            (grid::Outcome::None, _) => {}
+            (grid::Outcome::Show(at), Some(agent)) => {
+                (self.grid, self.level) = (None, None);
+                self.show_at(agent, Some(at));
+            }
+            (grid::Outcome::Back, Some(agent)) => {
+                self.level = None;
+                self.grid = Some(Grid::new(true).on(agent));
+            }
+            // Subagents aren't closed or started here, and are listed without levels of their own.
+            (_, Some(_)) => {}
+            (grid::Outcome::Into(id), None) => self.go_into(Level { agent: id, line: None }),
+            (grid::Outcome::Close(id), None) => self.ended = !self.close_id(id),
+            (grid::Outcome::Show(id), None) => {
                 self.grid = None;
                 self.show(id);
             }
-            grid::Outcome::Back => self.leave_grid(),
-            grid::Outcome::New => {
-                self.leave_grid();
+            (grid::Outcome::Back, None) => {
+                self.grid = None;
+                self.show_at(self.shown_id(), self.child);
+            }
+            (grid::Outcome::New, None) => {
+                self.grid = None;
+                // A subagent has no prompt to write it in.
+                self.show(self.shown_id());
                 self.shown().suggest(":new ");
             }
         }
     }
 
-    fn leave_grid(&mut self) {
-        self.grid = None;
-        self.show(self.shown_id());
+    fn go_into(&mut self, level: Level) {
+        (self.grid, self.level) = (Some(Grid::new(false)), Some(level));
     }
 
+    /// The agent or subagent on screen.
     pub fn shown(&mut self) -> &mut App {
-        &mut self.list[self.shown].app
+        let app = &mut self.list[self.shown].app;
+        match self.child {
+            // Subagents are never removed from their agent.
+            Some(at) => &mut app.children[at],
+            None => app,
+        }
     }
 
     pub fn apps(&mut self) -> impl Iterator<Item = &mut App> {
@@ -340,9 +403,10 @@ impl Agents {
         // An agent closed since then has no use for it.
         let Some(at) = self.at(id) else { return false };
         let app = &mut self.list[at].app;
-        let needed = app.needs_you();
+        let needs = |app: &App| (app.needs_you(), app.waiting_children().count());
+        let needed = needs(app);
         app.agent_event(event);
-        app.needs_you() != needed || at == self.shown || self.grid.is_some()
+        needs(app) != needed || at == self.shown || self.grid.is_some()
     }
 
     /// Only the grid, if open, or else the agent on screen gets input. Focus is about the window, so all of them hear of it.
@@ -355,8 +419,19 @@ impl Agents {
                 self.switched = Some(Instant::now());
             }
             event => {
-                self.shown().input(event);
-                if std::mem::take(&mut self.shown().open_grid) {
+                let app = self.shown();
+                app.input(event);
+                let (grid, entry) = (std::mem::take(&mut app.open_grid), app.open_children.take());
+                let (agent, by) = (self.shown_id(), self.child);
+                if let Some(at) = by {
+                    // An answer changes its live line.
+                    self.get(agent).refresh(at);
+                }
+                if let Some(entry) = entry {
+                    self.go_into(Level { agent, line: Some((by, entry)) });
+                } else if grid && by.is_some() {
+                    self.go_into(Level { agent, line: None });
+                } else if grid {
                     self.grid = Some(Grid::new(true));
                 }
             }
@@ -370,8 +445,9 @@ impl Agents {
     }
 
     pub fn window_title(&self) -> String {
-        let hidden = self.list.iter().enumerate().filter(|(i, r)| *i != self.shown && r.app.needs_you()).count();
-        let title = self.list[self.shown].app.window_title();
+        let hidden = self.waiting(false).count();
+        let app = &self.list[self.shown].app;
+        let title = self.child.map_or(app, |at| &app.children[at]).window_title();
         if hidden == 0 { title } else { format!("({hidden}) {title}") }
     }
 

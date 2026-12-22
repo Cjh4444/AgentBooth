@@ -135,7 +135,12 @@ impl App {
     /// What enter does with a prompt while the agent is busy.
     pub(super) fn send_hint(&self) -> Option<&'static str> {
         let busy = matches!(self.state, State::Starting | State::Working) || self.steering.sent.is_some();
-        if !busy || !self.panels.is_empty() || self.searching.is_some() || self.composer.text.starts_with(':') {
+        if !busy
+            || self.child.is_some()
+            || !self.panels.is_empty()
+            || self.searching.is_some()
+            || self.composer.text.starts_with(':')
+        {
             return None;
         }
         Some(if self.queue.is_empty() && self.steerable(&self.composer.text) {

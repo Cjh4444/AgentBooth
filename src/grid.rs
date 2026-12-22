@@ -20,15 +20,26 @@ const COLUMNS: usize = 2;
 /// How long after delete enter closes the card.
 const CONFIRM: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, PartialEq)]
-// Only subagents finish, and they don't have cards yet.
-#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CardState {
     Working,
     NeedsYou,
     Idle,
+    /// Only subagents finish.
     Done,
     Failed,
+}
+
+impl CardState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Working => "● working",
+            Self::NeedsYou => "⚠ needs you",
+            Self::Idle => "○ idle",
+            Self::Done => "✓ done",
+            Self::Failed => "✗ stopped",
+        }
+    }
 }
 
 /// All text is already cleaned by the caller.
@@ -68,7 +79,7 @@ enum Pick {
 
 #[derive(Default)]
 pub struct Grid {
-    /// Whether the last card is "+ new agent".
+    /// Whether these are agents, which can be closed, and the last card is "+ new agent".
     new_card: bool,
     selected: Option<Pick>,
     /// Where the selection was, for when its card goes away.
@@ -86,6 +97,11 @@ pub struct Grid {
 impl Grid {
     pub fn new(new_card: bool) -> Self {
         Self { new_card, ..Self::default() }
+    }
+
+    /// Start on a card.
+    pub fn on(self, id: usize) -> Self {
+        Self { selected: Some(Pick::Card(id)), ..self }
     }
 
     fn total(&self, cards: &[Card]) -> usize {
@@ -187,7 +203,7 @@ impl Grid {
                 };
             }
             // Another key confirms, so holding this one closes nothing.
-            KeyCode::Delete | KeyCode::Backspace => {
+            KeyCode::Delete | KeyCode::Backspace if self.new_card => {
                 self.armed = card.map(|c| (c.id, Instant::now()));
                 self.revealed = None;
                 None
@@ -265,16 +281,12 @@ impl Grid {
             let what = if last { "enter quits booth · esc keeps it" } else { "enter closes it · esc keeps it" };
             [(what.to_owned(), red), (card.unfinished.unwrap_or_default().to_owned(), red)]
         } else {
-            let mut state = match card.state {
-                CardState::Working => match card.since {
-                    Some(since) => format!("● working {}", short(since)),
-                    None => "● working".into(),
-                },
-                CardState::NeedsYou => format!("⚠ needs you: {}", card.line),
-                CardState::Idle => "○ idle".into(),
-                CardState::Done => "✓ done".into(),
-                CardState::Failed => "✗ stopped".into(),
-            };
+            let mut state = card.state.label().to_owned();
+            match (card.state, card.since) {
+                (CardState::Working, Some(since)) => state += &format!(" {}", short(since)),
+                (CardState::NeedsYou, _) => state += &format!(": {}", card.line),
+                _ => {}
+            }
             let mut extra = String::new();
             if card.unread > 0 {
                 extra += &format!(" · ✉ {}", card.unread);

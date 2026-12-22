@@ -170,6 +170,14 @@ impl Panel {
         panel
     }
 
+    /// Name who wants this, on the border and, where that is too narrow, above what is asked.
+    pub fn asked_by(&mut self, who: &str) {
+        self.title = format!("{who} wants to {}", self.title);
+        if let Body::Tool { titles, .. } = &mut self.body {
+            titles.insert(0, self.title.clone());
+        }
+    }
+
     pub fn is_permission(&self) -> bool {
         matches!(self.kind, Kind::Permission { .. })
     }

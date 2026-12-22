@@ -10,11 +10,11 @@ use agent_client_protocol::{
         schema::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
-            ElicitationFormCapabilities, ElicitationMode, Implementation, InitializeRequest, LoadSessionRequest,
-            McpServer, NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
+            ElicitationFormCapabilities, ElicitationMode, ElicitationScope, Implementation, InitializeRequest,
+            LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
             RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption,
             SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-            StopReason,
+            StopReason, SubagentCapabilities,
         },
     },
 };
@@ -36,6 +36,8 @@ pub enum ToAgent {
     /// Goes ahead of the next prompt, as a block of its own.
     Context(String),
     Cancel,
+    /// Stop one subagent, by its session id.
+    CancelChild(String),
     Set {
         id: String,
         value: String,
@@ -47,6 +49,8 @@ pub type Answers = BTreeMap<String, ElicitationContentValue>;
 pub type Reply<T> = Box<dyn FnOnce(Option<T>) + Send>;
 
 pub enum FromAgent {
+    /// An event and the session the agent says it's for: its own or a subagent's.
+    In(String, Box<FromAgent>),
     /// Whether the agent takes images. Comes before `Ready`.
     Images(bool),
     /// Whether the agent takes messages while it works. Comes before `Ready`.
@@ -142,7 +146,8 @@ async fn connect(
         .name("booth")
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
-                _ = updates.send(FromAgent::Update(Box::new(n.update)));
+                let update = FromAgent::Update(Box::new(n.update));
+                _ = updates.send(FromAgent::In(n.session_id.to_string(), Box::new(update)));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -155,7 +160,9 @@ async fn connect(
                     });
                     _ = responder.respond(RequestPermissionResponse::new(outcome));
                 });
-                _ = permissions.send(FromAgent::Permission(Box::new(r), reply));
+                let session = r.session_id.to_string();
+                let ask = FromAgent::Permission(Box::new(r), reply);
+                _ = permissions.send(FromAgent::In(session, Box::new(ask)));
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -172,17 +179,22 @@ async fn connect(
                     });
                     _ = responder.respond(CreateElicitationResponse::new(action));
                 });
-                _ = questions.send(FromAgent::Question { message: clean(&r.message), schema, reply });
+                let ask = FromAgent::Question { message: clean(&r.message), schema, reply };
+                _ = questions.send(match &form.scope {
+                    ElicitationScope::Session(s) => FromAgent::In(s.session_id.to_string(), Box::new(ask)),
+                    _ => ask,
+                });
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
             let elicitation = ElicitationCapabilities::new().form(ElicitationFormCapabilities::new());
+            let can = ClientCapabilities::new().elicitation(elicitation).subagents(SubagentCapabilities::new());
             let about = cx
                 .send_request(
                     InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(ClientCapabilities::new().elicitation(elicitation))
+                        .client_capabilities(can)
                         .client_info(Implementation::new("booth", env!("CARGO_PKG_VERSION"))),
                 )
                 .block_task()
@@ -238,6 +250,9 @@ async fn connect(
                         });
                     }
                     ToAgent::Cancel => cx.send_notification(CancelNotification::new(session.clone()))?,
+                    ToAgent::CancelChild(id) => {
+                        cx.send_notification(CancelNotification::new(SessionId::from(Arc::<str>::from(id))))?;
+                    }
                     ToAgent::Set { id, value } => {
                         let value = SessionConfigOptionValue::ValueId { value: value.into() };
                         let request = SetSessionConfigOptionRequest::new(session.clone(), id, value);

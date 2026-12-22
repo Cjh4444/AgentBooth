@@ -10,7 +10,7 @@ use similar::{ChangeTag, TextDiff};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    grid::cut,
+    grid::{CardState, cut},
     text::{Action, Row, clean, dim, lines, markdown, one_line, plain, spans_width, wrap},
     thumb::{Thumb, strip},
 };
@@ -31,6 +31,13 @@ pub enum Item {
     Thought(String),
     Tool(Tool),
     Todo(Vec<(PlanEntryStatus, String)>),
+    /// Subagents started together, as (name, state).
+    Subagents(Vec<(String, CardState)>),
+    /// What one session said to another, under a line that says which.
+    Message {
+        head: String,
+        text: String,
+    },
     Notice(String),
     Error(String),
 }
@@ -105,7 +112,7 @@ pub struct Held {
     near: Vec<(usize, bool, usize)>,
 }
 
-fn block_text(block: &ContentBlock) -> String {
+pub fn block_text(block: &ContentBlock) -> String {
     match block {
         ContentBlock::Text(t) => clean(&t.text),
         ContentBlock::Image(_) => "[image]".into(),
@@ -137,6 +144,39 @@ impl Transcript {
             e.item = item;
             self.changed(index);
         }
+    }
+
+    /// Add a subagent to the line at the end, or start one. Returns the entry, and its place there.
+    pub fn add_subagent(&mut self, name: String, state: CardState) -> (usize, usize) {
+        if !matches!(self.entries.last(), Some(Entry { item: Item::Subagents(_), .. })) {
+            self.push(Item::Subagents(Vec::new()));
+        }
+        let index = self.entries.len() - 1;
+        let Item::Subagents(list) = &mut self.entries[index].item else { return (index, 0) };
+        list.push((name, state));
+        let place = list.len() - 1;
+        self.changed(index);
+        (index, place)
+    }
+
+    pub fn set_subagent(&mut self, (index, place): (usize, usize), name: &str, state: CardState) {
+        let Some(Entry { item: Item::Subagents(list), .. }) = self.entries.get_mut(index) else { return };
+        if let Some(now) = list.get_mut(place)
+            && (now.0 != name || now.1 != state)
+        {
+            *now = (name.to_owned(), state);
+            self.changed(index);
+        }
+    }
+
+    /// Change the text of a message between sessions, or add to it.
+    pub fn set_message(&mut self, index: usize, new: &str, more: bool) {
+        let Some(Entry { item: Item::Message { text, .. }, .. }) = self.entries.get_mut(index) else { return };
+        if !more {
+            text.clear();
+        }
+        text.push_str(new);
+        self.changed(index);
     }
 
     pub fn len(&self) -> usize {
@@ -594,6 +634,21 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
                 lead(plain(text, style, inner), mark, style)
             })
             .collect(),
+        Item::Subagents(list) => {
+            let parts: String = list.iter().map(|(name, state)| format!(" · {name} {}", state.label())).collect();
+            let label = format!("▸ {} subagent{}{parts}", list.len(), if list.len() == 1 { "" } else { "s" });
+            let mut row = button(cut(&label, width), Action::Subagents(index));
+            if list.iter().any(|(_, state)| *state == CardState::NeedsYou) {
+                row.spans[0].1 = Style::new().fg(Color::Yellow);
+            }
+            vec![row]
+        }
+        Item::Message { head, text } => {
+            let style = Style::new().fg(Color::Magenta);
+            let mut rows = lead(plain(head, style, inner), "◂ ", style);
+            rows.extend(lead(markdown(text, inner), "  ", Style::new()));
+            rows
+        }
         Item::Notice(t) => lead(plain(t, dim(), inner), "· ", dim()),
         Item::Error(t) => {
             let red = Style::new().fg(Color::Red);

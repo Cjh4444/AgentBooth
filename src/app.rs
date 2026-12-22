@@ -1,10 +1,11 @@
 //! Application state, input handling and drawing.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -46,11 +47,13 @@ use crate::{
     transcript::{Item, Point, Transcript},
 };
 
-pub type Clipboard = Box<dyn Fn(&str) -> io::Result<()>>;
+type CopyText = dyn Fn(&str) -> io::Result<()>;
+pub type Clipboard = Box<CopyText>;
 /// Choices as (label, value).
 type Choices = Vec<(String, String)>;
 type PanelRows = Vec<(Row, Option<Target>)>;
 
+mod children;
 mod handoff;
 mod steer;
 
@@ -92,7 +95,18 @@ pub struct App {
     branch: String,
     wanted_mode: Option<String>,
     commands: UnboundedSender<ToAgent>,
-    clipboard: Clipboard,
+    clipboard: Rc<CopyText>,
+    /// Its subagents, in the order they were announced. They go when it does.
+    pub children: Vec<App>,
+    /// Set if this is a subagent.
+    child: Option<children::Child>,
+    /// Messages between this session and others, by id.
+    messages: HashMap<String, children::Message>,
+    /// How much came for sessions nobody announced.
+    strays: usize,
+    stop_warning: Option<children::StopWarning>,
+    /// The entry whose subagents the user asked to see.
+    pub open_children: Option<usize>,
     transcript: Transcript,
     composer: Composer,
     panels: VecDeque<Box<Panel>>,
@@ -191,8 +205,9 @@ pub fn tick(apps: &mut [&mut App]) {
         if let (Some((_, home)), Some(session)) = (&app.history, &app.session) {
             app.cache.poll(home, session);
         }
-        let attention = app.attention();
+        let attention = app.attention().or_else(|| app.waiting_children().find_map(|(_, c)| c.attention()));
         let state = match app.state {
+            State::Idle if app.running() > 0 => "working",
             State::Starting => "starting",
             State::Idle => "idle",
             State::Working => "working",
@@ -229,7 +244,13 @@ impl App {
             branch: String::new(),
             wanted_mode,
             commands,
-            clipboard,
+            clipboard: clipboard.into(),
+            children: Vec::new(),
+            child: None,
+            messages: HashMap::new(),
+            strays: 0,
+            stop_warning: None,
+            open_children: None,
             transcript: Transcript::default(),
             composer: Composer::default(),
             panels: VecDeque::new(),
@@ -294,16 +315,23 @@ impl App {
         }
     }
 
+    fn card_state(&self) -> CardState {
+        match self.state {
+            _ if self.needs_you() || self.waiting_children().next().is_some() => CardState::NeedsYou,
+            State::Starting | State::Working => CardState::Working,
+            // Its turn can end before its subagents do.
+            State::Idle if self.running() > 0 => CardState::Working,
+            State::Idle => self.child.as_ref().map_or(CardState::Idle, |c| c.end),
+            State::Gone => CardState::Failed,
+        }
+    }
+
     /// This agent's card in the grid.
     pub fn card(&self, id: usize, current: bool) -> Card {
-        let state = match self.state {
-            _ if self.needs_you() => CardState::NeedsYou,
-            State::Starting | State::Working => CardState::Working,
-            State::Idle => CardState::Idle,
-            State::Gone => CardState::Failed,
-        };
+        let state = self.card_state();
         let line = if state == CardState::NeedsYou {
-            self.attention().unwrap_or_default()
+            let child = || self.waiting_children().find_map(|(_, c)| c.attention());
+            self.attention().or_else(child).unwrap_or_default()
         } else {
             // From the end, as this runs for every card on each draw.
             let said = self.transcript.items().rev().find_map(|i| if let Item::Agent(t) = i { Some(t) } else { None });
@@ -319,13 +347,17 @@ impl App {
         Card {
             id,
             title: one_line(&title),
-            kind: one_line(&self.agent),
+            kind: match &self.child {
+                Some(c) if c.role.is_empty() || c.role == self.agent => "subagent".into(),
+                Some(c) => c.role.clone(),
+                None => one_line(&self.agent),
+            },
             state,
             line: one_line(&line),
-            since: (state == CardState::Working).then(|| self.since.elapsed()),
+            since: (state == CardState::Working && self.state != State::Idle).then(|| self.since.elapsed()),
             unread: self.news.unread,
-            children: 0,
-            children_waiting: 0,
+            children: self.children.len(),
+            children_waiting: self.waiting_children().count(),
             current,
             unfinished: self.unfinished(),
         }
@@ -409,7 +441,7 @@ impl App {
     /// Tell the user something happened, if they're looking elsewhere.
     fn alert(&mut self, what: &str) {
         if !self.focused {
-            self.notify.push(format!("{} {what}", self.name()));
+            self.notify.push(format!("{} {what}", self.who()));
         }
     }
 
@@ -467,6 +499,13 @@ impl App {
     // ---- From the agent ----
 
     pub fn agent_event(&mut self, event: FromAgent) {
+        let event = match event {
+            FromAgent::In(session, event) => match self.route(&session, *event) {
+                Some(event) => event,
+                None => return,
+            },
+            event => event,
+        };
         let needed = self.needs_you();
         self.handle(event);
         self.park_draft();
@@ -498,18 +537,31 @@ impl App {
             FromAgent::Steers(ok) => self.steering.ok = ok,
             FromAgent::Steered(answer) => self.steered(answer),
             FromAgent::Found(found) => self.found(found),
+            // `agent_event` has opened it, and nothing is for two sessions.
+            FromAgent::In(..) => {}
             FromAgent::Update(update) => self.update(*update),
-            FromAgent::Permission(request, reply) => {
+            FromAgent::Permission(mut request, reply) => {
                 if let Some(once) = self.own_tool(&request) {
                     return reply(Some(once));
                 }
+                if self.child.is_some() {
+                    // Comments on a plan go back as a prompt, which a subagent never gets.
+                    request.tool_call.fields.kind = None;
+                }
                 let known = self.transcript.tool_title(&request.tool_call.tool_call_id.to_string());
-                self.panels.push_back(Box::new(Panel::permission(*request, known, reply)));
+                let mut panel = Panel::permission(*request, known, reply);
+                if self.child.is_some() {
+                    panel.asked_by(&self.who());
+                }
+                self.panels.push_back(Box::new(panel));
                 if self.panels.len() == 1 {
                     self.review_plan();
                 }
             }
-            FromAgent::Question { message, schema, reply } => {
+            FromAgent::Question { mut message, schema, reply } => {
+                if self.child.is_some() {
+                    message = format!("{} asks: {message}", self.who());
+                }
                 self.panels.extend(Panel::question(message, &schema, reply).map(Box::new));
             }
             FromAgent::Turn(result) => {
@@ -517,7 +569,8 @@ impl App {
                 self.steering.closed = false;
                 self.cache.due = true;
                 self.read_branch();
-                if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) {
+                // With subagents still at work, the last of them says so.
+                if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) && self.running() == 0 {
                     self.alert("finished");
                 }
                 self.handoff_turn(&result);
@@ -544,6 +597,7 @@ impl App {
             FromAgent::Failed(message) => self.transcript.push(Item::Error(message)),
             FromAgent::Exited(reason) => {
                 self.cancel_panels();
+                self.children_gone();
                 self.state = State::Gone;
                 self.steered(Steered::Unsure("it stopped".into()));
                 self.handoff_gone();
@@ -555,6 +609,7 @@ impl App {
     }
 
     fn update(&mut self, update: SessionUpdate) {
+        let Some(update) = self.shared(None, update) else { return };
         if self.state == State::Working {
             let raw = match &update {
                 SessionUpdate::ToolCall(c) => c.raw_input.as_ref(),
@@ -735,6 +790,10 @@ impl App {
     }
 
     fn send(&mut self, command: ToAgent) {
+        // The channel is the agent's, so anything else would reach that instead of the subagent.
+        if self.child.is_some() && !matches!(command, ToAgent::CancelChild(_)) {
+            return;
+        }
         self.prompts += usize::from(matches!(command, ToAgent::Prompt(_) | ToAgent::Steer(_)));
         // A closed channel means the agent is gone, which Exited reports.
         _ = self.commands.send(command);
@@ -832,6 +891,8 @@ impl App {
         let mut drafts = self.draft.iter().chain(&self.searching).chain([&self.composer.text]);
         if self.state == State::Working || self.handoff.is_some() {
             Some("The agent is still working")
+        } else if self.running() > 0 {
+            Some("Its subagents are still working")
         } else if !self.queue.is_empty() {
             Some("A queued prompt isn't sent yet")
         } else if self.steering.sent.is_some() || self.steering.unsure {
@@ -912,7 +973,13 @@ impl App {
         }
     }
 
+    /// Cancel everything asked here, also by subagents.
     pub fn cancel_panels(&mut self) {
+        self.cancel_own_panels();
+        self.children.iter_mut().for_each(Self::cancel_own_panels);
+    }
+
+    fn cancel_own_panels(&mut self) {
         for p in self.panels.drain(..) {
             p.cancel();
         }
@@ -980,6 +1047,7 @@ impl App {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
             Event::Mouse(m) => self.mouse(m),
+            Event::Paste(_) if self.read_only() => self.say_read_only(),
             // Some terminals paste an image as nothing at all.
             Event::Paste(t) if t.is_empty() && self.panels.is_empty() => self.paste_image(),
             Event::Paste(t) if self.takes_image() && self.attach.paste_file(&t) => self.say("Reading the image..."),
@@ -1016,6 +1084,17 @@ impl App {
         }
         if !self.panels.is_empty() && self.panel_key(k) {
             return;
+        }
+        if self.read_only() {
+            match k.code {
+                // Opens a search below.
+                KeyCode::Char('f') if ctrl => {}
+                KeyCode::Char('d') if ctrl => return self.quit = true,
+                KeyCode::Esc if self.state == State::Working => return self.stop_child(),
+                KeyCode::Esc => return self.selection = None,
+                KeyCode::Char(_) | KeyCode::Enter | KeyCode::BackTab => return self.say_read_only(),
+                _ => return,
+            }
         }
         let completions = self.completions();
         match k.code {
@@ -1122,7 +1201,7 @@ impl App {
         if self.end_find() {
             return;
         }
-        if self.state == State::Working {
+        if self.state == State::Working && self.child.is_none() {
             self.stop();
         } else if !self.composer.text.is_empty() {
             self.composer.take();
@@ -1135,10 +1214,14 @@ impl App {
     }
 
     fn stop(&mut self) {
+        if !self.may_stop() {
+            return;
+        }
         self.send(ToAgent::Cancel);
         self.stop_steering();
         self.handoff_stop();
-        self.cancel_panels();
+        // A subagent that goes on still waits for its answer.
+        self.cancel_own_panels();
         self.park_draft();
         // Give queued prompts back rather than sending them after a stop.
         if !self.queue.is_empty() {
@@ -1247,6 +1330,10 @@ impl App {
     fn send_composer(&mut self) {
         if self.composer.text.trim().is_empty() {
             return;
+        }
+        // The search box is the only one it has, but any text can be typed there.
+        if self.child.is_some() && !self.composer.text.starts_with(":find ") {
+            return self.say_read_only();
         }
         if self.composer.text.starts_with(':') {
             let text = self.composer.take();
@@ -1484,6 +1571,7 @@ impl App {
                 self.top = Some(self.first_row());
                 self.transcript.toggle_group(i);
             }
+            Target::Row(Action::Subagents(i)) => self.open_children = Some(i),
             Target::Option(i) => {
                 // As with keys, a click just after it shows was meant for something else.
                 if self.panels.front_mut().is_some_and(|p| p.settled())
@@ -1620,6 +1708,9 @@ impl App {
         }
         if self.composer.text.is_empty() {
             let hint = match self.queue.len() {
+                _ if let Some(child) = &self.child => {
+                    format!("Subagent of {} · read-only · ← shows the others", child.of)
+                }
                 0 => format!("Message {}   / agent commands   : booth commands", self.agent),
                 n if !self.can_take_back() => format!("{n} queued: {}", one_line(&self.queue[n - 1])),
                 n if inner < 24 => format!("{n} queued · ↑"),
@@ -1627,7 +1718,7 @@ impl App {
             };
             frame.buffer_mut().set_stringn(composer.x + 2, text_y, hint, inner, dim());
         }
-        if self.panels.front().is_none_or(|p| p.takes_text()) {
+        if self.panels.front().is_none_or(|p| p.takes_text()) && !self.read_only() {
             frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, text_y + (cursor.1 - skip) as u16));
         }
         for (i, text) in alerts.iter().enumerate() {
@@ -1918,14 +2009,22 @@ impl App {
             (Some((text, _)), _) => (text.clone(), Color::Green),
             _ if self.needs_you() => ("needs you".into(), Color::Yellow),
             (_, State::Starting) => (format!("starting {}s", self.since.elapsed().as_secs()), Color::Yellow),
-            (_, State::Working) => (format!("working {}s · esc to stop", self.since.elapsed().as_secs()), Color::Cyan),
+            (_, State::Working) => {
+                let stop = if self.child.as_ref().is_none_or(|c| c.can_cancel) { " · esc to stop" } else { "" };
+                (format!("working {}s{stop}", self.since.elapsed().as_secs()), Color::Cyan)
+            }
+            (_, State::Idle) if self.child.is_some() => (self.card_state().label().into(), Color::Green),
+            (_, State::Idle) if self.running() > 0 => {
+                let n = self.running();
+                (format!("{n} subagent{} working", if n == 1 { "" } else { "s" }), Color::Cyan)
+            }
             (_, State::Idle) => ("ready".into(), Color::Green),
             (_, State::Gone) => ("stopped".into(), Color::Red),
         };
         let (state, color) = match &self.waiting {
             Some(others) if self.toast.is_none() => {
                 let own = match self.state {
-                    State::Idle if !self.needs_you() => String::new(),
+                    State::Idle if !self.needs_you() && self.running() == 0 => String::new(),
                     _ => format!(" · {}", state.split(" · ").next().unwrap_or_default()),
                 };
                 // In a narrow window, who waits matters more.
@@ -1943,6 +2042,7 @@ impl App {
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
 ← on an empty prompt shows all agents here · there: enter shows, delete then enter closes, esc goes back
+→ on an agent with subagents shows those, as a click on their line does · a subagent takes answers and esc, never a prompt
 ↑ on an empty prompt takes back the newest queued message, or an earlier prompt if none is queued
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll

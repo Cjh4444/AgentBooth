@@ -68,6 +68,8 @@ impl App {
         }
         let from = self.transcript.len();
         match self.state {
+            // A summary written now would miss what they find.
+            State::Idle if self.running() > 0 => self.say("Wait for its subagents to finish, or stop them first"),
             // A message the agent hasn't confirmed goes first.
             State::Idle if self.steering.sent.is_none() => {
                 // Not the user's words, so nothing in them is looked up as a file.

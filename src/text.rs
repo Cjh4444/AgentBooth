@@ -15,6 +15,8 @@ pub enum Action {
     /// Open or fold one entry, or the group of calls it is in.
     Toggle(usize),
     Group(usize),
+    /// Show the subagents an entry stands for.
+    Subagents(usize),
 }
 
 /// One terminal row. `content` is the column range holding real text, so a
