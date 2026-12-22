@@ -10,6 +10,8 @@ use serde::Deserialize;
 pub struct Config {
     #[serde(default)]
     pub agents: BTreeMap<String, AgentConfig>,
+    /// What the status line shows, in order.
+    pub status: Option<Vec<crate::status::Segment>>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -25,13 +27,16 @@ pub fn home() -> Result<PathBuf> {
 }
 
 pub fn agent(name: &str) -> Result<AgentConfig> {
+    find(read()?, name)
+}
+
+pub fn read() -> Result<Config> {
     let path = home()?.join(".config/acpx/config.toml");
     let text = match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         other => other.with_context(|| format!("Can't read {}", path.display()))?,
     };
-    let config: Config = toml::from_str(&text).with_context(|| format!("Problem in {}", path.display()))?;
-    find(config, name)
+    toml::from_str(&text).with_context(|| format!("Problem in {}", path.display()))
 }
 
 fn find(mut config: Config, name: &str) -> Result<AgentConfig> {

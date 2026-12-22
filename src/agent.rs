@@ -11,9 +11,10 @@ use agent_client_protocol::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
             ElicitationFormCapabilities, ElicitationMode, Implementation, InitializeRequest, LoadSessionRequest,
-            McpServer, NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-            RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionValue,
-            SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+            McpServer, NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
+            RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption,
+            SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+            StopReason, TextContent,
         },
     },
 };
@@ -37,6 +38,7 @@ pub enum FromAgent {
     Permission(Box<RequestPermissionRequest>, Reply<String>),
     Question { message: String, schema: serde_json::Value, reply: Reply<Answers> },
     Turn(Result<StopReason, String>),
+    Reported(Box<PromptResponse>),
     Options(Vec<SessionConfigOption>),
     Failed(String),
     Exited(Option<String>),
@@ -146,8 +148,12 @@ async fn connect(
                         let events = events.clone();
                         // The turn runs beside this loop so it can be cancelled.
                         tokio::spawn(async move {
-                            let result = request.block_task().await;
-                            _ = events.send(FromAgent::Turn(result.map(|r| r.stop_reason).map_err(|e| explain(&e))));
+                            let result = request.block_task().await.map_err(|e| explain(&e)).map(|r| {
+                                let reason = r.stop_reason;
+                                _ = events.send(FromAgent::Reported(Box::new(r)));
+                                reason
+                            });
+                            _ = events.send(FromAgent::Turn(result));
                         });
                     }
                     ToAgent::Cancel => cx.send_notification(CancelNotification::new(session.clone()))?,
