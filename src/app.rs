@@ -170,7 +170,10 @@ impl App {
 
     /// Whether the screen changes with time alone.
     pub fn animated(&self) -> bool {
-        self.state == State::Working || self.state == State::Starting || self.toast.is_some()
+        self.state == State::Working
+            || self.state == State::Starting
+            || self.toast.is_some()
+            || self.review.as_ref().is_some_and(Review::armed)
     }
 
     pub fn needs_you(&self) -> bool {
@@ -897,6 +900,7 @@ impl App {
         let (text, style) = match &self.toast {
             _ if hidden => ("The agent needs an answer · esc to see it".into(), Style::new().fg(Color::Yellow)),
             Some((text, _)) => (text.clone(), Style::new().fg(Color::Yellow)),
+            None if review.armed() => (review.status(), Style::new().fg(Color::Yellow)),
             None => (review.status(), dim()),
         };
         frame.buffer_mut().set_stringn(status.x + 1, status.y, text, usize::from(status.width) - 1, style);

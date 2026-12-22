@@ -16,6 +16,9 @@ use crate::{
 /// Keys typed as a plan opens were meant for the prompt.
 const SETTLE: Duration = Duration::from_millis(500);
 
+/// How long the second press of approve counts for.
+const CONFIRM: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Origin {
     /// The agent is waiting on an approval request.
@@ -51,7 +54,8 @@ pub struct Review {
     pub scroll: usize,
     /// Move the view to the cursor on the next draw.
     follow: bool,
-    approve_armed: bool,
+    /// When approve was first pressed. A second press only counts for a moment.
+    approve_armed: Option<Instant>,
     ready: Instant,
 }
 
@@ -78,7 +82,7 @@ impl Review {
             draft: None,
             scroll: 0,
             follow: true,
-            approve_armed: false,
+            approve_armed: None,
             ready: Instant::now() + if origin == Origin::Other { Duration::ZERO } else { SETTLE },
         }
     }
@@ -103,7 +107,16 @@ impl Review {
         list
     }
 
+    /// Whether one more press approves.
+    pub fn armed(&self) -> bool {
+        self.approve_armed.is_some_and(|t| t.elapsed() < CONFIRM)
+    }
+
     pub fn status(&self) -> String {
+        if self.armed() {
+            let without = if self.unsent() { " without your comments" } else { "" };
+            return format!("Press a again within 5 seconds to approve{without}");
+        }
         match (&self.draft, self.comments.len(), self.source != self.original) {
             (Some(_), ..) => "enter saves · shift+enter new line · esc discards".into(),
             (_, 0, false) => "esc closes".into(),
@@ -136,6 +149,9 @@ impl Review {
             self.ready = now + SETTLE;
             return Verdict::Open;
         }
+        if k.code != KeyCode::Char('a') {
+            self.approve_armed = None;
+        }
         match k.code {
             KeyCode::Up | KeyCode::Char('k') => self.go(self.cursor.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.go(self.cursor + 1),
@@ -163,7 +179,8 @@ impl Review {
         if self.draft.is_some() {
             return Verdict::Open;
         }
-        let armed = std::mem::take(&mut self.approve_armed);
+        let armed = self.armed();
+        self.approve_armed = None;
         match key {
             'v' => self.anchor = if self.anchor.is_some() { None } else { Some(self.cursor) },
             'c' => self.comment(),
@@ -181,9 +198,10 @@ impl Review {
                 };
             }
             'a' if self.origin != Origin::Other => {
-                if self.unsent() && !armed {
-                    self.approve_armed = true;
-                    return Verdict::Say("Your comments aren't sent. Press a again to approve without them".into());
+                // Approving an Approval opens the panel, which asks again. A File starts work at once.
+                if (self.unsent() || self.origin == Origin::File) && !armed {
+                    self.approve_armed = Some(Instant::now());
+                    return Verdict::Open;
                 }
                 return Verdict::Approve;
             }
@@ -399,13 +417,22 @@ mod tests {
     }
 
     #[test]
-    fn approving_with_unsent_comments_takes_two_presses() {
+    fn approving_takes_two_presses_close_together() {
         let mut r = review(Origin::File);
         write(&mut r, "x");
-        assert!(matches!(press(&mut r, KeyCode::Char('a')), Verdict::Say(_)));
+        assert_eq!(press(&mut r, KeyCode::Char('a')), Verdict::Open);
+        assert!(r.status().contains("without your comments"));
         press(&mut r, KeyCode::Down);
-        r.act('v');
-        assert!(matches!(press(&mut r, KeyCode::Char('a')), Verdict::Say(_)), "other actions disarm it");
+        assert_eq!(press(&mut r, KeyCode::Char('a')), Verdict::Open, "any other key disarms it");
+        r.approve_armed = Instant::now().checked_sub(CONFIRM);
+        assert_eq!(press(&mut r, KeyCode::Char('a')), Verdict::Open, "a late press starts over");
+        assert_eq!(press(&mut r, KeyCode::Char('a')), Verdict::Approve);
+    }
+
+    #[test]
+    fn a_plan_file_never_starts_on_one_press() {
+        let mut r = review(Origin::File);
+        assert_eq!(press(&mut r, KeyCode::Char('a')), Verdict::Open);
         assert_eq!(press(&mut r, KeyCode::Char('a')), Verdict::Approve);
     }
 
