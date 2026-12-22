@@ -120,6 +120,17 @@ fn main() -> Result<()> {
     failed.map_or(Ok(()), |e| Err(e).context("Can't start acpx again"))
 }
 
+/// Shows that a restart or `:reload` really picked up what was just installed.
+fn new_version(age: Duration) -> Option<String> {
+    let minutes = age.as_secs() / 60;
+    let ago = match minutes {
+        0 => "less than a minute ago".into(),
+        1 => "1 minute ago".into(),
+        _ => format!("{minutes} minutes ago"),
+    };
+    (minutes < 15).then(|| format!("Running the new acpx, installed {ago}."))
+}
+
 /// The installed acpx, which may be newer than this one. Fails if it couldn't
 /// start with the current settings.
 fn again(agent: &str) -> Result<Command> {
@@ -345,6 +356,8 @@ async fn session(
     let (mut app, mut events, agent) = start(cli, config, config::context(), cwd, bus);
     app.status = status::Status::load().unwrap_or_default();
     app.history = history_paths().ok();
+    let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
+    app.greeting = age.and_then(new_version);
     let mut next = None;
     let mut title = String::new();
     let mut ticked = Instant::now();

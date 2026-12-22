@@ -901,6 +901,17 @@ fn reloading_keeps_the_session_and_asks_before_losing_work() {
 }
 
 #[test]
+fn a_new_version_says_so_once() {
+    let mut r = Rig::new(80, 20);
+    r.app.greeting = crate::new_version(Duration::from_secs(130));
+    for _ in 0..2 {
+        r.app.agent_event(FromAgent::Ready { session: "s1".into(), options: Vec::new() });
+    }
+    assert_eq!(r.draw().join("\n").matches("new acpx, installed 2 minutes ago").count(), 1);
+    assert_eq!(crate::new_version(Duration::from_secs(3600)), None);
+}
+
+#[test]
 fn the_button_under_the_pointer_lights_up() {
     let mut r = Rig::new(60, 20);
     r.say("```sh\nls\n```");

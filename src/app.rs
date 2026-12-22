@@ -128,6 +128,8 @@ pub struct App {
     switch_armed: Option<(Session, Instant)>,
     /// Whether the main loop should start acpx again in this window.
     pub reload: bool,
+    /// Something to say once the agent is ready, below what it replays.
+    pub greeting: Option<String>,
     reload_armed: Option<Instant>,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
@@ -203,6 +205,7 @@ impl App {
             switch: None,
             switch_armed: None,
             reload: false,
+            greeting: None,
             reload_armed: None,
             options: Vec::new(),
             slash: Vec::new(),
@@ -381,6 +384,9 @@ impl App {
                 }
                 self.session = Some(session);
                 self.cache.due = true;
+                if let Some(text) = self.greeting.take() {
+                    self.transcript.push(Item::Notice(text));
+                }
                 self.options = options;
                 self.state = State::Idle;
                 self.use_wanted_mode();
