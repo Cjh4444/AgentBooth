@@ -879,6 +879,28 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
 }
 
 #[test]
+fn reloading_keeps_the_session_and_asks_before_losing_work() {
+    let room = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(90, 20);
+    r.app.use_bus(Ok(Bus::join(&room.path().join("acpx.db"), "/p".into(), "mock", Some("helper"), None).unwrap()));
+    r.run(":reload");
+    assert!(r.app.reload);
+    assert_eq!(r.app.reload_args(None), ["mock", "--name", "helper"], "there's nothing to resume yet");
+    assert_eq!(r.app.reload_args(Some("s0")), ["mock", "--resume", "s0"]);
+    r.app.reload_refused("bad\u{1b}[2J config");
+    assert!(!r.app.reload && r.draw().join("\n").contains("nothing was closed. bad config"));
+
+    r.run("hello");
+    r.run(":reload");
+    assert!(!r.app.reload && r.draw().join("\n").contains("still working. :reload again"));
+    r.run(":reload");
+    assert!(r.app.reload);
+    assert_eq!(r.app.reload_args(None), ["mock", "--resume", "s1"]);
+    r.app.session = Some("--name=x; rm".into());
+    assert_eq!(r.app.reload_args(None), ["mock", "--name", "helper"], "an agent can't add arguments");
+}
+
+#[test]
 fn the_button_under_the_pointer_lights_up() {
     let mut r = Rig::new(60, 20);
     r.say("```sh\nls\n```");

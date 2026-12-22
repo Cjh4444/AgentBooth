@@ -99,6 +99,7 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | `:name <name>` | rename this agent |
 | `:continue` | let paused messages go on |
 | `:help` | keys and commands |
+| `:reload` | start acpx and the agent again in this session, to use a new version or changed settings |
 | `:quit` | close acpx |
 
 Settings the agent offers, such as `:mode` and `:model`, show up in the list when you type `:`.

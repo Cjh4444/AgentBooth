@@ -101,6 +101,18 @@ see "Find a session"; see "No sessions found"
 $S send-keys -t $T Escape
 see "old answer"; see ready
 
+type_in hello
+see "[ Copy ]"
+sleep 0.6
+type_in ":reload"
+# The mock replays only its old conversation, so the new reply goes once acpx has started again.
+for _ in $(seq 50); do
+    $S capture-pane -t $T -p | grep -qF "[ Copy ]" || break
+    sleep 0.1
+done
+see "old answer"; see ready
+$S capture-pane -t $T -p | grep -qF "[ Copy ]" && { echo "FAILED: :reload did nothing" >&2; exit 1; }
+
 start --resume
 see "Find a session"; see "Type to search"
 

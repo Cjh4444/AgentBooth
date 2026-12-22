@@ -126,6 +126,9 @@ pub struct App {
     pub switch: Option<Session>,
     /// The session the user must choose again, and since when.
     switch_armed: Option<(Session, Instant)>,
+    /// Whether the main loop should start acpx again in this window.
+    pub reload: bool,
+    reload_armed: Option<Instant>,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
     completion: usize,
@@ -199,6 +202,8 @@ impl App {
             picker: None,
             switch: None,
             switch_armed: None,
+            reload: false,
+            reload_armed: None,
             options: Vec::new(),
             slash: Vec::new(),
             completion: 0,
@@ -700,6 +705,36 @@ impl App {
         }
     }
 
+    /// Ask the main loop for a reload. What it would lose has to be agreed to first.
+    fn reload_command(&mut self) {
+        let agreed = self.reload_armed.take().is_some_and(|since| since.elapsed() < SWITCH_CONFIRM);
+        if self.state == State::Starting {
+            self.say("The agent is still starting");
+        } else if let Some(what) = self.unfinished().filter(|_| !agreed) {
+            self.say(&format!("{what}. :reload again to drop it"));
+            self.reload_armed = Some(Instant::now());
+        } else {
+            self.reload = true;
+        }
+    }
+
+    pub fn reload_refused(&mut self, why: &str) {
+        self.reload = false;
+        self.transcript.push(Item::Error(format!("Couldn't reload, so nothing was closed. {}", clean(why))));
+    }
+
+    /// The arguments that start acpx again where this window is now. An agent has
+    /// nothing to resume before the first prompt, so then only the name is kept.
+    pub fn reload_args(&self, resumed: Option<&str>) -> Vec<String> {
+        let spoken = self.transcript.items().any(|i| matches!(i, Item::User(_)));
+        let id = self.session.as_deref().filter(|_| spoken).or(resumed).filter(|id| valid_id(id));
+        let (flag, value) =
+            id.map_or(("--name", self.bus.as_ref().map(|b| b.name.as_str())), |id| ("--resume", Some(id)));
+        let mut args = vec![self.agent.clone()];
+        args.extend(value.into_iter().flat_map(|v| [flag.to_owned(), v.to_owned()]));
+        args
+    }
+
     /// Wait for search results, forever if nobody is searching.
     pub async fn search_results(&mut self) {
         match &mut self.picker {
@@ -1042,6 +1077,7 @@ impl App {
         let (name, value) = line.split_once(' ').map_or((line, ""), |(n, v)| (n, v.trim()));
         match name {
             "quit" | "q" => return self.quit = true,
+            "reload" => return self.reload_command(),
             "review" => return self.review_command(value),
             "find" => return self.find_command(value),
             "handoff" => return self.handoff_command(value),
@@ -1136,6 +1172,7 @@ impl App {
                 list.push((":name".into(), "Rename this agent".into()));
                 list.push((":continue".into(), "Let paused agent messages go on".into()));
             }
+            list.push((":reload".into(), "Start acpx and the agent again, in this session".into()));
             list.push((":help".into(), "Keys and commands".into()));
             list.push((":quit".into(), "Close acpx".into()));
             list
@@ -1646,6 +1683,7 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
+:reload starts acpx and the agent again in this session, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists acpx's own";

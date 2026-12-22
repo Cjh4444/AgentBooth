@@ -106,14 +106,28 @@ fn main() -> Result<()> {
         hook(info);
     }));
     capture(enhanced)?;
-    let result = runtime.block_on(run(&mut terminal, enhanced, cli, config, cwd));
+    let mut reload = None;
+    let result = runtime.block_on(run(&mut terminal, enhanced, cli, config, cwd, &mut reload));
     restore(enhanced);
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
-    if let Some(command) = result? {
+    let resume = result?;
+    // The new acpx takes over this process, so this comes back only if it can't start.
+    let failed = reload.map(|mut again| std::os::unix::process::CommandExt::exec(&mut again));
+    if let Some(command) = resume {
         println!("To pick up again: {command}");
     }
-    Ok(())
+    failed.map_or(Ok(()), |e| Err(e).context("Can't start acpx again"))
+}
+
+/// The installed acpx, which may be newer than this one. Fails if it couldn't
+/// start with the current settings.
+fn again(agent: &str) -> Result<Command> {
+    config::agent(agent)?;
+    status::Status::load()?;
+    let program = std::env::current_exe()?;
+    anyhow::ensure!(program.is_file(), "acpx is no longer at {}", program.display());
+    Ok(Command::new(program))
 }
 
 /// Let the user change `text` in their editor. Returns what they saved.
@@ -162,6 +176,7 @@ async fn run(
     mut cli: Cli,
     mut config: config::AgentConfig,
     mut cwd: PathBuf,
+    reload: &mut Option<Command>,
 ) -> Result<Option<String>> {
     let (input_tx, mut input) = mpsc::unbounded_channel();
     // Reading the terminal blocks, so it gets a thread. It ends with the process.
@@ -224,7 +239,7 @@ async fn run(
         }
         let bus = bus.map_err(|e| e.to_string());
         let (resume, next) =
-            session(terminal, enhanced, &cli, config.clone(), cwd.clone(), bus, &mut input, &gate).await?;
+            session(terminal, enhanced, &cli, config.clone(), cwd.clone(), bus, &mut input, &gate, reload).await?;
         if next.is_none() {
             return Ok(resume);
         }
@@ -325,6 +340,7 @@ async fn session(
     bus: Result<Bus, String>,
     input: &mut UnboundedReceiver<Event>,
     gate: &Mutex<()>,
+    reload: &mut Option<Command>,
 ) -> Result<(Option<String>, Option<Session>)> {
     let (mut app, mut events, agent) = start(cli, config, config::context(), cwd, bus);
     app.status = status::Status::load().unwrap_or_default();
@@ -364,8 +380,18 @@ async fn session(
             }
             next = refused.is_none().then_some(session);
         }
+        if app.reload {
+            // Checked before closing anything, as above.
+            match again(&cli.agent) {
+                Ok(mut command) => {
+                    command.args(app.reload_args(cli.resume.as_deref()));
+                    *reload = Some(command);
+                }
+                Err(e) => app.reload_refused(&format!("{e:#}")),
+            }
+        }
         terminal.draw(|frame| app.draw(frame))?;
-        if next.is_some() {
+        if next.is_some() || reload.is_some() {
             break;
         }
         let wait = if app.animated() { TICK / 2 } else { TICK };
