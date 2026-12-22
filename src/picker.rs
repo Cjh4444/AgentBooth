@@ -653,6 +653,10 @@ pub mod tests {
         }
         let mut p = Picker::open(root.join("search.db"), root.clone(), root.join("here"), "claude", "walrus");
         answered(&mut p).await;
+        // Those may be from a search made mid-indexing: the finished index re-sends the
+        // question under the same number. Ask a new one, which only that index can answer.
+        p.ask();
+        answered(&mut p).await;
         assert_eq!(p.hits.len(), 2);
         p.press(KeyCode::BackTab);
         answered(&mut p).await;
