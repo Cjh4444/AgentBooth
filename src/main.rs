@@ -6,12 +6,14 @@ mod bus;
 mod cache;
 mod composer;
 mod config;
+mod grid;
 mod history;
 mod launch;
 mod mcp;
 mod panel;
 mod picker;
 mod review;
+mod run;
 mod status;
 mod text;
 mod thumb;
@@ -317,6 +319,7 @@ fn start(
     app.context = context.filter(|_| resume.is_none());
     app.resumed = resume.clone();
     app.attach.events = Some(event_tx.clone());
+    app.read_branch();
     let agent = tokio::spawn(agent::run(config, cwd, resume, tools, command_rx, event_tx));
     app.use_bus(bus);
     (app, events, agent)
@@ -399,6 +402,9 @@ async fn session(
         if std::mem::take(&mut agents.shown().close) && agents.agreed(Losing::Close) && !agents.close_shown() {
             break;
         }
+        if agents.ended {
+            break;
+        }
         if std::mem::take(&mut agents.shown().quit) && agents.agreed(Losing::Quit) {
             break;
         }
@@ -462,7 +468,7 @@ async fn session(
                     Ok(ready) => {
                         let (app, events, agent) = open(ready);
                         let new = agents.add(app, events, agent);
-                        if replace { agents.replace(by, new) } else { agents.show(new) }
+                        if replace { agents.replace(by, new) } else { agents.show_new(new) }
                     }
                     Err(e) => agents.get(by).refused(&format!("{e:#}")),
                 }
@@ -471,7 +477,11 @@ async fn session(
             () = tokio::time::sleep(wait) => stale = true,
         }
         // Handle everything that arrived meanwhile before drawing again.
-        while let Ok(event) = input.try_recv() {
+        // What the user asked of this agent comes first, as the next key may switch to another.
+        while !agents.ended
+            && !agents.shown().asked()
+            && let Ok(event) = input.try_recv()
+        {
             agents.input(event);
             stale = true;
         }

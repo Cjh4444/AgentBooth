@@ -2,7 +2,12 @@
 
 use std::time::Duration;
 
-use ratatui::{Frame, crossterm::event::Event};
+use ratatui::{
+    Frame,
+    crossterm::event::Event,
+    layout::{Constraint, Layout},
+    style::{Color, Style},
+};
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
@@ -12,6 +17,7 @@ use tokio::{
 use crate::{
     agent::FromAgent,
     app::{self, App, CONFIRM},
+    grid::{self, Card, Grid},
     launch::Launch,
 };
 
@@ -45,6 +51,10 @@ pub struct Agents {
     pub list: Vec<Running>,
     /// Which of the list is on screen. Private, so `show` is the only way to change it.
     shown: usize,
+    /// Open over the agent on screen, which then gets no input.
+    pub grid: Option<Grid>,
+    /// The user closed the last agent from the grid, so the window should close.
+    pub ended: bool,
     next_id: usize,
     /// Agents on their way out, and the session each had open.
     closing: Vec<(Option<Open>, JoinHandle<()>)>,
@@ -61,7 +71,16 @@ impl Agents {
         task: JoinHandle<()>,
     ) -> (Self, UnboundedReceiver<Tagged>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut agents = Self { list: Vec::new(), shown: 0, next_id: 0, closing: Vec::new(), warned: None, events: tx };
+        let mut agents = Self {
+            list: Vec::new(),
+            shown: 0,
+            grid: None,
+            ended: false,
+            next_id: 0,
+            closing: Vec::new(),
+            warned: None,
+            events: tx,
+        };
         agents.add(app, events, task);
         (agents, rx)
     }
@@ -105,6 +124,13 @@ impl Agents {
         &mut self.list[at].app
     }
 
+    /// Show an agent that has just started, unless the user is looking at the grid, where its card is.
+    pub fn show_new(&mut self, id: usize) {
+        if self.grid.is_none() {
+            self.show(id);
+        }
+    }
+
     /// Put a newly added agent in the place of another, which ends. The rest go on.
     pub fn replace(&mut self, old: usize, new: usize) {
         // It may have closed since.
@@ -118,15 +144,25 @@ impl Agents {
 
     /// Close the agent on screen and show the next. False if it's the only one, which closes with the window.
     pub fn close_shown(&mut self) -> bool {
+        self.close_id(self.shown_id())
+    }
+
+    fn close_id(&mut self, id: usize) -> bool {
+        let Some(at) = self.at(id) else { return true };
         if self.list.len() < 2 {
             return false;
         }
-        let gone = self.list.remove(self.shown);
-        let next = self.list[self.shown.min(self.list.len() - 1)].id;
+        let seen = self.shown_id();
+        let gone = self.list.remove(at);
+        let next = if seen == id { self.list[at.min(self.list.len() - 1)].id } else { seen };
         let name = gone.app.name().to_owned();
         let resume = self.end_one(gone).map(|c| format!(" To pick up again: {c}")).unwrap_or_default();
         self.show(next);
-        self.shown().note(&format!("Closed {name}.{resume}"));
+        let closed = format!("Closed {name}.{resume}");
+        self.shown().note(&closed);
+        if self.grid.is_some() {
+            self.shown().say(&closed);
+        }
         true
     }
 
@@ -186,17 +222,59 @@ impl Agents {
         (self.list.iter().map(|r| r.app.launch()).collect(), self.shown)
     }
 
-    /// Draw the agent on screen, which also says who waits behind it.
+    /// Draw the agent on screen, which also says who waits behind it, or the grid.
     pub fn draw(&mut self, frame: &mut Frame) {
-        let hidden = self.list.iter().enumerate().filter(|(i, r)| *i != self.shown && r.app.needs_you());
+        // The grid hides every agent.
+        let (all, shown) = (self.grid.is_some(), self.shown);
+        let hidden = self.list.iter().enumerate().filter(|(i, r)| (all || *i != shown) && r.app.needs_you());
         let names: Vec<&str> = hidden.map(|(_, r)| r.app.name()).collect();
         let waiting = match names[..] {
             [] => None,
-            [one] => Some(format!("{one} needs you · ←")),
-            [first, ..] => Some(format!("{first} and {} more need you · ←", names.len() - 1)),
+            [one] => Some(format!("{one} needs you")),
+            [first, ..] => Some(format!("{first} and {} more need you", names.len() - 1)),
         };
-        self.shown().waiting = waiting;
-        self.shown().draw(frame);
+        let cards = self.cards();
+        let Some(grid) = &mut self.grid else {
+            self.shown().waiting = waiting.map(|w| format!("{w} · ←"));
+            return self.shown().draw(frame);
+        };
+        // The card of an agent that waits may be scrolled out of view, so the last row names it.
+        let [room, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+        grid.draw(frame, room, &cards);
+        let line = self.list[self.shown].app.toast().map(str::to_owned).or(waiting).unwrap_or_default();
+        let width = usize::from(status.width.saturating_sub(1));
+        frame.buffer_mut().set_stringn(status.x + 1, status.y, line, width, Style::new().fg(Color::Yellow));
+    }
+
+    fn cards(&self) -> Vec<Card> {
+        if self.grid.is_none() {
+            return Vec::new();
+        }
+        self.list.iter().enumerate().map(|(i, r)| r.app.card(r.id, i == self.shown)).collect()
+    }
+
+    fn grid_input(&mut self, event: &Event) {
+        let cards = self.cards();
+        let Some(grid) = &mut self.grid else { return };
+        match grid.input(event, &cards) {
+            // Only subagents can be gone into, and they don't have cards yet.
+            grid::Outcome::None | grid::Outcome::Into(_) => {}
+            grid::Outcome::Close(id) => self.ended = !self.close_id(id),
+            grid::Outcome::Show(id) => {
+                self.grid = None;
+                self.show(id);
+            }
+            grid::Outcome::Back => self.leave_grid(),
+            grid::Outcome::New => {
+                self.leave_grid();
+                self.shown().suggest(":new ");
+            }
+        }
+    }
+
+    fn leave_grid(&mut self) {
+        self.grid = None;
+        self.show(self.shown_id());
     }
 
     pub fn shown(&mut self) -> &mut App {
@@ -214,14 +292,20 @@ impl Agents {
         let app = &mut self.list[at].app;
         let needed = app.needs_you();
         app.agent_event(event);
-        app.needs_you() != needed || at == self.shown
+        app.needs_you() != needed || at == self.shown || self.grid.is_some()
     }
 
-    /// Only the agent on screen gets input. Focus is about the window, so all of them hear of it.
+    /// Only the grid, if open, or else the agent on screen gets input. Focus is about the window, so all of them hear of it.
     pub fn input(&mut self, event: Event) {
         match event {
             Event::FocusGained | Event::FocusLost => self.apps().for_each(|app| app.input(event.clone())),
-            event => self.shown().input(event),
+            event if self.grid.is_some() => self.grid_input(&event),
+            event => {
+                self.shown().input(event);
+                if std::mem::take(&mut self.shown().open_grid) {
+                    self.grid = Some(Grid::new(true));
+                }
+            }
         }
     }
 

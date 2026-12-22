@@ -14,7 +14,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::text::{clean, one_line};
+use crate::{
+    run,
+    text::{clean, one_line},
+};
 
 const VERSION: i64 = 1;
 /// Messages one thread may hold before the user has to let it go on.
@@ -97,10 +100,9 @@ pub fn default_path() -> Result<PathBuf> {
 
 /// The git root, or the folder itself outside a repo.
 pub fn project(cwd: &Path) -> String {
-    let out = Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(cwd).output();
-    let root =
-        out.ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    let root = root.unwrap_or_else(|| cwd.to_owned());
+    let mut git = Command::new("git");
+    git.args(["rev-parse", "--show-toplevel"]).current_dir(cwd);
+    let root = run::output(git, "", run::GIT).map_or_else(|_| cwd.to_owned(), |root| root.trim().into());
     root.canonicalize().unwrap_or(root).to_string_lossy().into_owned()
 }
 

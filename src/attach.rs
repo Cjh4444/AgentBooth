@@ -38,6 +38,8 @@ const MENTIONS: usize = 200;
 /// The results of work done off the UI thread.
 pub enum Found {
     Files(Vec<String>),
+    /// The branch the agent's folder is on, or nothing.
+    Branch(String),
     /// A PNG in base64, and a preview if there can be one.
     Image(Result<(String, Option<Arc<Thumb>>), String>),
     /// The same for a pasted path, with what was pasted in case it can't be used.
@@ -60,7 +62,7 @@ pub struct Attach {
 }
 
 impl Attach {
-    fn work(&self, job: impl FnOnce() -> Found + Send + 'static) -> bool {
+    pub fn work(&self, job: impl FnOnce() -> Found + Send + 'static) -> bool {
         let Some(events) = self.events.clone() else { return false };
         std::thread::spawn(move || _ = events.send(FromAgent::Found(job())));
         true

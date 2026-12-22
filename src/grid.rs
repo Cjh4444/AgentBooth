@@ -1,0 +1,541 @@
+//! A full-window grid of cards, one per agent. It draws them and reads keys and
+//! the mouse; what a card stands for, and what happens to it, is the caller's.
+
+use std::time::{Duration, Instant};
+
+use ratatui::{
+    Frame,
+    crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
+    widgets::{Block, BorderType},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::text::{dim, plain};
+
+const HEIGHT: u16 = 4;
+const COLUMNS: usize = 2;
+/// How long the first delete counts.
+const CONFIRM: Duration = Duration::from_secs(5);
+/// Presses closer together than this come from a key held down, which many terminals don't tell apart.
+const HELD: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, PartialEq)]
+// Only subagents finish, and they don't have cards yet.
+#[allow(dead_code)]
+pub enum CardState {
+    Working,
+    NeedsYou,
+    Idle,
+    Done,
+    Failed,
+}
+
+/// All text is already cleaned by the caller.
+pub struct Card {
+    pub id: usize,
+    pub title: String,
+    pub kind: String,
+    pub state: CardState,
+    /// The last line of agent text, or what is being asked when it needs you.
+    pub line: String,
+    /// How long it has been working.
+    pub since: Option<Duration>,
+    pub unread: usize,
+    pub children: usize,
+    pub children_waiting: usize,
+    /// The agent you came from.
+    pub current: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    None,
+    Show(usize),
+    Into(usize),
+    Back,
+    New,
+    Close(usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Card(usize),
+    New,
+}
+
+#[derive(Default)]
+pub struct Grid {
+    /// Whether the last card is "+ new agent".
+    new_card: bool,
+    selected: Option<Pick>,
+    /// Where the selection was, for when its card goes away.
+    at: usize,
+    /// The first row of cards on screen.
+    top: usize,
+    /// The selection and the room when it was last scrolled into view.
+    revealed: Option<(usize, usize)>,
+    /// The card a second delete closes, and since when.
+    armed: Option<(usize, Instant)>,
+    /// When delete last came.
+    deleted: Option<Instant>,
+    targets: Vec<(Rect, Pick)>,
+    too_small: bool,
+}
+
+impl Grid {
+    pub fn new(new_card: bool) -> Self {
+        Self { new_card, ..Self::default() }
+    }
+
+    fn total(&self, cards: &[Card]) -> usize {
+        cards.len() + usize::from(self.new_card)
+    }
+
+    fn pick(cards: &[Card], at: usize) -> Pick {
+        cards.get(at).map_or(Pick::New, |c| Pick::Card(c.id))
+    }
+
+    /// Keep the selection on its card as cards come and go.
+    fn sync(&mut self, cards: &[Card]) {
+        let total = self.total(cards);
+        let found = match self.selected {
+            Some(Pick::Card(id)) => cards.iter().position(|c| c.id == id),
+            Some(Pick::New) => self.new_card.then_some(cards.len()),
+            None => cards.iter().position(|c| c.current),
+        };
+        // A card that went leaves its neighbour selected, not "+ new agent".
+        let last = if cards.is_empty() { total } else { cards.len() };
+        self.at = found.unwrap_or_else(|| self.at.min(last.saturating_sub(1)));
+        self.selected = (total > 0).then(|| Self::pick(cards, self.at));
+        // A first delete never counts for another card.
+        self.armed = self.armed.filter(|(id, _)| self.selected == Some(Pick::Card(*id)));
+    }
+
+    fn select(&mut self, cards: &[Card], at: usize) {
+        (self.at, self.selected) = (at, Some(Self::pick(cards, at)));
+        self.revealed = None;
+    }
+
+    pub fn input(&mut self, event: &Event, cards: &[Card]) -> Outcome {
+        self.sync(cards);
+        match event {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(*k, cards),
+            Event::Mouse(m) => match m.kind {
+                MouseEventKind::ScrollUp => {
+                    self.armed = None;
+                    self.top = self.top.saturating_sub(1);
+                    Outcome::None
+                }
+                // Drawing stops it at the last row.
+                MouseEventKind::ScrollDown => {
+                    self.armed = None;
+                    self.top += 1;
+                    Outcome::None
+                }
+                MouseEventKind::Down(MouseButton::Left) => self.click(Position::new(m.column, m.row), cards),
+                _ => Outcome::None,
+            },
+            _ => Outcome::None,
+        }
+    }
+
+    fn click(&mut self, at: Position, cards: &[Card]) -> Outcome {
+        self.armed = None;
+        let Some(&(_, pick)) = self.targets.iter().find(|(r, _)| r.contains(at)) else { return Outcome::None };
+        // It may have gone since it was drawn.
+        let index = match pick {
+            Pick::Card(id) => cards.iter().position(|c| c.id == id),
+            Pick::New => Some(cards.len()),
+        };
+        let Some(index) = index else { return Outcome::None };
+        self.select(cards, index);
+        match pick {
+            Pick::Card(id) => Outcome::Show(id),
+            Pick::New => Outcome::New,
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, cards: &[Card]) -> Outcome {
+        let armed = self.armed.take().filter(|(_, since)| since.elapsed() < CONFIRM);
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c')) {
+            return Outcome::Back;
+        }
+        // Nothing can be seen, so only leaving works.
+        if self.too_small {
+            return if k.code == KeyCode::Left { Outcome::Back } else { Outcome::None };
+        }
+        let (at, total) = (self.at, self.total(cards));
+        let card = cards.get(at);
+        let parent = card.filter(|c| c.children > 0).map(|c| c.id);
+        let right_column = at % COLUMNS == COLUMNS - 1;
+        let to = match k.code {
+            KeyCode::Left if right_column => Some(at - 1),
+            KeyCode::Left => return Outcome::Back,
+            KeyCode::Right if !right_column && at + 1 < total => Some(at + 1),
+            KeyCode::Right | KeyCode::Tab => return parent.map_or(Outcome::None, Outcome::Into),
+            KeyCode::Up => at.checked_sub(COLUMNS),
+            // Onto a last row that is one card short, too.
+            KeyCode::Down => (total > 0 && at / COLUMNS < (total - 1) / COLUMNS).then(|| (at + COLUMNS).min(total - 1)),
+            KeyCode::Enter => {
+                return match self.selected {
+                    Some(Pick::Card(id)) => Outcome::Show(id),
+                    Some(Pick::New) => Outcome::New,
+                    None => Outcome::None,
+                };
+            }
+            // A held key must not close anything.
+            KeyCode::Delete | KeyCode::Backspace if k.kind == KeyEventKind::Press => {
+                let held = self.deleted.replace(Instant::now()).is_some_and(|t| t.elapsed() < HELD);
+                let Some(id) = card.map(|c| c.id) else { return Outcome::None };
+                if held {
+                    self.armed = armed;
+                    return Outcome::None;
+                }
+                if armed.is_some_and(|(a, _)| a == id) {
+                    return Outcome::Close(id);
+                }
+                self.armed = Some((id, Instant::now()));
+                self.revealed = None;
+                None
+            }
+            _ => None,
+        };
+        if let Some(to) = to {
+            self.select(cards, to);
+        }
+        Outcome::None
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, cards: &[Card]) {
+        self.sync(cards);
+        self.targets.clear();
+        self.too_small = area.width < 20 || area.height < HEIGHT;
+        if self.too_small {
+            return frame.render_widget("Window too small", area);
+        }
+        let total = self.total(cards);
+        let rows = total.div_ceil(COLUMNS);
+        let fits = usize::from(area.height / HEIGHT);
+        if total > 0 && self.revealed != Some((self.at, fits)) {
+            let row = self.at / COLUMNS;
+            self.top = self.top.min(row).max((row + 1).saturating_sub(fits));
+            self.revealed = Some((self.at, fits));
+        }
+        self.top = self.top.min(rows.saturating_sub(fits));
+        let width = area.width / COLUMNS as u16;
+        for i in (self.top * COLUMNS..total).take(fits * COLUMNS) {
+            let (column, row) = ((i % COLUMNS) as u16, (i / COLUMNS - self.top) as u16);
+            let at = Rect::new(area.x + column * width, area.y + row * HEIGHT, width - 1, HEIGHT);
+            self.draw_card(frame, at, cards.get(i), i == self.at);
+            self.targets.push((at, Self::pick(cards, i)));
+        }
+    }
+
+    fn draw_card(&self, frame: &mut Frame, at: Rect, card: Option<&Card>, selected: bool) {
+        let color = match card.map(|c| c.state) {
+            Some(CardState::Working) => Color::Green,
+            Some(CardState::NeedsYou) => Color::Yellow,
+            Some(CardState::Failed) => Color::Red,
+            _ => Color::DarkGray,
+        };
+        let inner = usize::from(at.width.saturating_sub(4));
+        let current = card.is_some_and(|c| c.current);
+        let title = match card {
+            None => "+ new agent".to_owned(),
+            Some(c) => {
+                let mark = if current { "◆ " } else { "" };
+                let kind = format!(" · {}", c.kind);
+                let room = inner.saturating_sub(kind.width()).max(inner / 2);
+                cut(&format!("{}{kind}", cut(&format!("{mark}{}", c.title), room)), inner)
+            }
+        };
+        let mut style = Style::new();
+        if current {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if selected {
+            style = style.fg(Color::Cyan).add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        }
+        let block = Block::bordered()
+            .border_type(if selected { BorderType::Thick } else { BorderType::Plain })
+            .border_style(Style::new().fg(if selected { Color::Cyan } else { color }))
+            .title(ratatui::text::Line::styled(format!(" {title} "), style));
+        frame.render_widget(block, at);
+        let Some(card) = card else { return };
+
+        let text = Style::new().fg(color);
+        let armed = self.armed.is_some_and(|(id, since)| id == card.id && since.elapsed() < CONFIRM);
+        let rows = if armed {
+            let busy = match card.state {
+                CardState::Working => "Still working",
+                CardState::NeedsYou => "Still waiting on you",
+                _ => "",
+            };
+            let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+            [("delete again to close".to_owned(), red), (busy.to_owned(), red)]
+        } else {
+            let mut state = match card.state {
+                CardState::Working => match card.since {
+                    Some(since) => format!("● working {}", short(since)),
+                    None => "● working".into(),
+                },
+                CardState::NeedsYou => format!("⚠ needs you: {}", card.line),
+                CardState::Idle => "○ idle".into(),
+                CardState::Done => "✓ done".into(),
+                CardState::Failed => "✗ stopped".into(),
+            };
+            let mut extra = String::new();
+            if card.unread > 0 {
+                extra += &format!(" · ✉ {}", card.unread);
+            }
+            if card.children > 0 {
+                extra += &format!(" · {} sub", card.children);
+                if card.children_waiting > 0 {
+                    extra += &format!(" ({} ⚠)", card.children_waiting);
+                }
+            }
+            if card.state == CardState::NeedsYou {
+                // A long question runs on to the second row.
+                let mut wrapped = plain(&(state + &extra), text, inner.max(1)).into_iter();
+                let mut next = || wrapped.next().map_or_else(String::new, |r| r.slice(0..inner));
+                [(next(), text), (next(), text)]
+            } else {
+                state += &extra;
+                [(state, text), (card.line.clone(), dim())]
+            }
+        };
+        let room = at.inner(ratatui::layout::Margin::new(2, 1));
+        for ((row, style), y) in rows.iter().zip(room.y..room.bottom()) {
+            frame.buffer_mut().set_stringn(room.x, y, cut(row, inner), inner, *style);
+        }
+    }
+}
+
+/// `text` in at most `width` columns, ending in … if it was cut.
+fn cut(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut used = 0;
+    let mut out: String = text
+        .graphemes(true)
+        .take_while(|g| {
+            used += g.width();
+            used < width
+        })
+        .collect();
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
+fn short(time: Duration) -> String {
+    match time.as_secs() {
+        s @ ..60 => format!("{s}s"),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend, crossterm::event::MouseEvent};
+
+    use super::*;
+
+    fn card(id: usize) -> Card {
+        Card {
+            id,
+            title: format!("agent-{id}."),
+            kind: "claude".into(),
+            state: CardState::Idle,
+            line: String::new(),
+            since: None,
+            unread: 0,
+            children: 0,
+            children_waiting: 0,
+            current: false,
+        }
+    }
+
+    fn many(n: usize) -> Vec<Card> {
+        (0..n).map(card).collect()
+    }
+
+    fn screen(g: &mut Grid, cards: &[Card], width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| g.draw(f, f.area(), cards)).unwrap();
+        t
+    }
+
+    fn shown(g: &mut Grid, cards: &[Card], width: u16, height: u16) -> String {
+        let t = screen(g, cards, width, height);
+        let b = t.backend().buffer();
+        (0..height).map(|y| (0..width).map(|x| b[(x, y)].symbol()).collect::<String>() + "\n").collect()
+    }
+
+    fn press(g: &mut Grid, cards: &[Card], code: KeyCode) -> Outcome {
+        g.input(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), cards)
+    }
+
+    /// Press delete, with a pause before it.
+    fn delete(g: &mut Grid, cards: &[Card]) -> Outcome {
+        g.deleted = None;
+        press(g, cards, KeyCode::Delete)
+    }
+
+    fn mouse(g: &mut Grid, cards: &[Card], kind: MouseEventKind, column: u16, row: u16) -> Outcome {
+        g.input(&Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }), cards)
+    }
+
+    #[test]
+    fn arrows_move_go_into_and_back() {
+        let mut cards = many(3);
+        cards[1].children = 2;
+        let mut g = Grid::new(true);
+        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::None);
+        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::Into(1), "right-hand card with children");
+        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::Into(1));
+        assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::None);
+        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::None, "no children");
+        assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::Back);
+        assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::Back);
+        press(&mut g, &cards, KeyCode::Down);
+        press(&mut g, &cards, KeyCode::Right);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::New);
+        press(&mut g, &cards, KeyCode::Up);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1));
+        // A last card on the left has nothing to its right.
+        cards[2].children = 1;
+        let mut g = Grid::new(false);
+        press(&mut g, &cards, KeyCode::Right);
+        press(&mut g, &cards, KeyCode::Down);
+        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::Into(2), "down reached the short row");
+    }
+
+    #[test]
+    fn closing_takes_two_presses_on_the_same_card() {
+        let mut cards = many(3);
+        cards[0].state = CardState::Working;
+        let mut g = Grid::new(true);
+        assert_eq!(delete(&mut g, &cards), Outcome::None);
+        let text = shown(&mut g, &cards, 60, 12);
+        assert!(text.contains("delete again to close") && text.contains("Still working"), "{text}");
+        assert_eq!(delete(&mut g, &cards), Outcome::Close(0));
+
+        delete(&mut g, &cards);
+        press(&mut g, &cards, KeyCode::Right);
+        assert_eq!(delete(&mut g, &cards), Outcome::None, "moving disarms");
+        // The armed card goes away and another takes its place.
+        cards.remove(1);
+        assert_eq!(delete(&mut g, &cards), Outcome::None, "never another card");
+        assert_eq!(delete(&mut g, &cards), Outcome::Close(2));
+
+        delete(&mut g, &cards);
+        g.armed = g.armed.map(|(id, since)| (id, since - CONFIRM));
+        assert_eq!(delete(&mut g, &cards), Outcome::None, "too late");
+        let held = KeyEvent::new_with_kind(KeyCode::Delete, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(g.input(&Event::Key(held), &cards), Outcome::None);
+
+        // Most terminals send a held key as many presses.
+        g.armed = None;
+        for _ in 0..20 {
+            assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None, "one after another");
+        }
+        assert_eq!(delete(&mut g, &cards), Outcome::None);
+        assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None);
+        assert_eq!(delete(&mut g, &cards), Outcome::Close(2), "a press too soon doesn't use up the first");
+    }
+
+    #[test]
+    fn selection_stays_in_view_and_follows_its_card() {
+        let mut cards = many(30);
+        cards[20].current = true;
+        let mut g = Grid::new(true);
+        assert!(shown(&mut g, &cards, 60, 12).contains("◆ agent-20."), "starts on the current agent");
+        cards.drain(0..5);
+        assert!(shown(&mut g, &cards, 60, 12).contains("agent-20."));
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(20));
+        (0..40).for_each(|_| _ = press(&mut g, &cards, KeyCode::Down));
+        assert!(shown(&mut g, &cards, 60, 12).contains("+ new agent"));
+        (0..40).for_each(|_| _ = press(&mut g, &cards, KeyCode::Up));
+        assert!(
+            shown(&mut g, &cards, 60, 12).contains("agent-5.") || shown(&mut g, &cards, 60, 12).contains("agent-6.")
+        );
+        cards.truncate(1);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(5), "the neighbour of a gone card");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_and_a_click_shows() {
+        let cards = many(30);
+        let mut g = Grid::new(true);
+        shown(&mut g, &cards, 60, 12);
+        (0..99).for_each(|_| _ = mouse(&mut g, &cards, MouseEventKind::ScrollDown, 1, 1));
+        let text = shown(&mut g, &cards, 60, 12);
+        assert!(text.contains("+ new agent") && !text.contains("agent-0."), "{text}");
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(mouse(&mut g, &cards, down, 31, 1), Outcome::Show(27));
+        assert_eq!(mouse(&mut g, &cards, down, 1, 9), Outcome::New);
+        assert_eq!(mouse(&mut g, &cards, down, 59, 1), Outcome::None, "between and beside cards");
+        // Gone since it was drawn.
+        assert_eq!(mouse(&mut g, &cards[..3], down, 1, 1), Outcome::None);
+    }
+
+    #[test]
+    fn colours_and_marks_tell_cards_apart() {
+        let mut cards = many(4);
+        cards[0].current = true;
+        cards[1].state = CardState::NeedsYou;
+        cards[1].line = "Run the whole test suite now".into();
+        cards[2].state = CardState::Working;
+        cards[2].since = Some(Duration::from_secs(200));
+        cards[3].unread = 2;
+        let mut g = Grid::new(false);
+        let text = shown(&mut g, &cards, 56, 8);
+        for part in ["⚠ needs you: Run the", "test suite now", "● working 3m", "○ idle · ✉ 2", "┏ ◆ agent-0."]
+        {
+            assert!(text.contains(part), "{part} is missing:\n{text}");
+        }
+        let t = screen(&mut g, &cards, 56, 8);
+        let b = t.backend().buffer();
+        assert_eq!((b[(28, 0)].fg, b[(0, 4)].fg, b[(28, 4)].fg), (Color::Yellow, Color::Green, Color::DarkGray));
+    }
+
+    #[test]
+    fn odd_sizes_and_texts_do_not_crash() {
+        let mut cards = many(30);
+        for c in &mut cards {
+            c.title = "漢字".repeat(40);
+            c.kind = "gemini".repeat(20);
+            c.line = "漢".repeat(500);
+            c.state = CardState::NeedsYou;
+            (c.unread, c.children, c.children_waiting) = (usize::MAX, usize::MAX, 1);
+        }
+        cards[1].title.clear();
+        cards[1].kind.clear();
+        cards[1].line.clear();
+        for (w, h) in [(0, 0), (1, 1), (19, 30), (20, 3), (20, 4), (21, 5), (200, 60)] {
+            for list in [&cards[..], &[]] {
+                for new_card in [false, true] {
+                    let mut g = Grid::new(new_card);
+                    shown(&mut g, list, w, h);
+                    for code in [KeyCode::Down, KeyCode::Right, KeyCode::Delete, KeyCode::Enter, KeyCode::Up] {
+                        press(&mut g, list, code);
+                    }
+                    shown(&mut g, list, w, h);
+                }
+            }
+        }
+        let mut g = Grid::new(false);
+        assert_eq!(press(&mut g, &[], KeyCode::Enter), Outcome::None);
+        shown(&mut g, &cards, 20, 3);
+        press(&mut g, &cards, KeyCode::Delete);
+        assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None, "nothing unseen is closed");
+    }
+}

@@ -79,6 +79,10 @@ fn find(config: Config, name: &str) -> Result<AgentConfig> {
     let config = with_built_in(config);
     match config.agents.get(name) {
         Some(a) if a.command.is_empty() => bail!("Agent \"{name}\" has an empty command in config.toml."),
+        // `env`, which starts agents, would set a variable and run the next word instead.
+        Some(a) if a.command[0].contains('=') => {
+            bail!("The program for agent \"{name}\" has a = in its path, which booth can't start. Use a link to it.")
+        }
         Some(a) => Ok(a.clone()),
         None => {
             let known: Vec<_> = config.agents.keys().map(String::as_str).collect();
@@ -119,6 +123,8 @@ mod tests {
             toml::from_str("[agents.gemini]\ncommand = [\"x\"]\n[agents.qwen]\ncommand = [\"qwen\", \"--acp\"]")
                 .unwrap()
         };
+        let odd: Config = toml::from_str("[agents.odd]\ncommand = [\"/opt/a=b/agent\", \"rm\"]").unwrap();
+        assert!(find(odd, "odd").err().unwrap().to_string().contains("="), "env would run rm");
         assert_eq!(find(config(), "gemini").unwrap().command, ["x"]);
         assert_eq!(find(config(), "claude").unwrap().command, ["claude-agent-acp"]);
         assert!(find(config(), "nope").err().unwrap().to_string().contains("claude, gemini, qwen"));

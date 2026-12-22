@@ -1690,8 +1690,299 @@ async fn a_window_with_thirty_agents_stays_quick() {
     let start = Instant::now();
     agents.tick();
     screen(&mut agents, 80);
+    press(&mut agents, KeyCode::Left);
+    screen(&mut agents, 80);
     assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     let start = Instant::now();
     assert_eq!(agents.close().await.len(), 30);
     assert!(start.elapsed() < Duration::from_secs(6), "they share the time: {:?}", start.elapsed());
+}
+
+fn press(agents: &mut Agents, code: KeyCode) {
+    agents.input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn delete_twice(agents: &mut Agents) {
+    // Closer together, they count as one key held down.
+    std::thread::sleep(Duration::from_millis(110));
+    press(agents, KeyCode::Delete);
+    std::thread::sleep(Duration::from_millis(110));
+    press(agents, KeyCode::Delete);
+}
+
+fn window(agents: &mut Agents) -> String {
+    screen(agents, 80).concat()
+}
+
+#[tokio::test]
+async fn left_on_an_empty_prompt_shows_every_agent_and_keys_stay_in_the_grid() {
+    let (a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    agents.input(Event::Paste("x".into()));
+    press(&mut agents, KeyCode::Left);
+    assert!(agents.grid.is_none(), "left moves the cursor in a prompt");
+    press(&mut agents, KeyCode::Delete);
+    press(&mut agents, KeyCode::Left);
+    let title = json!({"sessionUpdate": "session_info_update",
+        "title": "\u{1b}]0;OWNED\u{7}\u{1b}[2Jfix\nit\u{202e}"});
+    let text = chunk("first\nlast \u{1b}]52;c;b3duZWQ=\u{7}words\u{1b}[31m\n```\n");
+    agents.list[1].app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(title).unwrap())));
+    agents.list[1].app.agent_event(text);
+    let screen = window(&mut agents);
+    assert!(screen.contains("mock: fix it · mock") && screen.contains("last words") && screen.contains("+ new agent"));
+    for bad in ["OWNED", "\u{1b}", "[2J", "[31m", "b3du", "\u{202e}"] {
+        assert!(!screen.contains(bad), "{bad:?} reached the screen");
+    }
+    agents.input(Event::Paste("typed at the grid".into()));
+    press(&mut agents, KeyCode::Char('z'));
+    assert_eq!(agents.shown().composer.text, "");
+    press(&mut agents, KeyCode::Right);
+    press(&mut agents, KeyCode::Enter);
+    assert!(agents.grid.is_none() && agents.shown_id() == 1);
+    agents.input(Event::Paste("hi".into()));
+    press(&mut agents, KeyCode::Enter);
+    assert!(matches!(b.sent.try_recv(), Ok(ToAgent::Prompt(_))));
+}
+
+#[tokio::test]
+async fn an_approval_that_came_behind_the_grid_is_not_answered_at_once() {
+    for leave in [KeyCode::Enter, KeyCode::Esc] {
+        let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+        let (mut agents, _events, _senders) = together(a.app, b.app);
+        press(&mut agents, KeyCode::Left);
+        let (ask, answer) = permission();
+        agents.shown().agent_event(ask);
+        assert!(window(&mut agents).contains("needs you: Run it"));
+        std::thread::sleep(Duration::from_millis(550));
+        press(&mut agents, KeyCode::Char('1'));
+        for row in 8..24 {
+            // Below the cards, where the options are on the screen behind.
+            click_at(&mut agents, (6, row));
+        }
+        assert!(answer.try_recv().is_err() && agents.grid.is_some());
+        press(&mut agents, leave);
+        press(&mut agents, KeyCode::Char('1'));
+        assert!(answer.try_recv().is_err(), "only now seen");
+        std::thread::sleep(Duration::from_millis(550));
+        press(&mut agents, KeyCode::Char('1'));
+        assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"));
+    }
+}
+
+#[tokio::test]
+async fn a_double_click_on_a_card_answers_nothing() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let (ask, answer) = permission();
+    agents.list[1].app.agent_event(ask);
+    press(&mut agents, KeyCode::Left);
+    window(&mut agents);
+    let mouse = |agents: &mut Agents, kind, column, row| {
+        agents.input(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    };
+    let down = MouseEventKind::Down(MouseButton::Left);
+    mouse(&mut agents, down, 45, 1);
+    assert_eq!(agents.shown_id(), 1);
+    let shown = window(&mut agents);
+    let at = shown.chars().collect::<Vec<_>>().chunks(80).position(|r| String::from_iter(r).contains("1. Yes"));
+    mouse(&mut agents, down, 6, at.unwrap() as u16);
+    assert!(answer.try_recv().is_err());
+    std::thread::sleep(Duration::from_millis(550));
+    mouse(&mut agents, down, 6, at.unwrap() as u16);
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"));
+}
+
+#[tokio::test]
+async fn closing_from_the_grid_ends_only_that_agent_and_new_fills_the_prompt() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let (ask, answer) = permission();
+    agents.list[1].app.agent_event(ask);
+    agents.show(1);
+    press(&mut agents, KeyCode::Left);
+    delete_twice(&mut agents);
+    assert_eq!((agents.list.len(), agents.shown_id()), (1, 0));
+    assert_eq!(answer.try_recv().unwrap(), None, "cancelled, never allowed");
+    assert!(agents.grid.is_some() && !agents.ended);
+    press(&mut agents, KeyCode::Right);
+    press(&mut agents, KeyCode::Enter);
+    assert!(agents.grid.is_none());
+    assert_eq!(agents.shown().composer.text, ":new ");
+    agents.shown().composer.set(String::new());
+    press(&mut agents, KeyCode::Left);
+    delete_twice(&mut agents);
+    assert!(agents.ended, "the window closes with its last agent");
+}
+
+#[test]
+fn a_new_agent_command_is_never_typed_into_an_answer_or_over_a_prompt() {
+    let mut r = Rig::new(80, 24);
+    r.kind("half a prompt");
+    let question = json!({"properties": {"q": {"type": "string"}}});
+    r.app.agent_event(FromAgent::Question { message: "?".into(), schema: question, reply: Box::new(|_| ()) });
+    r.app.suggest(":new ");
+    assert_eq!((r.app.composer.text.as_str(), r.app.draft.as_deref()), ("", Some("half a prompt")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_from_the_grid_neither_freezes_it_nor_hides_how_to_return() {
+    let (_room, a, b) = pair();
+    let stuck = tokio::spawn(std::future::pending());
+    let (mut agents, _events) = Agents::new(a.app, unbounded_channel().1, stuck);
+    agents.add(b.app, unbounded_channel().1, tokio::spawn(async {}));
+    agents.show(1);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Left);
+    let start = Instant::now();
+    delete_twice(&mut agents);
+    assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
+    assert_eq!((agents.list.len(), agents.shown_id()), (1, 1), "the one behind the grid stays there");
+    let said = "Closed claude. To pick up again: booth mock --resume claude";
+    assert!(screen(&mut agents, 80).last().unwrap().contains(said));
+    assert!(agents.refusal("mock", "claude").unwrap().contains("still closing"));
+    press(&mut agents, KeyCode::Esc);
+    assert!(window(&mut agents).contains(said), "it stays in the conversation");
+}
+
+#[tokio::test]
+async fn the_grid_keeps_up_with_agents_that_ask_start_or_stop() {
+    let (_room, a, b) = pair();
+    let (mut agents, mut events, [_, b_tx]) = together(a.app, b.app);
+    press(&mut agents, KeyCode::Left);
+    assert_eq!(screen(&mut agents, 80).last().unwrap().trim(), "");
+    let (ask, answer) = permission();
+    b_tx.send(ask).unwrap();
+    assert!(agents.event(events.recv().await.unwrap()));
+    let last = screen(&mut agents, 80).pop().unwrap();
+    assert!(last.contains("gemini needs you") && !last.contains('←'), "{last}");
+    agents.list[0].app.agent_event(permission().0);
+    assert!(screen(&mut agents, 80).last().unwrap().contains("claude and 1 more need you"));
+
+    b_tx.send(FromAgent::Exited(None)).unwrap();
+    assert!(agents.event(events.recv().await.unwrap()));
+    assert_eq!(answer.try_recv().unwrap(), None);
+    let seen = window(&mut agents);
+    assert!(seen.contains("✗ stopped") && seen.contains("claude needs you"), "{seen}");
+
+    // One that `:new` asked for before the grid opened must not take its keys.
+    let id = agents.add(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {}));
+    agents.show_new(id);
+    assert!(agents.grid.is_some() && agents.shown_id() == 0);
+    for (width, height) in [(0, 0), (1, 1), (20, 4), (30, 5), (200, 60)] {
+        Terminal::new(TestBackend::new(width, height)).unwrap().draw(|f| agents.draw(f)).unwrap();
+    }
+    press(&mut agents, KeyCode::Esc);
+    agents.show_new(id);
+    assert_eq!(agents.shown_id(), id);
+}
+
+#[tokio::test]
+async fn the_new_agent_card_offers_every_kind_from_the_first() {
+    let mut a = Rig::new(80, 24);
+    a.app.kinds = ["claude", "mock"].map(Into::into).to_vec();
+    a.app.completion = 1;
+    let (mut agents, _events, _senders) = together(a.app, Rig::new(80, 24).app);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Down);
+    press(&mut agents, KeyCode::Enter);
+    let seen = window(&mut agents);
+    assert!(seen.contains(":new mock") && seen.contains(":new claude"), "{seen}");
+    press(&mut agents, KeyCode::Enter);
+    assert!(agents.shown().asked());
+    assert_eq!(agents.shown().new.as_deref(), Some("mock"));
+}
+
+#[tokio::test]
+async fn a_click_on_a_card_does_not_copy_what_was_selected_there() {
+    let (a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    b.say("some words");
+    let (x, y) = find(&b.draw(), "some");
+    b.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    b.mouse(MouseEventKind::Drag(MouseButton::Left), x + 6, y);
+    b.mouse(MouseEventKind::Up(MouseButton::Left), x + 6, y);
+    assert_eq!(b.copied.borrow_mut().drain(..).count(), 1);
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    press(&mut agents, KeyCode::Left);
+    window(&mut agents);
+    click_at(&mut agents, (45, 1));
+    assert_eq!((agents.shown_id(), b.copied.borrow().len()), (1, 0));
+}
+
+#[test]
+fn a_plan_that_comes_back_or_was_covered_is_never_approved_at_once() {
+    use crate::picker::tests::fake;
+    let plan = |r: &mut Rig| r.app.open_review(Origin::File, "your plan".into(), "# Plan".into());
+    for covered in [false, true] {
+        let mut r = Rig::new(80, 24);
+        if covered {
+            r.app.picker = Some(fake("").0);
+            plan(&mut r);
+        } else {
+            plan(&mut r);
+            std::thread::sleep(Duration::from_millis(550));
+            r.press(KeyCode::Esc);
+        }
+        std::thread::sleep(Duration::from_millis(550));
+        if covered {
+            r.press(KeyCode::Esc);
+        } else {
+            // The agent asks about the same plan again.
+            plan(&mut r);
+        }
+        assert!(r.draw().join("").contains("Review your plan"));
+        r.kind("aa");
+        assert!(r.sent.try_recv().is_err(), "covered {covered}");
+        std::thread::sleep(Duration::from_millis(550));
+        r.kind("aa");
+        assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Prompt(_))), "covered {covered}");
+    }
+}
+
+#[test]
+fn the_branch_is_looked_up_without_waiting() {
+    let (_room, mut a, _b) = pair();
+    let git =
+        |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&a.app.cwd).status().unwrap().success());
+    git(&["symbolic-ref", "HEAD", "refs/heads/side\u{202e}line"]);
+    let (tx, mut events) = unbounded_channel();
+    a.app.attach.events = Some(tx);
+    a.app.read_branch();
+    assert_eq!(a.app.branch, "");
+    a.app.agent_event(events.blocking_recv().unwrap());
+    assert_eq!(a.app.branch, "sideline");
+    assert!(a.draw().join("\n").contains("(sideline)"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exactly_the_configured_program_runs_and_dies_with_its_agent() {
+    let room = tempfile::tempdir().unwrap();
+    let folder = room.path().canonicalize().unwrap().join("-S a b");
+    std::fs::create_dir(&folder).unwrap();
+    // It ignores being told to stop, and so does what it starts.
+    let script = "#!/bin/sh\ntrap '' TERM\necho \"$$ $1\" > ran\nwhile :; do sleep 1; done\n";
+    std::fs::write(folder.join("-v agent"), script).unwrap();
+    std::fs::set_permissions(folder.join("-v agent"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = config::AgentConfig { command: vec!["./-v agent".into(), "x=1 $(y)".into()], mode: None };
+    let (commands, rx) = unbounded_channel();
+    let agent = tokio::spawn(crate::agent::run(config, folder.clone(), None, None, rx, unbounded_channel().0));
+    let start = Instant::now();
+    let ran = loop {
+        match std::fs::read_to_string(folder.join("ran")) {
+            Ok(text) if text.ends_with('\n') => break text,
+            _ => assert!(start.elapsed() < Duration::from_secs(10), "never started"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let (pid, argument) = ran.trim().split_once(' ').unwrap();
+    assert_eq!(argument, "x=1 $(y)");
+    let running = || Command::new("kill").args(["-0", pid]).output().unwrap().status.success();
+    assert!(running());
+    let mut r = Rig::new(80, 24);
+    r.app.commands = commands;
+    crate::close(r.app, agent).await;
+    let start = Instant::now();
+    while running() {
+        assert!(start.elapsed() < Duration::from_secs(3), "it still runs");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

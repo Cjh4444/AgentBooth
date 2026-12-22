@@ -32,12 +32,14 @@ use crate::{
     cache::Cache,
     composer::Composer,
     config,
+    grid::{Card, CardState},
     history::{Session, valid_id},
     launch::Launch,
     mcp,
     panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
+    run,
     status::{Status, compact, labelled, level},
     text::{Action, Row, Spans, clean, dim, one_line, plain},
     thumb::strip,
@@ -140,6 +142,8 @@ pub struct App {
     pub resumed: Option<String>,
     /// Which agents behind this one need the user.
     pub waiting: Option<String>,
+    /// Whether the user asked to see all the window's agents.
+    pub open_grid: bool,
     /// Something to say once the agent is ready, below what it replays.
     pub greeting: Option<String>,
     options: Vec<SessionConfigOption>,
@@ -167,12 +171,10 @@ pub struct App {
 }
 
 pub fn pbcopy(text: &str) -> io::Result<()> {
-    use std::io::Write;
-    let mut child = Command::new("pbcopy").env("LC_CTYPE", "UTF-8").stdin(std::process::Stdio::piped()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
-    }
-    if child.wait()?.success() { Ok(()) } else { Err(io::Error::other("pbcopy failed")) }
+    let mut pbcopy = Command::new("pbcopy");
+    pbcopy.env("LC_CTYPE", "UTF-8");
+    // The window waits for this, but never long.
+    run::output(pbcopy, text, Duration::from_secs(1)).map(drop)
 }
 
 /// Check in with the other windows, once for all the agents in this one. Called about twice a second.
@@ -213,7 +215,7 @@ impl App {
         commands: UnboundedSender<ToAgent>,
         clipboard: Clipboard,
     ) -> Self {
-        let mut app = Self {
+        Self {
             title: agent.clone(),
             agent,
             cwd,
@@ -252,6 +254,7 @@ impl App {
             reload: false,
             resumed: None,
             waiting: None,
+            open_grid: false,
             greeting: None,
             options: Vec::new(),
             slash: Vec::new(),
@@ -271,9 +274,7 @@ impl App {
             rows: 0,
             targets: Vec::new(),
             review_lines: Vec::new(),
-        };
-        app.read_branch();
-        app
+        }
     }
 
     pub fn use_bus(&mut self, bus: Result<Bus, String>) {
@@ -281,6 +282,56 @@ impl App {
             Ok(bus) => self.bus = Some(bus),
             Err(e) => self.transcript.push(Item::Notice(format!("Messages between agents are off: {e}."))),
         }
+    }
+
+    /// This agent's card in the grid.
+    pub fn card(&self, id: usize, current: bool) -> Card {
+        let state = match self.state {
+            _ if self.needs_you() => CardState::NeedsYou,
+            State::Starting | State::Working => CardState::Working,
+            State::Idle => CardState::Idle,
+            State::Gone => CardState::Failed,
+        };
+        let line = if state == CardState::NeedsYou {
+            self.attention().unwrap_or_default()
+        } else {
+            let said = self.transcript.items().filter_map(|i| if let Item::Agent(t) = i { Some(t) } else { None });
+            let line =
+                said.last().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("```")));
+            // More than any card can show.
+            line.map(|l| l.chars().take(300).collect()).unwrap_or_default()
+        };
+        let title = if self.title == self.agent || self.title == self.name() {
+            self.name().to_owned()
+        } else {
+            format!("{}: {}", self.name(), self.title)
+        };
+        Card {
+            id,
+            title: one_line(&title),
+            kind: one_line(&self.agent),
+            state,
+            line: one_line(&line),
+            since: (state == CardState::Working).then(|| self.since.elapsed()),
+            unread: self.news.unread,
+            children: 0,
+            children_waiting: 0,
+            current,
+        }
+    }
+
+    /// Start a command for the user to finish. Never over an unsent prompt.
+    pub fn suggest(&mut self, text: &str) {
+        // While a question uses the editor, the prompt is set aside.
+        let prompt = self.draft.as_mut().unwrap_or(&mut self.composer.text);
+        if !prompt.is_empty() {
+            return self.say(&format!("Your prompt isn't sent yet, so {text}wasn't typed"));
+        }
+        match &mut self.draft {
+            Some(draft) => draft.push_str(text),
+            None => self.composer.set(text.into()),
+        }
+        self.completion = 0;
     }
 
     /// What other agents and alerts call this window.
@@ -372,15 +423,14 @@ impl App {
         }
     }
 
-    fn read_branch(&mut self) {
+    /// Look up the branch without waiting for it. Needs `attach.events`.
+    pub fn read_branch(&self) {
+        let mut git = Command::new("git");
         // A repository's own settings may name a program for git to run here.
-        let args = ["-c", "core.fsmonitor=false", "branch", "--show-current"];
-        let out = Command::new("git").args(args).current_dir(&self.cwd).output();
-        self.branch = out
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| one_line(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
+        git.args(["-c", "core.fsmonitor=false", "branch", "--show-current"]).current_dir(&self.cwd);
+        self.attach.work(move || {
+            Found::Branch(run::output(git, "", run::GIT).map_or_else(|_| String::new(), |b| one_line(&b)))
+        });
     }
 
     /// Whether the screen changes with time alone.
@@ -554,6 +604,8 @@ impl App {
         if !self.review.as_ref().is_some_and(|r| r.origin == origin && r.is_about(&source)) {
             self.review = Some(Review::new(origin, name, source));
         }
+        // One opened before is only now seen again.
+        self.review.iter_mut().for_each(Review::unsettle);
         self.reviewing = true;
         self.selection = None;
     }
@@ -626,6 +678,7 @@ impl App {
         if let Some(panel) = self.panels.front_mut() {
             panel.unsettle();
         }
+        self.review.iter_mut().for_each(Review::unsettle);
         let prompt = std::mem::take(&mut self.edit_prompt);
         match (result, &mut self.review) {
             (Ok(text), _) if prompt => {
@@ -766,8 +819,8 @@ impl App {
         }
         // Where things were when this was last on screen.
         self.targets.clear();
-        self.selection.take_if(|s| !s.moved);
-        self.pointer = None;
+        // The button release that follows a click on a card must not copy an old selection.
+        (self.selection, self.pointer) = (None, None);
     }
 
     /// Where this agent runs.
@@ -830,7 +883,7 @@ impl App {
     }
 
     pub fn input(&mut self, event: Event) {
-        let (covered, waiting) = (self.covered(), self.panels.len());
+        let (covered, waiting, searching) = (self.covered(), self.panels.len(), self.picker.is_some());
         match event {
             Event::FocusGained => self.focused = true,
             Event::FocusLost => (self.focused, self.pointer) = (false, None),
@@ -843,6 +896,10 @@ impl App {
             && let Some(panel) = self.panels.front_mut()
         {
             panel.unsettle();
+        }
+        // So does a plan that opened behind the list of sessions.
+        if searching && self.picker.is_none() {
+            self.review.iter_mut().for_each(Review::unsettle);
         }
         self.park_draft();
         self.attach.picker(self.composer.mention().is_some(), &self.cwd);
@@ -902,6 +959,10 @@ impl App {
                 };
             }
             _ => {}
+        }
+        if k.code == KeyCode::Left && k.modifiers.is_empty() && self.composer.text.is_empty() {
+            self.open_grid = true;
+            return;
         }
         if !self.panels.is_empty() && self.panel_key(k) {
             return;
@@ -1049,6 +1110,7 @@ impl App {
     fn found(&mut self, found: Found) {
         let image = match found {
             Found::Files(files) => return self.attach.listed(files),
+            Found::Branch(name) => return self.branch = name,
             Found::Image(image) => image,
             Found::ImageFile(_, Ok(image)) => Ok(image),
             // Leave the path as it was pasted. The agent may still be able to use it.
@@ -1387,6 +1449,17 @@ impl App {
         self.toast = Some((one_line(text), Instant::now()));
     }
 
+    /// What was last said, while it's new.
+    pub fn toast(&self) -> Option<&str> {
+        self.toast.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 2).map(|(text, _)| text.as_str())
+    }
+
+    /// Whether the user asked the window for something it hasn't done yet.
+    pub fn asked(&self) -> bool {
+        let waits = self.new.is_some() || self.switch.is_some() || self.edit.is_some();
+        waits || self.close || self.quit || self.reload
+    }
+
     fn first_row(&self) -> usize {
         let last = self.rows.saturating_sub(self.view.height.into());
         self.top.unwrap_or(last).min(last)
@@ -1411,7 +1484,7 @@ impl App {
             return;
         }
         self.targets.clear();
-        if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 2) {
+        if self.toast().is_none() {
             self.toast = None;
         }
         let waiting = self.needs_you();
@@ -1776,6 +1849,7 @@ impl App {
 }
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
+← on an empty prompt shows all agents here · there: enter shows, delete twice closes, esc goes back
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file

@@ -57,6 +57,7 @@ see "Review your plan"
 sleep 0.6
 $S send-keys -t $T e
 see "added in the editor"
+sleep 0.6
 $S send-keys -t $T c
 type_in "too short"
 see "└ too short"
