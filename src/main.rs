@@ -349,7 +349,7 @@ async fn session(
             let _gate = gate.lock();
             restore(enhanced);
             ratatui::restore();
-            let result = tokio::task::block_in_place(|| edit(&text)).map_err(|e| e.to_string());
+            let result = tokio::task::block_in_place(|| app.while_away(|| edit(&text))).map_err(|e| e.to_string());
             *terminal = ratatui::init();
             capture(enhanced)?;
             app.edited(result);

@@ -169,13 +169,17 @@ impl Panel {
         matches!(self.kind, Kind::Question(_))
     }
 
+    /// Ignore keys for a moment: the user is only now seeing this.
+    pub fn unsettle(&mut self) {
+        self.ready = Instant::now() + SETTLE;
+    }
+
     /// False while keys may still be meant for the prompt. Each such key restarts the wait.
     pub fn settled(&mut self) -> bool {
-        let now = Instant::now();
-        if now >= self.ready {
+        if Instant::now() >= self.ready {
             return true;
         }
-        self.ready = now + SETTLE;
+        self.unsettle();
         false
     }
 

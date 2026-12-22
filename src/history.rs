@@ -554,7 +554,8 @@ impl History {
         }
         let db = read_only(&path)?;
         let mut rows = db.prepare(
-            "SELECT conversation_id, title, workspace_uris, parent_conversation_id != '' FROM conversation_summaries
+            "SELECT conversation_id, coalesce(title, ''), coalesce(workspace_uris, ''),
+                 coalesce(parent_conversation_id, '') != '' FROM conversation_summaries
              WHERE conversation_id IS NOT NULL",
         )?;
         let rows = rows.query_map([], |r| {
@@ -942,6 +943,24 @@ mod tests {
         assert!(found(&h, "localtime").is_empty() && found(&h, "rawresult").is_empty());
         let s = h.sessions(&Filter::default()).unwrap().remove(0);
         assert_eq!((s.agent.as_str(), s.title.as_str(), s.folder), ("gemini", "River census", "/work/my app".into()));
+    }
+
+    #[test]
+    fn empty_agy_columns_cost_only_what_they_would_say() {
+        let home = Home::new();
+        let line = json!({"type": "USER_INPUT", "content": "<USER_REQUEST>otters</USER_REQUEST>"});
+        for id in ["g1", "g2", "g3"] {
+            append(&home.agy(id), &format!("{line}\n"));
+        }
+        home.agy_titles(&[("g1", "River census", "[\"file:///work/app\"]", ""), ("g2", "Helper", "[]", "g1")]);
+        let path = home.0.path().join(".gemini/antigravity-cli/conversation_summaries.db");
+        let db = Connection::open(path).unwrap();
+        db.execute("INSERT INTO conversation_summaries (conversation_id) VALUES ('g3')", []).unwrap();
+        let h = home.fresh();
+        assert_eq!(found(&h, "census"), ["g1"]);
+        let mut ids = found(&h, "otters");
+        ids.sort();
+        assert_eq!(ids, ["g1", "g3"], "g2 is a subagent");
     }
 
     #[test]

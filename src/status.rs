@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
-    process::Command,
+    process::{Child, Command},
     sync::oneshot::{self, error::TryRecvError},
 };
 
@@ -194,26 +194,40 @@ impl Runner {
     }
 }
 
+/// A program in a process group of its own. Dropping it before it's done kills the group.
+struct Group(Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // There's no id once the program has been waited for, so this can't hit a reused one.
+        if let Some(id) = self.0.id() {
+            _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{id}")]).status();
+        }
+    }
+}
+
 /// Run a program (no shell) and return the first line of what it printed,
 /// cleaned and cut short. `None` if it fails or takes longer than `timeout`.
 async fn run(argv: &[String], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(argv.first()?)
+    let child = Command::new(argv.first()?)
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let out = child.stdout.take()?;
-    // Running out of time drops this, which closes the pipe and kills the program.
+    let mut child = Group(child);
+    let out = child.0.stdout.take()?;
+    // Running out of time drops this, which closes the pipe and kills everything it started.
     let work = async move {
         let mut head = Vec::new();
         let mut out = out.take(OUTPUT_BYTES);
         out.read_to_end(&mut head).await.ok()?;
         // Read the rest and throw it away, so a long output still finishes.
         tokio::io::copy(&mut out.into_inner(), &mut tokio::io::sink()).await.ok()?;
-        child.wait().await.ok()?.success().then_some(head)
+        child.0.wait().await.ok()?.success().then_some(head)
     };
     let head = tokio::time::timeout(timeout, work).await.ok()??;
     let line = String::from_utf8_lossy(&head).lines().map(one_line).find(|l| !l.is_empty())?;
@@ -252,6 +266,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(run(&sh("echo hi; exit 1"), TIMEOUT).await, None);
         assert_eq!(run(&["/no/such/program".into()], TIMEOUT).await, None);
+    }
+
+    #[tokio::test]
+    async fn running_out_of_time_also_ends_what_the_command_started() {
+        let room = tempfile::tempdir().unwrap();
+        let path = |name: &str| room.path().join(name);
+        let script =
+            format!("(touch '{}'; sleep 1; touch '{}') & wait", path("began").display(), path("ran").display());
+        assert_eq!(run(&sh(&script), Duration::from_millis(400)).await, None);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(path("began").exists() && !path("ran").exists());
     }
 
     #[tokio::test]

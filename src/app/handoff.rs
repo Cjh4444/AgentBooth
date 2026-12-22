@@ -1,6 +1,8 @@
 //! `:handoff <name>`, and the context line a new session starts with.
 
 use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
     path::Path,
     process::Command,
     sync::mpsc::{self, TryRecvError},
@@ -186,15 +188,34 @@ fn cut(text: &str, limit: usize) -> String {
     format!("{}{CUT}", &text[..end])
 }
 
-/// Names only. The repository's own file system monitor is a program, so it stays off.
+/// Names only. Programs the repository's settings name stay off: its file system monitor,
+/// its filters, and those of submodules, which are only checked for a different commit.
+/// A file a filter changes, as Git LFS does, may be listed although it's the same.
 fn changed_files(cwd: &Path) -> String {
-    let out = Command::new("git")
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
+    let status = || {
+        let args = ["config", "--null", "--name-only", "--get-regexp", r"^filter\."];
+        let filters = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+        // 1 means there are none.
+        if !matches!(filters.status.code(), Some(0 | 1)) {
+            return None;
+        }
+        let mut git = Command::new("git");
+        let mut count = 0;
+        for key in filters.stdout.split(|b| *b == 0).filter(|k| !k.is_empty()) {
+            // Empty means no program, and not required. A name may hold a `=`, which `-c` would split at.
+            git.env(format!("GIT_CONFIG_KEY_{count}"), OsStr::from_bytes(key));
+            git.env(format!("GIT_CONFIG_VALUE_{count}"), "");
+            count += 1;
+        }
+        git.env("GIT_CONFIG_COUNT", count.to_string())
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
+            .args(["status", "--porcelain", "--ignore-submodules=dirty"])
+            .current_dir(cwd)
+            .output()
+            .ok()
+    };
+    match status() {
+        Some(o) if o.status.success() => {
             let list = clean(&String::from_utf8_lossy(&o.stdout));
             if list.is_empty() { "none".into() } else { cut(list.trim_end(), FILES_BYTES) }
         }
@@ -216,5 +237,39 @@ mod tests {
         git(&["config", "core.fsmonitor", "touch monitor-ran; false"]);
         assert_eq!(changed_files(repo.path()), "none");
         assert!(!repo.path().join("monitor-ran").exists());
+    }
+
+    #[test]
+    fn listing_changes_never_runs_the_repositorys_filters() {
+        let room = tempfile::tempdir().unwrap();
+        let (repo, marker) = (room.path().join("repo"), room.path().join("ran"));
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |folder: &Path, args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "advice.addEmbeddedRepo=false"];
+            assert!(Command::new("git").args(who).args(args).current_dir(folder).status().unwrap().success());
+        };
+        let program = format!("touch '{}'; cat", marker.display());
+        let write = |folder: &Path, text: &str| {
+            for name in ["a.clean", "b.process"] {
+                std::fs::write(folder.join(name), text).unwrap();
+            }
+        };
+        for folder in [&sub, &repo] {
+            git(folder, &["init", "-q"]);
+            write(folder, "old");
+            std::fs::write(folder.join(".gitattributes"), "*.clean filter=a=b\n*.process filter=p\n").unwrap();
+            git(folder, &["add", "."]);
+            git(folder, &["commit", "-qm", "x"]);
+            git(folder, &["config", "filter.a=b.clean", &program]);
+            git(folder, &["config", "filter.a=b.required", "true"]);
+            git(folder, &["config", "filter.p.process", &program]);
+            // The same size, so git has to read them to compare.
+            write(folder, "new");
+        }
+        assert_eq!(changed_files(&repo), " M a.clean\n M b.process");
+        assert!(!marker.exists());
+        Command::new("git").arg("status").current_dir(&repo).output().unwrap();
+        assert!(marker.exists(), "the filters do run without this");
     }
 }

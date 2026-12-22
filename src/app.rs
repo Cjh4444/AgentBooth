@@ -559,7 +559,17 @@ impl App {
         self.reviewing = false;
     }
 
+    /// Do something that blocks the window, such as an editor, without looking closed to the others.
+    pub fn while_away<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _open = self.bus.as_ref().and_then(Bus::keep_open);
+        work()
+    }
+
     pub fn edited(&mut self, result: Result<String, String>) {
+        // The editor hid it.
+        if let Some(panel) = self.panels.front_mut() {
+            panel.unsettle();
+        }
         let prompt = std::mem::take(&mut self.edit_prompt);
         match (result, &mut self.review) {
             (Ok(text), _) if prompt => {
@@ -688,11 +698,24 @@ impl App {
 
     // ---- From the user ----
 
+    /// Whether the picker or a review hides the panels.
+    fn covered(&self) -> bool {
+        self.picker.is_some() || (self.reviewing && self.review.is_some())
+    }
+
     pub fn input(&mut self, event: Event) {
+        let (covered, waiting) = (self.covered(), self.panels.len());
         match event {
             Event::FocusGained => self.focused = true,
             Event::FocusLost => self.focused = false,
             event => self.user_event(event),
+        }
+        // A panel that was behind something shows only now, however long ago it came.
+        if !self.covered()
+            && (covered || self.panels.len() < waiting)
+            && let Some(panel) = self.panels.front_mut()
+        {
+            panel.unsettle();
         }
         self.park_draft();
         self.attach.picker(self.composer.mention().is_some(), &self.cwd);
@@ -895,8 +918,9 @@ impl App {
             Found::Files(files) => return self.attach.listed(files),
             Found::Image(image) => image,
         };
-        let mut unsent = self.queue.iter().chain(&self.draft).chain(&self.searching).cloned().collect::<String>();
-        unsent.push_str(&self.composer.text);
+        // On lines of their own, so a quoted line can't hide the start of the next prompt.
+        let unsent = self.queue.iter().chain(&self.draft).chain(&self.searching).chain([&self.composer.text]);
+        let unsent = unsent.map(String::as_str).collect::<Vec<_>>().join("\n");
         match (self.attach.pasted(image, &unsent), self.draft.as_mut().or(self.searching.as_mut())) {
             (Ok(marker), Some(draft)) => draft.push_str(&marker),
             (Ok(marker), None) => self.composer.insert(&marker),

@@ -178,14 +178,19 @@ impl Attach {
     }
 }
 
-fn image_numbers(text: &str) -> impl Iterator<Item = usize> {
-    text.split("[image ").skip(1).filter_map(|s| s.split_once(']')?.0.parse().ok())
+/// The lines that can attach something. Comments on a plan quote the agent, which
+/// mustn't choose files or images.
+fn own_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !l.starts_with('>'))
 }
 
-/// What follows each `@` that starts a word. Quoted lines are skipped: comments on
-/// a plan quote the agent, which mustn't choose files.
+fn image_numbers(text: &str) -> impl Iterator<Item = usize> {
+    own_lines(text).flat_map(|l| l.split("[image ").skip(1)).filter_map(|s| s.split_once(']')?.0.parse().ok())
+}
+
+/// What follows each `@` that starts a word.
 fn mentions(text: &str) -> impl Iterator<Item = &str> {
-    text.lines().filter(|l| !l.starts_with('>')).flat_map(|line| {
+    own_lines(text).flat_map(|line| {
         line.match_indices('@').filter_map(|(i, _)| {
             let rest = &line[i + 1..];
             if line[..i].chars().next_back().is_some_and(|c| !c.is_whitespace()) {

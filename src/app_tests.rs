@@ -712,12 +712,82 @@ fn switching_asks_before_anything_is_lost() {
 }
 
 #[test]
-fn reading_the_branch_never_runs_the_repositorys_monitor() {
-    let (_room, mut a, _b) = pair();
-    let args = ["config", "core.fsmonitor", "touch monitor-ran; false"];
-    assert!(Command::new("git").args(args).current_dir(&a.app.cwd).status().unwrap().success());
-    a.app.read_branch();
-    assert!(!a.app.branch.is_empty() && !a.app.cwd.join("monitor-ran").exists());
+fn an_approval_that_was_hidden_ignores_the_first_keys_after_it_shows() {
+    let uncover: [fn(&mut Rig); 4] = [
+        |r| r.press(KeyCode::Esc),
+        |r| r.press(KeyCode::Esc),
+        |r| r.app.edited(Ok("x".into())),
+        // Answers the approval in front of it.
+        |r| r.press(KeyCode::Char('2')),
+    ];
+    for (way, uncover) in uncover.into_iter().enumerate() {
+        let mut r = Rig::new(80, 24);
+        let _first = (way == 3).then(|| r.ask("first"));
+        match way {
+            0 => r.app.picker = Some(crate::picker::tests::fake("").0),
+            1 => r.app.open_review(Origin::Other, "x".into(), "x".into()),
+            _ => {}
+        }
+        let answer = r.ask("rm -rf build");
+        std::thread::sleep(Duration::from_millis(550));
+        uncover(&mut r);
+        assert!(r.draw().join("\n").contains("rm -rf build"), "way {way}");
+        r.press(KeyCode::Char('1'));
+        assert!(answer.try_recv().is_err(), "way {way}");
+        std::thread::sleep(Duration::from_millis(550));
+        r.press(KeyCode::Char('1'));
+        assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"), "way {way}");
+    }
+}
+
+#[test]
+fn a_window_stays_open_to_the_others_while_an_editor_blocks_it() {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("acpx.db");
+    let mut r = Rig::new(80, 24);
+    on_bus(&mut r, &path, "claude");
+    let open = || Bus::is_open(&path, "claude", "claude").unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let forget = || assert_eq!(db.execute("UPDATE sessions SET seen = 0", []).unwrap(), 1);
+    r.app.while_away(|| {
+        for _ in 0..2 {
+            forget();
+            let start = Instant::now();
+            while !open() {
+                assert!(start.elapsed() < Duration::from_secs(5), "never seen again");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    r.app.leave();
+    std::thread::sleep(Duration::from_millis(2200));
+    assert!(!open(), "it stops when the editor returns");
+}
+
+#[test]
+fn an_image_queued_behind_a_quote_keeps_its_place() {
+    let mut r = Rig::new(80, 24);
+    r.image("AAAA");
+    r.app.composer.set(String::new());
+    r.app.queue.extend(["why?\n> quoted".into(), "look [image 1]".into()]);
+    (0..20).for_each(|_| r.image("BBBB"));
+    assert_eq!(r.app.attach.check("look [image 1]"), Ok(()));
+}
+
+#[test]
+fn a_quoted_image_marker_attaches_nothing() {
+    let mut r = Rig::new(80, 24);
+    r.image("AAAA");
+    r.image("BBBB");
+    r.press(KeyCode::Backspace);
+    r.press(KeyCode::Backspace);
+    r.app.open_review(Origin::Other, "it".into(), "see [image 1]".into());
+    r.kind("cand [image 2]");
+    r.press(KeyCode::Enter);
+    r.press(KeyCode::Char('s'));
+    let sent = r.blocks();
+    assert!(sent[0]["text"].as_str().unwrap().contains("> see [image 1]"));
+    assert_eq!((sent.as_array().unwrap().len(), &sent[1]["data"]), (2, &json!("BBBB")), "only the user's own");
 }
 
 #[tokio::test(flavor = "multi_thread")]

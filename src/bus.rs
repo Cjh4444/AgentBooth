@@ -5,6 +5,8 @@ use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
+    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -52,6 +54,19 @@ pub struct Bus {
     project: String,
     /// The last state written, and when.
     written: Option<(String, Option<String>, Instant)>,
+}
+
+/// Keeps a session marked as open from a thread, until dropped.
+pub struct KeepOpen(Option<(mpsc::Sender<()>, JoinHandle<()>)>);
+
+impl Drop for KeepOpen {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.0.take() {
+            drop(stop);
+            // Waiting makes sure it can't mark the session open again after `leave`.
+            _ = thread.join();
+        }
+    }
 }
 
 pub struct Other {
@@ -253,6 +268,22 @@ impl Bus {
         tx.commit()?;
         self.name = name.to_owned();
         Ok(())
+    }
+
+    /// Stand in for `poll` while the window can't call it.
+    pub fn keep_open(&self) -> Option<KeepOpen> {
+        let (db, id) = (open(Path::new(self.db.path()?), Duration::from_millis(250)).ok()?, self.id);
+        let (stop, stopped) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            loop {
+                // The store may be busy for a moment; the next beat tries again.
+                _ = db.execute("UPDATE sessions SET seen = ?2 WHERE id = ?1", params![id, now()]);
+                if stopped.recv_timeout(HEARTBEAT) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
+        Some(KeepOpen(Some((stop, thread))))
     }
 
     /// Say how this agent is doing and find out what's new.
