@@ -4,6 +4,7 @@ mod attach;
 mod bus;
 mod composer;
 mod config;
+mod history;
 mod mcp;
 mod panel;
 mod review;
@@ -12,7 +13,7 @@ mod text;
 mod transcript;
 
 use std::{
-    io::{Write, stdout},
+    io::{IsTerminal, Write, stdout},
     process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -61,12 +62,22 @@ enum Tool {
         #[arg(long)]
         session: String,
     },
+    /// Search old conversations and messages between agents
+    Search {
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(Tool::Mcp { session }) = &cli.tool {
         return mcp::serve(&bus::default_path()?, session, std::io::stdin().lock(), stdout().lock());
+    }
+    if let Some(Tool::Search { words }) = &cli.tool {
+        // Whoever reads this may stop early, as `head` does.
+        _ = stdout().write_all(history::report(&words.join(" "), stdout().is_terminal())?.as_bytes());
+        return Ok(());
     }
     if let Some(name) = &cli.name {
         bus::valid_name(name)?;
@@ -171,6 +182,8 @@ async fn run(
             }
         }
     });
+    // Index what's new for searching. Searching reports any problem itself.
+    std::thread::spawn(history::update);
     let bus = bus::default_path()
         .and_then(|path| Bus::join(&path, bus::project(&cwd), &cli.agent, cli.name.as_deref(), cli.resume.as_deref()))
         .map_err(|e| e.to_string());
