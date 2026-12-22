@@ -95,6 +95,14 @@ fn main() {
                         say(&call_tool(&server, "read_messages", json!({})));
                         end(&mut turn, "end_turn");
                     }
+                    "usage" => {
+                        update(json!({"sessionUpdate": "usage_update", "used": 50, "size": 100, "_meta": {
+                            "_claude/rateLimit": {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.4}}}));
+                        let usage = json!({"totalTokens": 2500, "inputTokens": 2000, "outputTokens": 500});
+                        send(
+                            json!({"jsonrpc": "2.0", "id": turn.take(), "result": {"stopReason": "end_turn", "usage": usage}}),
+                        );
+                    }
                     "hang" => say("working on it"),
                     "crash" => std::process::exit(3),
                     "ask" => {

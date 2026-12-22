@@ -464,3 +464,24 @@ async fn resuming_replays_and_a_crash_says_how_to_return() {
     l.prompt("crash");
     l.see("acpx mock --resume mock-1").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn usage_from_the_wire_shows_on_the_status_line() {
+    let mut l = Live::start(None);
+    l.rig.screen = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    l.see("Auto").await;
+    l.prompt("usage");
+    l.see("50% context · 2.5k tokens · 5h limit 40%").await;
+}
+
+#[test]
+fn status_line_follows_config_and_survives_absurd_numbers() {
+    let mut r = Rig::new(80, 10);
+    let update = json!({"sessionUpdate": "usage_update", "used": u64::MAX, "size": 100});
+    r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(update).unwrap())));
+    assert!(r.draw().join("\n").contains("% context"));
+    let order: Vec<crate::status::Segment> = serde_json::from_value(json!(["folder", "agent"])).unwrap();
+    r.app.status = Status::new(&order).unwrap();
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("mock") && !screen.contains("context"), "{screen}");
+}

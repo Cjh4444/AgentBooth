@@ -31,6 +31,7 @@ use crate::{
     config, mcp,
     panel::{Outcome, Panel},
     review::{Origin, Review, Verdict},
+    status::Status,
     text::{Action, Row, clean, dim, one_line, plain},
     transcript::{Item, Point, Transcript},
 };
@@ -103,6 +104,7 @@ pub struct App {
     pub session: Option<String>,
     pub title: String,
     usage: Option<(u64, u64)>,
+    pub status: Status,
     toast: Option<(String, Instant)>,
     quit_armed: Option<Instant>,
     pub quit: bool,
@@ -162,6 +164,7 @@ impl App {
             since: Instant::now(),
             session: None,
             usage: None,
+            status: Status::default(),
             toast: None,
             quit_armed: None,
             quit: false,
@@ -208,6 +211,7 @@ impl App {
 
     /// Check in with the other windows. Called about twice a second.
     pub fn tick(&mut self) {
+        self.status.poll();
         let attention = self.attention();
         let state = match self.state {
             State::Starting => "starting",
@@ -355,6 +359,7 @@ impl App {
                 self.review_plan_file();
                 self.send_next();
             }
+            FromAgent::Reported(response) => self.status.reported.take_response(&response),
             FromAgent::Options(options) => self.options = options,
             FromAgent::Failed(message) => self.transcript.push(Item::Error(message)),
             FromAgent::Exited(reason) => {
@@ -400,7 +405,10 @@ impl App {
                     self.title = one_line(title);
                 }
             }
-            SessionUpdate::UsageUpdate(u) => self.usage = Some((u.used, u.size)),
+            SessionUpdate::UsageUpdate(u) => {
+                self.usage = Some((u.used, u.size));
+                self.status.reported.take_update(&u);
+            }
             other => self.transcript.apply(other, self.state == State::Starting),
         }
     }
@@ -1241,23 +1249,32 @@ impl App {
         lines
     }
 
-    fn draw_status(&mut self, frame: &mut Frame, at: Rect) {
-        let mut parts = vec![self.name().to_owned()];
-        if self.news.unread > 0 {
-            parts.push(format!("✉ {}", self.news.unread));
-        }
-        for category in [SessionConfigOptionCategory::Model, SessionConfigOptionCategory::Mode] {
+    /// One named part of the status line, if there's something to show.
+    fn segment(&self, name: &str) -> Option<String> {
+        let setting = |category| {
             let option = self.options.iter().find(|o| o.category.as_ref() == Some(&category));
-            if let Some((_, choices, current)) = option.and_then(choices) {
-                let label = choices.into_iter().find(|(_, v)| *v == current).map_or(current, |(l, _)| l);
-                parts.push(label.split(" - ").next().unwrap_or_default().to_owned());
+            let (_, choices, current) = option.and_then(choices)?;
+            let label = choices.into_iter().find(|(_, v)| *v == current).map_or(current, |(l, _)| l);
+            Some(label.split(" - ").next().unwrap_or_default().to_owned())
+        };
+        match name {
+            "agent" => Some(self.name().to_owned()),
+            "unread" => (self.news.unread > 0).then(|| format!("✉ {}", self.news.unread)),
+            "model" => setting(SessionConfigOptionCategory::Model),
+            "mode" => setting(SessionConfigOptionCategory::Mode),
+            "context" => {
+                let (used, size) = self.usage.filter(|(_, size)| *size > 0)?;
+                Some(format!("{}% context", used.saturating_mul(100).div_ceil(size)))
             }
+            "folder" => {
+                let folder = self.cwd.file_name().map(|n| one_line(&n.to_string_lossy())).unwrap_or_default();
+                Some(if self.branch.is_empty() { folder } else { format!("{folder} ({})", self.branch) })
+            }
+            _ => None,
         }
-        if let Some((used, size)) = self.usage.filter(|(_, size)| *size > 0) {
-            parts.push(format!("{}% context", (used * 100).div_ceil(size)));
-        }
-        let folder = self.cwd.file_name().map(|n| one_line(&n.to_string_lossy())).unwrap_or_default();
-        parts.push(if self.branch.is_empty() { folder } else { format!("{folder} ({})", self.branch) });
+    }
+
+    fn draw_status(&mut self, frame: &mut Frame, at: Rect) {
         let (state, color) = match (&self.toast, &self.state) {
             (Some((text, _)), _) => (text.clone(), Color::Green),
             _ if self.needs_you() => ("needs you".into(), Color::Yellow),
@@ -1267,8 +1284,9 @@ impl App {
             (_, State::Gone) => ("stopped".into(), Color::Red),
         };
         let right = Line::styled(format!("{state} "), Style::new().fg(color)).right_aligned();
+        let left = self.status.line(|name| self.segment(name));
         let room = usize::from(at.width).saturating_sub(right.width() + 2) as u16;
-        frame.buffer_mut().set_line(at.x + 1, at.y, &Line::styled(parts.join(" · "), dim()), room);
+        frame.buffer_mut().set_line(at.x + 1, at.y, &Line::styled(left, dim()), room);
         frame.render_widget(right, at);
     }
 }

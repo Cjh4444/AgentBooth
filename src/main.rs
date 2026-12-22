@@ -6,6 +6,7 @@ mod config;
 mod mcp;
 mod panel;
 mod review;
+mod status;
 mod text;
 mod transcript;
 
@@ -70,6 +71,7 @@ fn main() -> Result<()> {
         bus::valid_name(name)?;
     }
     let config = config::agent(&cli.agent)?;
+    let status = status::Status::load()?;
     let cwd = std::env::current_dir().context("Can't read the current folder")?;
     let runtime = tokio::runtime::Runtime::new()?;
 
@@ -81,7 +83,7 @@ fn main() -> Result<()> {
         hook(info);
     }));
     capture(enhanced)?;
-    let result = runtime.block_on(run(&mut terminal, enhanced, cli, config, cwd));
+    let result = runtime.block_on(run(&mut terminal, enhanced, cli, config, status, cwd));
     restore(enhanced);
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -136,6 +138,7 @@ async fn run(
     enhanced: bool,
     cli: Cli,
     config: config::AgentConfig,
+    status: status::Status,
     cwd: std::path::PathBuf,
 ) -> Result<Option<String>> {
     let (command_tx, command_rx) = mpsc::unbounded_channel();
@@ -177,6 +180,7 @@ async fn run(
     let mut app = app::App::new(cli.agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
     let agent = tokio::spawn(agent::run(config, cwd, cli.resume, tools, command_rx, event_tx));
     app.use_bus(bus);
+    app.status = status;
     let mut title = String::new();
     let mut ticked = Instant::now();
     while !app.quit {
