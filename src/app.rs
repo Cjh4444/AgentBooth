@@ -31,6 +31,7 @@ use crate::{
     cache::Cache,
     composer::Composer,
     config,
+    grid::{Card, CardState},
     history::{Session, valid_id},
     mcp,
     panel::{Outcome, Panel},
@@ -128,6 +129,10 @@ pub struct App {
     switch_armed: Option<(Session, Instant)>,
     /// Whether the main loop should start booth again in this window.
     pub reload: bool,
+    /// Whether the user asked to see all the window's agents.
+    pub open_grid: bool,
+    /// When the grid last gave way to this agent.
+    back: Option<Instant>,
     /// Something to say once the agent is ready, below what it replays.
     pub greeting: Option<String>,
     reload_armed: Option<Instant>,
@@ -235,6 +240,8 @@ impl App {
             switch: None,
             switch_armed: None,
             reload: false,
+            open_grid: false,
+            back: None,
             greeting: None,
             reload_armed: None,
             options: Vec::new(),
@@ -264,6 +271,63 @@ impl App {
         match bus {
             Ok(bus) => self.bus = Some(bus),
             Err(e) => self.transcript.push(Item::Notice(format!("Messages between agents are off: {e}."))),
+        }
+    }
+
+    /// This agent's card in the grid.
+    pub fn card(&self, id: usize, current: bool) -> Card {
+        let state = match self.state {
+            _ if self.needs_you() => CardState::NeedsYou,
+            State::Starting | State::Working => CardState::Working,
+            State::Idle => CardState::Idle,
+            State::Gone => CardState::Failed,
+        };
+        let line = if state == CardState::NeedsYou {
+            self.attention().unwrap_or_default()
+        } else {
+            let said = self.transcript.items().filter_map(|i| if let Item::Agent(t) = i { Some(t) } else { None });
+            let line =
+                said.last().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("```")));
+            // More than any card can show.
+            line.map(|l| l.chars().take(300).collect()).unwrap_or_default()
+        };
+        let title = if self.title == self.agent || self.title == self.name() {
+            self.name().to_owned()
+        } else {
+            format!("{}: {}", self.name(), self.title)
+        };
+        Card {
+            id,
+            title: one_line(&title),
+            kind: one_line(&self.agent),
+            state,
+            line: one_line(&line),
+            since: (state == CardState::Working).then(|| self.since.elapsed()),
+            unread: self.news.unread,
+            children: 0,
+            children_waiting: 0,
+            current,
+        }
+    }
+
+    /// The grid had the window, so whatever this agent asks is only now seen.
+    pub fn shown_again(&mut self) {
+        self.panels.iter_mut().for_each(|p| p.unsettle());
+        // The button release that follows a click on a card must not copy an old selection.
+        (self.selection, self.pointer) = (None, None);
+        self.back = Some(Instant::now());
+    }
+
+    /// Start a command for the user to finish. Never over an unsent prompt.
+    pub fn suggest(&mut self, text: &str) {
+        // While a question uses the editor, the prompt is set aside.
+        let prompt = self.draft.as_mut().unwrap_or(&mut self.composer.text);
+        if !prompt.is_empty() {
+            return self.say(&format!("Your prompt isn't sent yet, so {text}wasn't typed"));
+        }
+        match &mut self.draft {
+            Some(draft) => draft.push_str(text),
+            None => self.composer.set(text.into()),
         }
     }
 
@@ -851,6 +915,10 @@ impl App {
             }
             _ => {}
         }
+        if k.code == KeyCode::Left && k.modifiers.is_empty() && self.composer.text.is_empty() {
+            self.open_grid = true;
+            return;
+        }
         if !self.panels.is_empty() && self.panel_key(k) {
             return;
         }
@@ -1278,6 +1346,11 @@ impl App {
     }
 
     fn click(&mut self, target: Target) {
+        // The second click of a double-click on a card must not answer anything.
+        let answers = matches!(target, Target::Option(_) | Target::Review(_));
+        if answers && self.back.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
         match target {
             Target::Row(Action::Copy(text)) => self.copy(&text),
             Target::Row(Action::Toggle(i)) => {
@@ -1693,6 +1766,7 @@ impl App {
 }
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
+← on an empty prompt shows all agents here · there: enter shows, delete twice closes, esc goes back
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file

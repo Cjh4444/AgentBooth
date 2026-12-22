@@ -6,6 +6,7 @@ mod bus;
 mod cache;
 mod composer;
 mod config;
+mod grid;
 mod history;
 mod mcp;
 mod panel;
@@ -403,11 +404,12 @@ async fn session(
             }
         }
         if std::mem::take(&mut stale) {
-            terminal.draw(|frame| app.draw(frame))?;
+            terminal.draw(|frame| agents.draw(frame))?;
         }
         if next.is_some() || reload.is_some() {
             break;
         }
+        let app = agents.shown();
         let wait = if app.animated() { TICK / 2 } else { TICK };
         tokio::select! {
             event = input.recv() => match event {
