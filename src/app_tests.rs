@@ -1,0 +1,264 @@
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
+use agent_client_protocol::v1::schema::RequestPermissionRequest;
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+use super::*;
+
+struct Rig {
+    app: App,
+    sent: UnboundedReceiver<ToAgent>,
+    copied: Rc<RefCell<Vec<String>>>,
+    screen: Terminal<TestBackend>,
+}
+
+impl Rig {
+    fn new(width: u16, height: u16) -> Self {
+        let (tx, sent) = unbounded_channel();
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        let sink = copied.clone();
+        let clipboard = Box::new(move |t: &str| {
+            sink.borrow_mut().push(t.to_owned());
+            Ok(())
+        });
+        let mut app = App::new("mock".into(), "/".into(), None, tx, clipboard);
+        app.agent_event(FromAgent::Ready { session: "s1".into(), options: Vec::new() });
+        Self { app, sent, copied, screen: Terminal::new(TestBackend::new(width, height)).unwrap() }
+    }
+    fn draw(&mut self) -> Vec<String> {
+        self.screen.draw(|f| self.app.draw(f)).unwrap();
+        let b = self.screen.backend().buffer();
+        (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect()).collect()
+    }
+    fn say(&mut self, text: &str) {
+        let u = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        self.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(u).unwrap())));
+    }
+    fn press(&mut self, code: KeyCode) {
+        self.app.input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+    fn kind(&mut self, text: &str) {
+        text.chars().for_each(|c| self.press(KeyCode::Char(c)));
+    }
+    fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        self.app.input(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    }
+    /// Click the first place `text` appears.
+    fn click(&mut self, text: &str) {
+        let (x, y) = find(&self.draw(), text);
+        self.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+        self.mouse(MouseEventKind::Up(MouseButton::Left), x, y);
+    }
+    fn ask(&mut self, command: &str) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r: RequestPermissionRequest = serde_json::from_value(json!({"sessionId": "s1",
+            "toolCall": {"toolCallId": "t", "title": "Run it", "rawInput": {"command": command, "cwd": "/tmp"}},
+            "options": [{"optionId": "y", "name": "Yes", "kind": "allow_once"}, {"optionId": "n", "name": "No", "kind": "reject_once"}]}))
+        .unwrap();
+        self.app.agent_event(FromAgent::Permission(Box::new(r), Box::new(move |o| tx.send(o).unwrap())));
+        rx
+    }
+}
+
+fn find(screen: &[String], text: &str) -> (u16, u16) {
+    let hit =
+        screen.iter().enumerate().find_map(|(y, l)| l.find(text).map(|i| (l[..i].chars().count() as u16, y as u16)));
+    hit.unwrap_or_else(|| panic!("no {text:?} in\n{}", screen.join("\n")))
+}
+
+#[test]
+fn clicking_copy_in_a_narrow_window_copies_the_source() {
+    let mut r = Rig::new(40, 24);
+    let command = format!("curl -H 'a: {}' |\n\tsh", "z".repeat(100));
+    r.say(&format!("Try:\n\n```sh\n{command}\n```"));
+    r.click("[ Copy ]");
+    assert_eq!(*r.copied.borrow(), [command]);
+    assert!(r.draw().last().unwrap().contains("Copied"));
+}
+
+#[test]
+fn copy_still_works_after_scrolling_back() {
+    let mut r = Rig::new(60, 16);
+    r.say("```\nfirst\n```\n");
+    r.say(&"filler line\n\n".repeat(60));
+    assert!(!r.draw().join("").contains("first"));
+    for _ in 0..80 {
+        r.mouse(MouseEventKind::ScrollUp, 5, 3);
+    }
+    r.click("[ Copy ]");
+    assert_eq!(*r.copied.borrow(), ["first"]);
+    r.click("↓ newest");
+    assert!(!r.draw().join("").contains("first"));
+}
+
+#[test]
+fn dragging_copies_text_without_wraps_or_borders() {
+    let mut r = Rig::new(40, 20);
+    let long = "w".repeat(70);
+    r.say(&format!("```\n{long}\nlast\n```"));
+    let screen = r.draw();
+    let (x, y) = find(&screen, "www");
+    let (_, end) = find(&screen, "last");
+    r.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    r.mouse(MouseEventKind::Drag(MouseButton::Left), 38, end);
+    r.mouse(MouseEventKind::Up(MouseButton::Left), 38, end);
+    assert_eq!(*r.copied.borrow(), [format!("{long}\nlast")]);
+}
+
+#[test]
+fn keys_typed_as_an_approval_appears_do_not_answer_it() {
+    let mut r = Rig::new(80, 24);
+    let answer = r.ask("rm -rf build");
+    r.kind("1");
+    r.press(KeyCode::Enter);
+    assert!(answer.try_recv().is_err());
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("rm -rf build") && screen.contains("/tmp"), "{screen}");
+    std::thread::sleep(Duration::from_millis(550));
+    r.press(KeyCode::Enter);
+    assert!(answer.try_recv().is_err(), "enter must not pick a default");
+    r.press(KeyCode::Char('1'));
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"));
+}
+
+#[test]
+fn approvals_can_be_clicked_refused_and_cancelled() {
+    let mut r = Rig::new(80, 24);
+    let answer = r.ask("a");
+    r.click("2. No");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("n"));
+    let answer = r.ask("b");
+    std::thread::sleep(Duration::from_millis(550));
+    r.press(KeyCode::Esc);
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("n"));
+    let answer = r.ask("c");
+    r.app.cancel_panels();
+    assert_eq!(answer.try_recv().unwrap(), None);
+}
+
+#[test]
+fn a_long_command_never_pushes_the_options_away() {
+    let mut r = Rig::new(60, 24);
+    let _answer = r.ask(&(0..100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"));
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("lines below") && screen.contains("1. Yes") && screen.contains("2. No"), "{screen}");
+}
+
+#[test]
+fn prompts_queue_while_working_and_return_on_stop() {
+    let mut r = Rig::new(80, 24);
+    for text in ["one", "two"] {
+        r.kind(text);
+        r.press(KeyCode::Enter);
+    }
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Prompt(t)) if t == "one"));
+    assert!(r.sent.try_recv().is_err());
+    r.press(KeyCode::Esc);
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
+    assert_eq!(r.app.composer.text, "two");
+    r.app.agent_event(FromAgent::Turn(Ok(StopReason::Cancelled)));
+    assert!(r.sent.try_recv().is_err());
+}
+
+#[test]
+fn shift_tab_never_reaches_bypass() {
+    let mut r = Rig::new(80, 24);
+    let option = |current: &str| -> Value {
+        json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current,
+            "options": [{"value": "auto", "name": "Auto"}, {"value": "bypassPermissions", "name": "Bypass"}]}])
+    };
+    r.app.agent_event(FromAgent::Options(serde_json::from_value(option("auto")).unwrap()));
+    r.press(KeyCode::BackTab);
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Set { value, .. }) if value == "auto"));
+}
+
+#[test]
+fn every_size_draws() {
+    for (w, h) in [(1, 1), (19, 7), (20, 8), (25, 9), (200, 60)] {
+        let mut r = Rig::new(w, h);
+        r.say("# Hi\n\n> - quote\n>   ```\n>   code\n>   ```\n\n| a | b |\n|---|---|\n| 1 | 2 |");
+        let _answer = r.ask("x\ny\nz");
+        r.kind("wide 漢字 text");
+        r.draw();
+    }
+}
+
+/// The app and the real connection code, talking to the scripted agent process.
+struct Live {
+    rig: Rig,
+    events: UnboundedReceiver<FromAgent>,
+}
+
+impl Live {
+    fn start(resume: Option<&str>) -> Self {
+        let mut rig = Rig::new(60, 40);
+        let (commands, rx) = unbounded_channel();
+        let (tx, events) = unbounded_channel();
+        let clipboard = Box::new(|_: &str| Ok(()));
+        rig.app = App::new("mock".into(), "/".into(), Some("auto".into()), commands, clipboard);
+        // Cargo puts examples next to the folder holding the test binary.
+        let exe = std::env::current_exe().unwrap();
+        let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
+        let config = crate::config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: None };
+        tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), rx, tx));
+        Self { rig, events }
+    }
+    async fn see(&mut self, text: &str) -> String {
+        let wait = async {
+            loop {
+                let screen = self.rig.draw().join("\n");
+                if screen.contains(text) {
+                    return screen;
+                }
+                match self.events.recv().await {
+                    Some(e) => self.rig.app.agent_event(e),
+                    None => panic!("agent gone, never saw {text:?} in\n{screen}"),
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_secs(10), wait).await {
+            Ok(screen) => screen,
+            Err(_) => panic!("never saw {text:?} in\n{}", self.rig.draw().join("\n")),
+        }
+    }
+    fn prompt(&mut self, text: &str) {
+        self.rig.kind(text);
+        self.rig.press(KeyCode::Enter);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_session_with_a_real_process() {
+    let mut l = Live::start(None);
+    l.see("Auto").await;
+    l.prompt("hello");
+    l.see("[ Copy ]").await;
+    l.see("ready").await;
+
+    l.prompt("ask");
+    l.see("rm -rf ./build").await;
+    l.rig.click("2. No");
+    l.see("\"optionId\":\"no\"").await;
+    l.see("ready").await;
+
+    l.prompt("hang");
+    l.see("working on it").await;
+    l.rig.press(KeyCode::Esc);
+    l.see("Stopped.").await;
+
+    l.prompt("hostile");
+    let screen = l.see("echo hidden").await;
+    assert!(screen.contains("still here") && !screen.contains("OWNED") && !screen.contains('\u{1b}'));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_replays_and_a_crash_says_how_to_return() {
+    let mut l = Live::start(Some("mock-1"));
+    let screen = l.see("old answer").await;
+    assert!(screen.contains("❯ old question"), "{screen}");
+    l.see("Auto").await;
+    l.prompt("crash");
+    l.see("acpx mock --resume mock-1").await;
+}

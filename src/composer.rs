@@ -1,0 +1,175 @@
+//! The prompt editor.
+
+use ratatui::style::Style;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::text::{Row, wrap};
+
+#[derive(Default)]
+pub struct Composer {
+    pub text: String,
+    /// Byte offset, always on a character boundary.
+    cursor: usize,
+    history: Vec<String>,
+    /// Position in the history and the draft to come back to.
+    recall: Option<(usize, String)>,
+}
+
+impl Composer {
+    pub fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+    }
+
+    pub fn take(&mut self) -> String {
+        self.cursor = 0;
+        self.recall = None;
+        let text = std::mem::take(&mut self.text);
+        if !text.trim().is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+        }
+        text
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn before(&self) -> usize {
+        self.text[..self.cursor].graphemes(true).next_back().map_or(0, str::len)
+    }
+
+    pub fn left(&mut self) {
+        self.cursor -= self.before();
+    }
+
+    pub fn right(&mut self) {
+        self.cursor += self.text[self.cursor..].graphemes(true).next().map_or(0, str::len);
+    }
+
+    pub fn word_left(&mut self) {
+        let head = self.text[..self.cursor].trim_end();
+        self.cursor =
+            head.rfind(char::is_whitespace).map_or(0, |i| i + head[i..].chars().next().map_or(0, char::len_utf8));
+    }
+
+    pub fn word_right(&mut self) {
+        let tail = &self.text[self.cursor..];
+        let skip = tail.len() - tail.trim_start().len();
+        self.cursor += skip + tail[skip..].find(char::is_whitespace).unwrap_or(tail.len() - skip);
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+    }
+
+    pub fn end(&mut self) {
+        self.cursor += self.text[self.cursor..].find('\n').unwrap_or(self.text.len() - self.cursor);
+    }
+
+    /// Delete whatever a movement passes over.
+    pub fn delete(&mut self, movement: fn(&mut Self)) {
+        let from = self.cursor;
+        movement(self);
+        let (a, b) = (from.min(self.cursor), from.max(self.cursor));
+        self.text.replace_range(a..b, "");
+        self.cursor = a;
+    }
+
+    pub fn up(&mut self) {
+        let line = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        if line == 0 {
+            let at = self.recall.as_ref().map_or(self.history.len(), |r| r.0);
+            if at > 0 {
+                let draft = self.recall.take().map_or_else(|| self.text.clone(), |r| r.1);
+                self.set(self.history[at - 1].clone());
+                self.recall = Some((at - 1, draft));
+            }
+            return;
+        }
+        let column = self.text[line..self.cursor].chars().count();
+        self.cursor = line - 1;
+        self.home();
+        self.advance(column);
+    }
+
+    pub fn down(&mut self) {
+        let line = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let column = self.text[line..self.cursor].chars().count();
+        if let Some(next) = self.text[self.cursor..].find('\n') {
+            self.cursor += next + 1;
+            self.advance(column);
+        } else if let Some((at, draft)) = self.recall.take() {
+            if let Some(next) = self.history.get(at + 1).cloned() {
+                self.set(next);
+                self.recall = Some((at + 1, draft));
+            } else {
+                self.set(draft);
+            }
+        }
+    }
+
+    fn advance(&mut self, column: usize) {
+        for c in self.text[self.cursor..].chars().take(column).take_while(|c| *c != '\n').collect::<Vec<_>>() {
+            self.cursor += c.len_utf8();
+        }
+    }
+
+    /// Rows for a width, and the cursor's column and row.
+    pub fn layout(&self, width: usize) -> (Vec<Row>, (usize, usize)) {
+        let style = Style::new();
+        let lines = |s: &str| -> Vec<Row> {
+            s.split('\n').flat_map(|l| wrap(&vec![(l.replace('\t', " "), style)], width, false)).collect()
+        };
+        let head = lines(&self.text[..self.cursor]);
+        let last = head.last().map_or(0, |r| r.spans.iter().map(|(s, _)| s.width()).sum());
+        let mut rows = lines(&self.text);
+        let mut at = (last, head.len() - 1);
+        if last >= width {
+            at = (0, head.len());
+            if rows.len() <= at.1 {
+                rows.push(Row::default());
+            }
+        }
+        (rows, at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_moves_and_recalls() {
+        let mut c = Composer::default();
+        c.insert("first é👍🏽");
+        c.delete(Composer::left);
+        c.delete(Composer::left);
+        assert_eq!(c.take(), "first ");
+        c.insert("two words");
+        c.delete(Composer::word_left);
+        assert_eq!(c.text, "two ");
+        c.up();
+        assert_eq!(c.text, "first ");
+        c.down();
+        assert_eq!(c.text, "two ");
+        c.set("ab\ncdef".into());
+        c.up();
+        c.insert("X");
+        assert_eq!(c.text, "abX\ncdef");
+        c.down();
+        c.insert("Y");
+        assert_eq!(c.text, "abX\ncdeYf");
+    }
+
+    #[test]
+    fn cursor_wraps_with_the_text() {
+        let mut c = Composer::default();
+        c.insert("abcd");
+        assert_eq!(c.layout(4).1, (0, 1));
+        c.left();
+        assert_eq!(c.layout(4).1, (3, 0));
+    }
+}
