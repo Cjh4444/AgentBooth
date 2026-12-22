@@ -1,6 +1,6 @@
 //! The conversation: what agents and the user said, and how it is drawn.
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus, ToolCallUpdateFields,
@@ -8,12 +8,18 @@ use agent_client_protocol::v1::schema::{
 use ratatui::style::{Color, Modifier, Style};
 use similar::{ChangeTag, TextDiff};
 
-use crate::text::{Action, Row, clean, dim, markdown, one_line, plain, spans_width, wrap};
+use crate::{
+    text::{Action, Row, clean, dim, markdown, one_line, plain, spans_width, wrap},
+    thumb::{Thumb, strip},
+};
 
 const DIFF_PREVIEW: usize = 20;
+const IMAGE_ROWS: usize = 16;
 
 pub enum Item {
     User(String),
+    /// Previews of what the message above it had attached.
+    Images(Vec<Arc<Thumb>>),
     Agent(String),
     Thought(String),
     Tool(Tool),
@@ -300,6 +306,7 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
             let style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
             lead(plain(t, Style::new().add_modifier(Modifier::BOLD), inner), "❯ ", style)
         }
+        Item::Images(thumbs) => lead(strip(thumbs, inner, IMAGE_ROWS), "  ", Style::new()),
         Item::Agent(t) => markdown(t, width),
         Item::Thought(t) => {
             let label = if open { "▾ Thinking" } else { "▸ Thinking" };

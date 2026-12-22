@@ -184,19 +184,24 @@ impl Composer {
 
     /// Rows for a width, and the cursor's column and row.
     pub fn layout(&self, width: usize) -> (Vec<Row>, (usize, usize)) {
-        let style = Style::new();
-        let lines = |s: &str| -> Vec<Row> {
-            s.split('\n').flat_map(|l| wrap(&vec![(l.replace('\t', " "), style)], width, false)).collect()
-        };
-        let head = lines(&self.text[..self.cursor]);
-        let last = head.last().map_or(0, |r| r.spans.iter().map(|(s, _)| s.width()).sum());
-        let mut rows = lines(&self.text);
-        let mut at = (last, head.len() - 1);
-        if last >= width {
-            at = (0, head.len());
-            if rows.len() <= at.1 {
-                rows.push(Row::default());
+        let (mut rows, mut at, mut start) = (Vec::new(), (0, 0), 0);
+        for line in self.text.split('\n') {
+            for row in wrap(&vec![(line.replace('\t', " "), Style::new())], width, true) {
+                let text: String = row.spans.iter().map(|(s, _)| s.as_str()).collect();
+                // A space that became a line break isn't in either row.
+                start += row.join.map_or(0, str::len);
+                if let Some(passed) = self.cursor.checked_sub(start) {
+                    at = (text[..passed.min(text.len())].width(), rows.len());
+                }
+                start += text.len();
+                rows.push(row);
             }
+            start += 1;
+        }
+        // Past the end of a full last row.
+        if at.0 >= width && self.cursor == self.text.len() {
+            at = (0, rows.len());
+            rows.push(Row::default());
         }
         (rows, at)
     }
@@ -236,5 +241,26 @@ mod tests {
         assert_eq!(c.layout(4).1, (0, 1));
         c.left();
         assert_eq!(c.layout(4).1, (3, 0));
+    }
+
+    #[test]
+    fn words_move_to_the_next_row_whole_and_the_cursor_follows() {
+        let mut c = Composer::default();
+        c.insert("one two\nthree é👍🏽 abcdefghij");
+        let shown = |c: &Composer| {
+            let (rows, at) = c.layout(6);
+            let rows = rows.iter().map(|r| r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>());
+            (rows.collect::<Vec<_>>(), at)
+        };
+        assert_eq!(shown(&c), (["one", "two", "three", "é👍🏽", "abcdef", "ghij"].map(String::from).to_vec(), (4, 5)));
+        // Every step back lands on the character it is before.
+        let mut seen = Vec::new();
+        while c.cursor > 0 {
+            seen.push(shown(&c).1);
+            c.left();
+        }
+        seen.reverse();
+        assert_eq!(seen[..8], [(1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1), (3, 1), (0, 2)]);
+        assert!(seen.is_sorted_by_key(|(x, y)| (*y, *x)) && seen.windows(2).all(|w| w[0] != w[1]));
     }
 }

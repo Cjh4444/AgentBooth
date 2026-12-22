@@ -2,6 +2,7 @@ mod agent;
 mod app;
 mod attach;
 mod bus;
+mod cache;
 mod composer;
 mod config;
 mod history;
@@ -11,6 +12,7 @@ mod picker;
 mod review;
 mod status;
 mod text;
+mod thumb;
 mod transcript;
 
 use std::{

@@ -8,6 +8,7 @@ use std::{
 
 use agent_client_protocol::v1::schema::{Meta, PromptResponse, UsageUpdate};
 use anyhow::{Result, bail};
+use ratatui::style::{Color, Style};
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
@@ -15,15 +16,16 @@ use tokio::{
     sync::oneshot::{self, error::TryRecvError},
 };
 
-use crate::text::one_line;
+use crate::text::{Row, Spans, dim, one_line, spans_width, wrap};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_BYTES: u64 = 4096;
 const OUTPUT_CHARS: usize = 40;
-const NAMES: [&str; 7] = ["agent", "unread", "model", "mode", "context", "usage", "folder"];
+const NAMES: [&str; 8] = ["agent", "unread", "model", "mode", "context", "cache", "usage", "folder"];
+const BETWEEN: &str = " · ";
 /// The plan windows Claude Code names, and what to call them.
 const WINDOWS: [(&str, &str); 4] =
-    [("five_hour", "5h"), ("seven_day", "week"), ("seven_day_opus", "Opus week"), ("seven_day_sonnet", "Sonnet week")];
+    [("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "Opus 7d"), ("seven_day_sonnet", "Sonnet 7d")];
 
 /// One entry of `status = [...]` in config.toml.
 #[derive(Deserialize, Clone)]
@@ -44,7 +46,7 @@ pub struct Status {
 }
 
 impl Default for Status {
-    /// The line as it has always looked, plus usage.
+    /// Everything there is.
     fn default() -> Self {
         Self { items: NAMES.into_iter().map(Item::Name).collect(), reported: Reported::default() }
     }
@@ -83,26 +85,61 @@ impl Status {
         }
     }
 
-    /// The left side of the line. `named` gives the parts the app knows.
-    pub fn line(&self, named: impl Fn(&str) -> Option<String>) -> String {
-        let parts: Vec<String> = self
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Name("usage") => self.reported.text(),
-                Item::Name(name) => named(name),
-                Item::Command(r) => Some(r.shown.clone()),
-            })
-            .filter(|p| !p.is_empty())
-            .collect();
-        parts.join(" · ")
+    /// The parts to show, in order. `named` gives the ones the app knows.
+    pub fn parts(&self, named: impl Fn(&str) -> Option<Part>) -> Vec<Part> {
+        let parts = self.items.iter().flat_map(|item| match item {
+            Item::Name("usage") => self.reported.parts(),
+            Item::Name(name) => named(name).into_iter().collect(),
+            Item::Command(r) => vec![(r.shown.clone(), dim())],
+        });
+        parts.filter(|(text, _)| !text.is_empty()).collect()
     }
 }
 
-/// What the agent has said about usage. Only numbers are kept, so nothing
-/// else in the agent's data, such as an account email, can reach the screen.
+/// One piece of the line and its color.
+pub type Part = (String, Style);
+
+/// Put the parts on as many rows as they need. The first has only `first` columns.
+pub fn rows(parts: Vec<Part>, first: usize, width: usize) -> Vec<Row> {
+    let (mut rows, mut line, mut room) = (Vec::new(), Spans::new(), first);
+    for part in parts {
+        let size = spans_width(&vec![part.clone()]);
+        let gap = if line.is_empty() { 0 } else { BETWEEN.chars().count() };
+        if spans_width(&line) + gap + size > room {
+            rows.push(Row::new(std::mem::take(&mut line)));
+            room = width;
+            if size > width {
+                let mut pieces = wrap(&vec![part], width, true);
+                line = pieces.pop().unwrap_or_default().spans;
+                rows.extend(pieces);
+                continue;
+            }
+        } else if gap > 0 {
+            line.push((BETWEEN.into(), dim()));
+        }
+        line.push(part);
+    }
+    rows.push(Row::new(line));
+    rows
+}
+
+/// Green, then yellow, then red as something fills up.
+pub fn level(percent: u64) -> Style {
+    Style::new().fg(match percent {
+        0..60 => Color::Green,
+        60..85 => Color::Yellow,
+        _ => Color::Red,
+    })
+}
+
+/// What the agent has said about usage. Only numbers and a known kind of model
+/// name are kept, so nothing else, such as an account email, can reach the screen.
 #[derive(Default)]
 pub struct Reported {
+    /// The model that wrote the last reply.
+    pub model: Option<String>,
+    /// Whether the agent says how full its context is, which tells more than a turn's tokens.
+    context: bool,
     tokens: Option<u64>,
     /// Percent used and when that starts over, in Unix seconds if known, in the order of `WINDOWS`.
     plan: [Option<(u64, Option<i64>)>; WINDOWS.len()],
@@ -112,7 +149,12 @@ impl Reported {
     /// Plan limits, which claude-agent-acp puts in `_meta["_claude/rateLimit"]`
     /// as fractions: one window by name, and sometimes all of them.
     pub fn take_update(&mut self, u: &UsageUpdate) {
-        let Some(limit) = u.meta.as_ref().and_then(|m| m.get("_claude/rateLimit")) else { return };
+        self.context |= u.size > 0;
+        let meta = |key| u.meta.as_ref().and_then(|m| m.get(key));
+        if let Some(name) = meta("_claude/model").and_then(|m| model_name(m.as_str()?)) {
+            self.model = Some(name);
+        }
+        let Some(limit) = meta("_claude/rateLimit") else { return };
         for (slot, (window, _)) in self.plan.iter_mut().zip(WINDOWS) {
             let named = (limit["rateLimitType"] == window).then_some(limit);
             let number = |field: &str| {
@@ -130,33 +172,44 @@ impl Reported {
     pub fn take_response(&mut self, response: &PromptResponse) {
         let in_meta = |m: &Meta| m.get("quota")?.pointer("/token_count/totalTokens")?.as_u64();
         let tokens = response.usage.as_ref().map(|u| u.total_tokens);
-        if let Some(n) = tokens.or_else(|| response.meta.as_ref().and_then(in_meta)) {
+        // A turn the agent took by itself counts as 0, which says nothing.
+        if let Some(n) = tokens.or_else(|| response.meta.as_ref().and_then(in_meta)).filter(|n| *n > 0) {
             self.tokens = Some(n);
         }
     }
 
-    fn text(&self) -> Option<String> {
-        self.text_at(crate::bus::now() / 1000)
+    fn parts(&self) -> Vec<Part> {
+        self.parts_at(crate::bus::now() / 1000)
     }
 
     /// Without plan windows that have started over by `now`: their numbers are out of date.
-    fn text_at(&self, now: i64) -> Option<String> {
-        let tokens = self.tokens.map(|n| format!("{} tokens", compact(n)));
+    fn parts_at(&self, now: i64) -> Vec<Part> {
+        let tokens = self.tokens.filter(|_| !self.context).map(|n| (format!("{} tokens", compact(n)), Style::new()));
         let plan = self.plan.iter().zip(WINDOWS).filter_map(|(plan, (_, label))| {
             let (used, _) = plan.filter(|(_, resets)| resets.is_none_or(|at| at > now))?;
-            Some(format!("{label} limit {used}%"))
+            Some((format!("{label} limit {used}%"), level(used)))
         });
-        let parts: Vec<String> = tokens.into_iter().chain(plan).collect();
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        tokens.into_iter().chain(plan).collect()
     }
 }
 
-fn compact(n: u64) -> String {
-    match n {
-        0..1000 => n.to_string(),
-        1000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
-    }
+/// "Opus 5.6" from `claude-opus-5-6`. `None` for anything of another form.
+fn model_name(id: &str) -> Option<String> {
+    let mut parts = id.split('[').next()?.strip_prefix("claude-")?.split('-');
+    let family = parts.next().filter(|f| (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase()))?;
+    // A date may follow the version.
+    let version: Vec<&str> =
+        parts.take_while(|p| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())).take(2).collect();
+    Some(format!("{}{} {}", family[..1].to_uppercase(), &family[1..], version.join(".")).trim_end().to_owned())
+}
+
+pub fn compact(n: u64) -> String {
+    let (n, unit) = match n {
+        0..1000 => return n.to_string(),
+        1000..1_000_000 => (n as f64 / 1e3, "k"),
+        _ => (n as f64 / 1e6, "M"),
+    };
+    format!("{}{unit}", format!("{n:.1}").trim_end_matches(".0"))
 }
 
 /// A command the user wrote in their config, run now and then off the UI thread.
@@ -243,6 +296,19 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    fn joined(parts: Vec<Part>) -> String {
+        parts.into_iter().map(|(text, _)| text).collect::<Vec<_>>().join(BETWEEN)
+    }
+
+    impl Reported {
+        fn text_at(&self, now: i64) -> String {
+            joined(self.parts_at(now))
+        }
+        fn text(&self) -> String {
+            self.text_at(0)
+        }
+    }
+
     fn sh(script: &str) -> Vec<String> {
         ["sh", "-c", script].map(String::from).to_vec()
     }
@@ -284,17 +350,17 @@ mod tests {
         let config: crate::config::Config =
             toml::from_str("status = [\"folder\", { command = [\"echo\", \"hi\"], every = 60 }, \"agent\"]").unwrap();
         let mut status = Status::new(&config.status.unwrap()).unwrap();
-        let named = |n: &str| Some(n.to_owned());
+        let line = |s: &Status| joined(s.parts(|n| Some((n.to_owned(), Style::new()))));
         status.poll();
-        assert_eq!(status.line(named), "folder · agent", "nothing is waited for");
+        assert_eq!(line(&status), "folder · agent", "nothing is waited for");
         for _ in 0..500 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             status.poll();
-            if status.line(named).contains("hi") {
+            if line(&status).contains("hi") {
                 break;
             }
         }
-        assert_eq!(status.line(named), "folder · hi · agent");
+        assert_eq!(line(&status), "folder · hi · agent");
     }
 
     #[test]
@@ -307,9 +373,9 @@ mod tests {
     #[test]
     fn keeps_only_numbers_from_what_the_agent_sends() {
         let mut r = Reported::default();
-        assert_eq!(r.text(), None);
+        assert_eq!(r.text(), "");
         let update = |limit: Value| -> UsageUpdate {
-            serde_json::from_value(json!({"used": 1, "size": 2, "_meta": {"_claude/rateLimit": limit}})).unwrap()
+            serde_json::from_value(json!({"used": 1, "size": 0, "_meta": {"_claude/rateLimit": limit}})).unwrap()
         };
         let response: PromptResponse = serde_json::from_value(json!({"stopReason": "end_turn",
             "usage": {"totalTokens": 12345, "inputTokens": 1, "outputTokens": 1, "email": "me@example.com"},
@@ -318,8 +384,8 @@ mod tests {
         r.take_response(&response);
         r.take_update(&update(json!({"rateLimitType": "five_hour", "utilization": 0.25, "email": "me@example.com",
             "unifiedWindows": {"seven_day": {"utilization": 0.5}, "me@example.com": {"utilization": 1}}})));
-        let text = "12.3k tokens · 5h limit 25% · week limit 50%";
-        assert_eq!(r.text().unwrap(), text);
+        let text = "12.3k tokens · 5h limit 25% · 7d limit 50%";
+        assert_eq!(r.text(), text);
         for junk in [
             json!("me@example.com"),
             json!({"rateLimitType": "me@example.com", "utilization": 1}),
@@ -327,7 +393,7 @@ mod tests {
             json!({"rateLimitType": "five_hour", "utilization": -1}),
         ] {
             r.take_update(&update(junk));
-            assert_eq!(r.text().unwrap(), text);
+            assert_eq!(r.text(), text);
         }
     }
 
@@ -339,9 +405,9 @@ mod tests {
             "seven_day_opus": {"utilization": 0.1, "resetsAt": "soon"}}});
         let update = json!({"used": 1, "size": 2, "_meta": {"_claude/rateLimit": limit}});
         r.take_update(&serde_json::from_value(update).unwrap());
-        assert_eq!(r.text_at(999).unwrap(), "5h limit 90% · week limit 50% · Opus week limit 10%");
-        assert_eq!(r.text_at(1000).unwrap(), "week limit 50% · Opus week limit 10%");
-        assert_eq!(r.text_at(2000).unwrap(), "Opus week limit 10%", "no usable reset time was given");
+        assert_eq!(r.text_at(999), "5h limit 90% · 7d limit 50% · Opus 7d limit 10%");
+        assert_eq!(r.text_at(1000), "7d limit 50% · Opus 7d limit 10%");
+        assert_eq!(r.text_at(2000), "Opus 7d limit 10%", "no usable reset time was given");
     }
 
     #[test]
@@ -352,6 +418,40 @@ mod tests {
         )
         .unwrap();
         r.take_response(&response);
-        assert_eq!(r.text().unwrap(), "900 tokens");
+        assert_eq!(r.text(), "900 tokens");
+        r.take_response(
+            &serde_json::from_value(json!({"stopReason": "end_turn", "usage":
+            {"totalTokens": 0, "inputTokens": 0, "outputTokens": 0}}))
+            .unwrap(),
+        );
+        assert_eq!(r.text(), "900 tokens", "0 says nothing");
+        r.take_update(&serde_json::from_value(json!({"used": 1, "size": 2})).unwrap());
+        assert_eq!(r.text(), "", "the context says more");
+    }
+
+    #[test]
+    fn model_names_are_short_and_only_from_known_ids() {
+        for (id, name) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-sonnet-5[1m]", "Sonnet 5"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+        ] {
+            assert_eq!(model_name(id).as_deref(), Some(name));
+        }
+        for id in ["", "claude-", "me@example.com", "claude-me@example.com", "claude-\u{1b}[2J", "claude-3-5-sonnet"] {
+            assert_eq!(model_name(id), None, "{id}");
+        }
+        assert_eq!([999, 1000, 79_300, 1_000_000].map(compact), ["999", "1k", "79.3k", "1M"]);
+    }
+
+    #[test]
+    fn parts_that_do_not_fit_go_on_another_row() {
+        let lines = |first, width| -> Vec<String> {
+            let parts = ["agent", "Opus 5.6", "a very long folder"].map(|p| (p.to_owned(), Style::new())).to_vec();
+            rows(parts, first, width).iter().map(|r| r.slice(0..99)).collect()
+        };
+        assert_eq!(lines(40, 40), ["agent · Opus 5.6 · a very long folder"]);
+        assert_eq!(lines(10, 30), ["agent", "Opus 5.6 · a very long folder"]);
+        assert_eq!(lines(3, 11), ["", "agent", "Opus 5.6", "a very long", "folder"]);
     }
 }

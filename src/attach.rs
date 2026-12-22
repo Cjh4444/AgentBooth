@@ -8,13 +8,14 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, ResourceLink};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{agent::FromAgent, text::one_line};
+use crate::{agent::FromAgent, text::one_line, thumb::Thumb};
 
 /// 5 MB once encoded, the most Claude takes.
 const IMAGE_LIMIT: usize = 3_750_000;
@@ -30,8 +31,8 @@ const MENTIONS: usize = 200;
 /// The results of work done off the UI thread.
 pub enum Found {
     Files(Vec<String>),
-    /// A PNG in base64.
-    Image(Result<String, String>),
+    /// A PNG in base64, and a preview if there can be one.
+    Image(Result<(String, Option<Arc<Thumb>>), String>),
 }
 
 #[derive(Default)]
@@ -40,7 +41,7 @@ pub struct Attach {
     pub events: Option<UnboundedSender<FromAgent>>,
     /// Whether the agent takes images, once it has said.
     pub images_ok: Option<bool>,
-    images: VecDeque<(usize, String)>,
+    images: VecDeque<(usize, String, Option<Arc<Thumb>>)>,
     last_image: usize,
     pasting: Option<Instant>,
     /// Project files as (lowercase, as written).
@@ -121,20 +122,30 @@ impl Attach {
     }
 
     /// Keep an image and return its marker. `in_use` is every unsent prompt.
-    pub fn pasted(&mut self, image: Result<String, String>, in_use: &str) -> Result<String, String> {
+    pub fn pasted(
+        &mut self,
+        image: Result<(String, Option<Arc<Thumb>>), String>,
+        in_use: &str,
+    ) -> Result<String, String> {
         self.pasting = None;
-        let image = image?;
+        let (image, thumb) = image?;
         if self.images.len() >= IMAGES {
-            let old = self.images.iter().position(|(n, _)| !image_numbers(in_use).any(|u| u == *n));
+            let old = self.images.iter().position(|(n, ..)| !image_numbers(in_use).any(|u| u == *n));
             self.images.remove(old.ok_or("Too many images are waiting to be sent")?);
         }
         self.last_image += 1;
-        self.images.push_back((self.last_image, image));
+        self.images.push_back((self.last_image, image, thumb));
         Ok(format!("[image {}]", self.last_image))
     }
 
     fn images(&self, text: &str) -> impl Iterator<Item = &String> {
-        self.images.iter().filter(|(n, _)| image_numbers(text).any(|u| u == *n)).map(|(_, data)| data)
+        self.images.iter().filter(|(n, ..)| image_numbers(text).any(|u| u == *n)).map(|(_, data, _)| data)
+    }
+
+    /// Previews of the images in a prompt.
+    pub fn previews(&self, text: &str) -> Vec<Arc<Thumb>> {
+        let used = self.images.iter().filter(|(n, ..)| image_numbers(text).any(|u| u == *n));
+        used.filter_map(|(.., thumb)| thumb.clone()).collect()
     }
 
     /// Why a prompt can't go yet, if it can't.
@@ -142,7 +153,7 @@ impl Attach {
         if self.busy() {
             return Err("Still reading the image. Try again in a moment".into());
         }
-        let gone = |n: &usize| (1..=self.last_image).contains(n) && !self.images.iter().any(|(i, _)| i == n);
+        let gone = |n: &usize| (1..=self.last_image).contains(n) && !self.images.iter().any(|(i, ..)| i == n);
         if let Some(n) = image_numbers(text).find(gone) {
             return Err(format!("[image {n}] is no longer here. Remove it and paste it again"));
         }
@@ -274,7 +285,7 @@ fn walk(root: &Path) -> Vec<String> {
     files
 }
 
-fn clipboard_image() -> Result<String, String> {
+fn clipboard_image() -> Result<(String, Option<Arc<Thumb>>), String> {
     let run = || {
         let mut child = Command::new("osascript")
             .args(["-e", "the clipboard as «class PNGf»"])
@@ -295,7 +306,7 @@ fn clipboard_image() -> Result<String, String> {
         Ok(out)
     };
     let out = run().map_err(|e: std::io::Error| format!("Couldn't read the clipboard: {e}"))?;
-    png(&out).map(|bytes| base64(&bytes))
+    png(&out).map(|bytes| (base64(&bytes), Thumb::new(&bytes).map(Arc::new)))
 }
 
 /// The image in what osascript prints: `«data PNGf` and hex digits.
@@ -409,13 +420,13 @@ mod tests {
     fn old_images_make_room_but_never_ones_still_waiting() {
         let mut a = Attach { images_ok: Some(true), ..Attach::default() };
         for _ in 0..IMAGES {
-            a.pasted(Ok("x".into()), "").unwrap();
+            a.pasted(Ok(("x".into(), None)), "").unwrap();
         }
-        assert_eq!(a.pasted(Ok("x".into()), "keep [image 1]").unwrap(), "[image 21]");
+        assert_eq!(a.pasted(Ok(("x".into(), None)), "keep [image 1]").unwrap(), "[image 21]");
         assert!(a.check("[image 1] [image 99]").is_ok());
         assert!(a.check("[image 2]").unwrap_err().contains("paste it again"));
         let all: String = (1..=21).map(|n| format!("[image {n}]")).collect();
-        assert!(a.pasted(Ok("x".into()), &all).is_err());
+        assert!(a.pasted(Ok(("x".into(), None)), &all).is_err());
         a.images_ok = Some(false);
         assert!(a.check("[image 1]").is_err() && a.blocks(Path::new("/"), "[image 1]").len() == 1);
     }

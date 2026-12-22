@@ -72,7 +72,7 @@ impl Rig {
     }
     fn image(&mut self, data: &str) {
         self.app.agent_event(FromAgent::Images(true));
-        self.app.agent_event(FromAgent::Found(Found::Image(Ok(data.into()))));
+        self.app.agent_event(FromAgent::Found(Found::Image(Ok((data.into(), None)))));
     }
 }
 
@@ -809,7 +809,7 @@ async fn a_whole_session_with_a_real_process() {
     l.rig.press(KeyCode::Esc);
     l.see("Stopped.").await;
 
-    l.rig.app.agent_event(FromAgent::Found(Found::Image(Ok("AAAA".into()))));
+    l.rig.app.agent_event(FromAgent::Found(Found::Image(Ok(("AAAA".into(), None)))));
     let file = std::env::current_exe().unwrap();
     l.rig.app.composer.set(format!("blocks [image 1] @{}", file.display()));
     l.rig.press(KeyCode::Enter);
@@ -836,7 +836,7 @@ async fn usage_from_the_wire_shows_on_the_status_line() {
     l.rig.screen = Terminal::new(TestBackend::new(100, 20)).unwrap();
     l.see("Auto").await;
     l.prompt("usage");
-    l.see("50% context · 2.5k tokens · 5h limit 40%").await;
+    l.see("50% context (50/100) · 5h limit 40%").await;
 }
 
 #[test]
@@ -849,6 +849,50 @@ fn status_line_follows_config_and_survives_absurd_numbers() {
     r.app.status = Status::new(&order).unwrap();
     let screen = r.draw().join("\n");
     assert!(screen.contains("mock") && !screen.contains("context"), "{screen}");
+}
+
+#[test]
+fn the_status_line_wraps_and_names_the_model_behind_the_default() {
+    let mut r = Rig::new(44, 20);
+    let options = json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": "default", "options": [
+            {"value": "default", "name": "Default (recommended)"}, {"value": "opus", "name": "Opus"}]}]);
+    let options: Vec<SessionConfigOption> = serde_json::from_value(options).unwrap();
+    r.app.agent_event(FromAgent::Ready { session: "s1".into(), options: options.clone() });
+    assert!(r.draw().join("\n").contains("default model"));
+    let update = json!({"sessionUpdate": "usage_update", "used": 79_300, "size": 1_000_000, "_meta": {
+        "_claude/model": "claude-opus-5-6",
+        "_claude/rateLimit": {"unifiedWindows": {"five_hour": {"utilization": 0.25}, "seven_day": {"utilization": 0.9}}}}});
+    r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(update).unwrap())));
+    let screen = r.draw();
+    let all = screen.join("\n");
+    for part in ["mock · Opus 5.6", "8% context (79.3k/1M)", "5h limit 25%", "7d limit 90%", "ready"] {
+        assert!(all.contains(part), "{part} is missing:\n{all}");
+    }
+    let color = |r: &Rig, text| r.screen.backend().buffer()[find(&screen, text)].fg;
+    assert_eq!((color(&r, "8% context"), color(&r, "7d limit")), (Color::Green, Color::Red));
+    r.app.agent_event(FromAgent::Options(options));
+    assert!(!r.draw().join("\n").contains("Opus 5.6"), "the model may have changed");
+}
+
+#[test]
+fn a_pasted_image_is_shown_in_the_prompt_and_then_in_the_conversation() {
+    let mut r = Rig::new(60, 30);
+    r.app.agent_event(FromAgent::Images(true));
+    let thumb = crate::thumb::Thumb::new(&crate::thumb::tests::sample(80, 40)).map(std::sync::Arc::new);
+    r.app.agent_event(FromAgent::Found(Found::Image(Ok(("AAAA".into(), thumb)))));
+    let red = |r: &mut Rig| {
+        r.draw();
+        r.screen.backend().buffer().content().iter().filter(|c| c.fg == Color::Rgb(255, 0, 0)).count()
+    };
+    assert!(red(&mut r) > 0 && r.draw().join("\n").contains("[image 1]"));
+    r.press(KeyCode::Backspace);
+    assert_eq!(red(&mut r), 0, "removed with its marker");
+    r.kind("see [image 1]");
+    r.press(KeyCode::Enter);
+    assert!(red(&mut r) > 0);
+    r.screen = Terminal::new(TestBackend::new(20, 8)).unwrap();
+    r.draw();
 }
 
 fn long_talk(r: &mut Rig) {

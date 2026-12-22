@@ -40,7 +40,7 @@ Both start in `auto` mode if the agent offers it. When you quit, acpx prints the
 
 ## Files, images and the editor
 
-Type `@` and part of a name to link a project file. The agent gets a link and reads the file itself, so `@.env` works even if git ignores it. ctrl+v adds an image from the clipboard, if the agent takes images. It appears as `[image 1]`; delete that to leave the image out. ctrl+g opens the prompt in your editor.
+Type `@` and part of a name to link a project file. The agent gets a link and reads the file itself, so `@.env` works even if git ignores it. ctrl+v adds an image from the clipboard, if the agent takes images. It appears as `[image 1]` with a small preview; delete the marker to leave the image out. ctrl+g opens the prompt in your editor.
 
 ## Name and message agents
 
@@ -125,4 +125,4 @@ context = "My notes are in ~/notes. Read index.md there first."
 status = ["agent", "model", "context", { command = ["/bin/date", "+%H:%M"], every = 30 }]
 ```
 
-`context` goes to the agent with the first prompt of a new session, never a resumed one. `status` picks what the status line shows, in order: `agent`, `unread`, `model`, `mode`, `context`, `usage`, `folder`, or the first line a command prints. `usage` is tokens, and plan limits if the agent reports them. A command runs without a shell in the project folder every `every` seconds (10 if left out) and has 5 seconds to finish. Give its full path: a relative one would run whatever the project has there.
+`context` goes to the agent with the first prompt of a new session, never a resumed one. `status` picks what the status line shows, in order: `agent`, `unread`, `model`, `mode`, `context`, `cache`, `usage`, `folder`, or the first line a command prints. It takes more rows when it doesn't fit. `cache` is how long Claude's prompt cache stays warm, worked out from its transcript; other agents don't record it. `usage` is plan limits, and tokens from an agent that doesn't say how full its context is. A command runs without a shell in the project folder every `every` seconds (10 if left out) and has 5 seconds to finish. Give its full path: a relative one would run whatever the project has there.

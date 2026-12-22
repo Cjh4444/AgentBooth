@@ -28,6 +28,7 @@ use crate::{
     agent::{FromAgent, ToAgent},
     attach::{Attach, Found},
     bus::{Bus, News},
+    cache::Cache,
     composer::Composer,
     config,
     history::{Session, valid_id},
@@ -35,8 +36,9 @@ use crate::{
     panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
-    status::Status,
+    status::{self, Part, Status, compact, level},
     text::{Action, Row, clean, dim, one_line, plain},
+    thumb::strip,
     transcript::{Item, Point, Transcript},
 };
 
@@ -49,6 +51,8 @@ mod handoff;
 
 const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
+/// Columns kept free for "working 100s · esc to stop".
+const STATE_ROOM: usize = 26;
 /// How long choosing a session again counts as agreeing to lose what isn't finished.
 const SWITCH_CONFIRM: Duration = Duration::from_secs(5);
 
@@ -129,6 +133,7 @@ pub struct App {
     pub title: String,
     usage: Option<(u64, u64)>,
     pub status: Status,
+    cache: Cache,
     toast: Option<(String, Instant)>,
     quit_armed: Option<Instant>,
     pub quit: bool,
@@ -199,6 +204,7 @@ impl App {
             session: None,
             usage: None,
             status: Status::default(),
+            cache: Cache::default(),
             toast: None,
             quit_armed: None,
             quit: false,
@@ -246,6 +252,9 @@ impl App {
     /// Check in with the other windows. Called about twice a second.
     pub fn tick(&mut self) {
         self.status.poll();
+        if let (Some((_, home)), Some(session)) = (&self.history, &self.session) {
+            self.cache.poll(home, session);
+        }
         let attention = self.attention();
         let state = match self.state {
             State::Starting => "starting",
@@ -363,6 +372,7 @@ impl App {
                     self.bus = None;
                 }
                 self.session = Some(session);
+                self.cache.due = true;
                 self.options = options;
                 self.state = State::Idle;
                 self.use_wanted_mode();
@@ -386,6 +396,7 @@ impl App {
             }
             FromAgent::Turn(result) => {
                 self.state = State::Idle;
+                self.cache.due = true;
                 self.read_branch();
                 if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) {
                     self.alert("finished");
@@ -406,7 +417,11 @@ impl App {
                 self.send_next();
             }
             FromAgent::Reported(response) => self.status.reported.take_response(&response),
-            FromAgent::Options(options) => self.options = options,
+            FromAgent::Options(options) => {
+                // The next reply says which model it is now.
+                self.status.reported.model = None;
+                self.options = options;
+            }
             FromAgent::Failed(message) => self.transcript.push(Item::Error(message)),
             FromAgent::Exited(reason) => {
                 self.cancel_panels();
@@ -454,6 +469,7 @@ impl App {
             }
             SessionUpdate::UsageUpdate(u) => {
                 self.usage = Some((u.used, u.size));
+                self.cache.due |= self.state != State::Working;
                 self.status.reported.take_update(&u);
             }
             other => self.transcript.apply(other, self.state == State::Starting),
@@ -622,7 +638,11 @@ impl App {
         }
         self.own_turn = true;
         self.send(ToAgent::Prompt(blocks));
+        let previews = self.attach.previews(&text);
         self.transcript.push(Item::User(text));
+        if !previews.is_empty() {
+            self.transcript.push(Item::Images(previews));
+        }
         self.state = State::Working;
         self.since = Instant::now();
         self.top = None;
@@ -1259,15 +1279,21 @@ impl App {
         let inner = usize::from(area.width) - 4;
         let (input, cursor) = self.composer.layout(inner);
         let input_height = input.len().min(usize::from(area.height) / 3).max(1);
+        let previews = match self.attach.previews(&self.composer.text) {
+            images if area.height >= 20 => strip(&images, inner, usize::from(area.height) / 5),
+            _ => Vec::new(),
+        };
+        let (status_rows, state) = self.status_rows(area.width.into());
+        let status_height = status_rows.len().min(usize::from(area.height) / 4);
         let panel = self.panel_rows(inner, usize::from(area.height) * 2 / 3 - input_height.min(4));
         let popup_height = panel.as_ref().map_or(0, |(rows, _)| rows.len() + 2);
         let alerts = self.alerts();
         let [view, popup, composer, alert, status] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(popup_height as u16),
-            Constraint::Length(input_height as u16 + 2),
+            Constraint::Length((previews.len() + input_height) as u16 + 2),
             Constraint::Length(alerts.len() as u16),
-            Constraint::Length(1),
+            Constraint::Length(status_height as u16),
         ])
         .areas(area);
 
@@ -1290,9 +1316,13 @@ impl App {
 
         let block = Block::bordered().border_type(BorderType::Rounded).border_style(dim());
         frame.render_widget(block, composer);
+        for (i, row) in previews.iter().enumerate() {
+            self.draw_row(frame, row, Rect::new(composer.x + 2, composer.y + 1 + i as u16, inner as u16, 1), None);
+        }
+        let text_y = composer.y + 1 + previews.len() as u16;
         let skip = (cursor.1 + 1).saturating_sub(input_height);
         for (i, row) in input.iter().skip(skip).take(input_height).enumerate() {
-            let at = Rect::new(composer.x + 2, composer.y + 1 + i as u16, inner as u16, 1);
+            let at = Rect::new(composer.x + 2, text_y + i as u16, inner as u16, 1);
             self.draw_row(frame, row, at, None);
         }
         if self.composer.text.is_empty() {
@@ -1301,10 +1331,10 @@ impl App {
                 n => format!("{n} queued: {}", one_line(&self.queue[n - 1])),
             };
             let hint: String = hint.chars().take(inner).collect();
-            frame.buffer_mut().set_string(composer.x + 2, composer.y + 1, hint, dim());
+            frame.buffer_mut().set_string(composer.x + 2, text_y, hint, dim());
         }
         if self.panels.front().is_none_or(|p| p.takes_text()) {
-            frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, composer.y + 1 + (cursor.1 - skip) as u16));
+            frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, text_y + (cursor.1 - skip) as u16));
         }
         for (i, text) in alerts.iter().enumerate() {
             let y = alert.y + i as u16;
@@ -1313,7 +1343,12 @@ impl App {
                 frame.buffer_mut().set_stringn(alert.x + 1, y, text, usize::from(alert.width) - 1, style);
             }
         }
-        self.draw_status(frame, status);
+        for (i, row) in status_rows.iter().take(status_height).enumerate() {
+            let taken = if i == 0 { state.width() as u16 + 1 } else { 0 };
+            let width = (status.width - 1).saturating_sub(taken);
+            self.draw_row(frame, row, Rect::new(status.x + 1, status.y + i as u16, width, 1), None);
+        }
+        frame.render_widget(state, Rect::new(status.x, status.y, status.width, 1));
     }
 
     fn draw_review(&mut self, frame: &mut Frame, area: Rect) {
@@ -1505,31 +1540,46 @@ impl App {
     }
 
     /// One named part of the status line, if there's something to show.
-    fn segment(&self, name: &str) -> Option<String> {
+    fn segment(&self, name: &str) -> Option<Part> {
         let setting = |category| {
             let option = self.options.iter().find(|o| o.category.as_ref() == Some(&category));
             let (_, choices, current) = option.and_then(choices)?;
             let label = choices.into_iter().find(|(_, v)| *v == current).map_or(current, |(l, _)| l);
             Some(label.split(" - ").next().unwrap_or_default().to_owned())
         };
+        let color = |c| Style::new().fg(c);
         match name {
-            "agent" => Some(self.name().to_owned()),
-            "unread" => (self.news.unread > 0).then(|| format!("✉ {}", self.news.unread)),
-            "model" => setting(SessionConfigOptionCategory::Model),
-            "mode" => setting(SessionConfigOptionCategory::Mode),
+            "agent" => Some((self.name().to_owned(), color(Color::Cyan).add_modifier(Modifier::BOLD))),
+            "unread" => (self.news.unread > 0).then(|| (format!("✉ {}", self.news.unread), color(Color::Yellow))),
+            "model" => {
+                let chosen = setting(SessionConfigOptionCategory::Model)?;
+                // "Default" doesn't say which model that is, but the replies do.
+                let name = match &self.status.reported.model {
+                    Some(model) if chosen.starts_with("Default") => model.clone(),
+                    None if chosen.starts_with("Default") => "default model".into(),
+                    _ => chosen,
+                };
+                Some((name, color(Color::Magenta)))
+            }
+            "mode" => Some((setting(SessionConfigOptionCategory::Mode)?, Style::new())),
+            // While the agent works, each request renews it.
+            "cache" => self.cache.text().filter(|_| self.state != State::Working),
             "context" => {
                 let (used, size) = self.usage.filter(|(_, size)| *size > 0)?;
-                Some(format!("{}% context", used.saturating_mul(100).div_ceil(size)))
+                let percent = used.saturating_mul(100).div_ceil(size);
+                Some((format!("{percent}% context ({}/{})", compact(used), compact(size)), level(percent)))
             }
             "folder" => {
                 let folder = self.cwd.file_name().map(|n| one_line(&n.to_string_lossy())).unwrap_or_default();
-                Some(if self.branch.is_empty() { folder } else { format!("{folder} ({})", self.branch) })
+                let text = if self.branch.is_empty() { folder } else { format!("{folder} ({})", self.branch) };
+                Some((text, color(Color::LightBlue)))
             }
             _ => None,
         }
     }
 
-    fn draw_status(&mut self, frame: &mut Frame, at: Rect) {
+    /// The status line's rows, and the state that goes at the right of the first.
+    fn status_rows(&self, width: usize) -> (Vec<Row>, Line<'static>) {
         let (state, color) = match (&self.toast, &self.state) {
             (Some((text, _)), _) => (text.clone(), Color::Green),
             _ if self.needs_you() => ("needs you".into(), Color::Yellow),
@@ -1539,10 +1589,9 @@ impl App {
             (_, State::Gone) => ("stopped".into(), Color::Red),
         };
         let right = Line::styled(format!("{state} "), Style::new().fg(color)).right_aligned();
-        let left = self.status.line(|name| self.segment(name));
-        let room = usize::from(at.width).saturating_sub(right.width() + 2) as u16;
-        frame.buffer_mut().set_line(at.x + 1, at.y, &Line::styled(left, dim()), room);
-        frame.render_widget(right, at);
+        // Always the same room for the state, so the prompt box doesn't move when it changes.
+        let first = width.saturating_sub(STATE_ROOM + 2);
+        (status::rows(self.status.parts(|name| self.segment(name)), first, width - 2), right)
     }
 }
 
