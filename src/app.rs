@@ -41,6 +41,8 @@ pub type Clipboard = Box<dyn Fn(&str) -> io::Result<()>>;
 type Choices = Vec<(String, String)>;
 type PanelRows = Vec<(Row, Option<Target>)>;
 
+mod handoff;
+
 const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
 
@@ -85,6 +87,9 @@ pub struct App {
     news: News,
     /// Whether the user, rather than another agent, started this turn.
     own_turn: bool,
+    /// Config's pointer for a new session, sent once with its first prompt.
+    pub context: Option<String>,
+    handoff: Option<handoff::Handoff>,
     focused: bool,
     /// Desktop notifications for the main loop to show.
     pub notify: Vec<String>,
@@ -153,6 +158,8 @@ impl App {
             bus: None,
             news: News::default(),
             own_turn: true,
+            context: None,
+            handoff: None,
             focused: true,
             notify: Vec::new(),
             draft: None,
@@ -240,6 +247,7 @@ impl App {
             self.say(&done);
         }
         self.ring();
+        self.handoff_step();
     }
 
     /// Tell an idle agent it has mail. Only names go in the prompt; it reads the
@@ -333,6 +341,7 @@ impl App {
                 self.options = options;
                 self.state = State::Idle;
                 self.use_wanted_mode();
+                self.send_context();
                 self.send_next();
             }
             FromAgent::Update(update) => self.update(*update),
@@ -354,6 +363,7 @@ impl App {
                 if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) {
                     self.alert("finished");
                 }
+                self.handoff_turn(&result);
                 match result {
                     Ok(StopReason::Cancelled) => self.transcript.push(Item::Notice("Stopped.".into())),
                     Ok(StopReason::MaxTokens) => {
@@ -374,6 +384,7 @@ impl App {
             FromAgent::Exited(reason) => {
                 self.cancel_panels();
                 self.state = State::Gone;
+                self.handoff_gone();
                 let reason = reason.map(|r| format!(" {r}")).unwrap_or_default();
                 let resume = self.resume_command().map(|c| format!("\nTo pick up again: {c}")).unwrap_or_default();
                 self.transcript.push(Item::Error(format!("{} stopped.{reason}{resume}", self.agent)));
@@ -744,6 +755,7 @@ impl App {
 
     fn stop(&mut self) {
         self.send(ToAgent::Cancel);
+        self.handoff_stop();
         self.cancel_panels();
         self.park_draft();
         // Give queued prompts back rather than sending them after a stop.
@@ -818,6 +830,7 @@ impl App {
             "quit" | "q" => return self.quit = true,
             "review" => return self.review_command(value),
             "find" => return self.find_command(value),
+            "handoff" => return self.handoff_command(value),
             "name" | "continue" | "messages" => return self.bus_command(name, value),
             "help" => return self.transcript.push(Item::Notice(HELP.into())),
             _ => {}
@@ -896,6 +909,7 @@ impl App {
                     ":messages".into(),
                     "What agents said to each other, or :messages and words to find".into(),
                 ));
+                list.push((":handoff".into(), "Send a summary to another agent".into()));
                 list.push((":name".into(), "Rename this agent".into()));
                 list.push((":continue".into(), "Let paused agent messages go on".into()));
             }
@@ -1351,6 +1365,7 @@ shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to sc
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
+:handoff <name> sends a summary of this work to another agent
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists acpx's own";
 

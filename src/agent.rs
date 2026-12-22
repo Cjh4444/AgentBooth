@@ -24,8 +24,13 @@ use crate::{config::AgentConfig, text::clean};
 
 pub enum ToAgent {
     Prompt(String),
+    /// Goes ahead of the next prompt, as a block of its own.
+    Context(String),
     Cancel,
-    Set { id: String, value: String },
+    Set {
+        id: String,
+        value: String,
+    },
 }
 
 pub type Answers = BTreeMap<String, ElicitationContentValue>;
@@ -140,10 +145,13 @@ async fn connect(
                 }
             };
             _ = events.send(FromAgent::Ready { session: session.to_string(), options: options.unwrap_or_default() });
+            let mut context = None;
             while let Some(command) = commands.recv().await {
                 match command {
+                    ToAgent::Context(text) => context = Some(ContentBlock::Text(TextContent::new(text))),
                     ToAgent::Prompt(text) => {
-                        let prompt = vec![ContentBlock::Text(TextContent::new(text))];
+                        let text = ContentBlock::Text(TextContent::new(text));
+                        let prompt = context.take().into_iter().chain([text]).collect::<Vec<_>>();
                         let request = cx.send_request(PromptRequest::new(session.clone(), prompt));
                         let events = events.clone();
                         // The turn runs beside this loop so it can be cancelled.

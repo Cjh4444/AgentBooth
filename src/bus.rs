@@ -16,7 +16,7 @@ use crate::text::{clean, one_line};
 const VERSION: i64 = 1;
 /// Messages one thread may hold before the user has to let it go on.
 const THREAD_LIMIT: i64 = 10;
-const BODY_LIMIT: usize = 16 * 1024;
+pub const BODY_LIMIT: usize = 16 * 1024;
 /// A window that hasn't checked in for this long is closed.
 const ALIVE: i64 = 6_000;
 const HEARTBEAT: Duration = Duration::from_secs(2);
@@ -356,6 +356,18 @@ impl Bus {
             out.push_str("No other agents are in this project.");
         }
         Ok(out)
+    }
+
+    /// Another agent in this project by that name, and whether its window is open.
+    pub fn find_agent(&self, name: &str) -> Result<Option<bool>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT seen > ?4 FROM sessions WHERE project = ?1 AND name = ?2 AND id != ?3",
+                params![self.project, name, self.id, now() - ALIVE],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn send(&mut self, to: &str, kind: &str, body: &str, reply_to: Option<i64>) -> Result<String> {

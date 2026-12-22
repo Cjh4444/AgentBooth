@@ -12,6 +12,8 @@ pub struct Config {
     pub agents: BTreeMap<String, AgentConfig>,
     /// What the status line shows, in order.
     pub status: Option<Vec<crate::status::Segment>>,
+    /// A pointer for the agent at the start of a new session, such as where the notes are.
+    pub context: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -39,6 +41,11 @@ pub fn read() -> Result<Config> {
     toml::from_str(&text).with_context(|| format!("Problem in {}", path.display()))
 }
 
+/// The `context` line, if there is one. Problems in the file are reported by `agent`.
+pub fn context() -> Option<String> {
+    read().ok()?.context.filter(|c| !c.trim().is_empty())
+}
+
 fn find(mut config: Config, name: &str) -> Result<AgentConfig> {
     for (slug, command) in [("claude", vec!["claude-agent-acp"]), ("gemini", vec!["agy", "acp"])] {
         config.agents.entry(slug.into()).or_insert_with(|| AgentConfig {
@@ -59,6 +66,12 @@ fn find(mut config: Config, name: &str) -> Result<AgentConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_is_read_from_the_top_level() {
+        let config: Config = toml::from_str("context = \"notes are in ~/wiki\"").unwrap();
+        assert_eq!(config.context.as_deref(), Some("notes are in ~/wiki"));
+    }
 
     #[test]
     fn built_in_agents_can_be_replaced_and_added_to() {
