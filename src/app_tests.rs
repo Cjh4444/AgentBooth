@@ -561,7 +561,7 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
         let (agent, folder) = ("mock".into(), room.path().into());
         let launch = Launch { agent, resume: resume.map(Into::into), name: None, folder };
         let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
-        let ready = launch.prepare(config, &store, true, None).unwrap();
+        let ready = launch.prepare(config, &store).unwrap();
         // Before the agent: it could inherit the pipe of the `git` this runs, and keep it open.
         let mut rig = Rig::new(80, 40);
         let (app, events, agent) = crate::start(ready, Some("the notes".into()));
@@ -780,7 +780,7 @@ fn a_window_stays_open_to_the_others_while_an_editor_blocks_it() {
             }
         }
     });
-    r.app.leave();
+    r.app.bus.as_ref().unwrap().leave().unwrap();
     std::thread::sleep(Duration::from_millis(2200));
     assert!(!open(), "it stops when the editor returns");
 }
@@ -1607,11 +1607,50 @@ async fn closing_shows_the_next_agent_at_once_and_says_how_to_return() {
     let seen = screen(&mut agents, 80).join("\n");
     assert!(seen.contains("Closed claude. To pick up again: booth mock --resume claude"), "{seen}");
     assert_eq!((agents.list.len(), agents.shown().name()), (1, "gemini"));
-    assert!(!Bus::is_open(&room.path().join("booth.db"), "claude", "claude").unwrap());
+    let open = |id: &str| Bus::is_open(&room.path().join("booth.db"), id, id).unwrap();
+    assert!(open("claude"), "it hasn't exited");
     assert!(agents.refusal("mock", "claude").unwrap().contains("still closing"));
     assert!(!agents.close_shown(), "the last one closes with the window");
-    assert_eq!(agents.close().await, ["booth mock --resume gemini"]);
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(open("claude"), "still not");
+    };
+    assert_eq!(tokio::join!(agents.close(), later).0, ["booth mock --resume gemini"]);
     assert!(start.elapsed() >= Duration::from_secs(2), "quitting waits for it too");
+    assert!(!open("claude") && !open("gemini"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_closes_every_session_at_once_and_only_after_the_last_agent_exits() {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("booth.db");
+    let rig = |i: usize| {
+        let mut r = Rig::new(80, 24);
+        on_bus(&mut r, &path, &format!("a{i}"));
+        r.app
+    };
+    let (exit, exits) = tokio::sync::oneshot::channel::<()>();
+    let slow = tokio::spawn(async move { _ = exits.await });
+    let (mut agents, _events) = Agents::new(rig(0), unbounded_channel().1, slow);
+    for i in 1..30 {
+        agents.add(rig(i), unbounded_channel().1, tokio::spawn(async {}));
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let open =
+        move || db.query_row("SELECT count(*) FROM sessions WHERE seen > 0", [], |r| r.get::<_, i64>(0)).unwrap();
+    let seen = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(open(), 30, "one still runs");
+        exit.send(()).unwrap();
+        loop {
+            match open() {
+                30 => {}
+                fewer => break fewer,
+            }
+        }
+    });
+    assert_eq!(agents.close().await.len(), 30);
+    assert_eq!(seen.join().unwrap(), 0, "closed one by one");
 }
 
 #[tokio::test]

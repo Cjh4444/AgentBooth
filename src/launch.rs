@@ -1,6 +1,9 @@
 //! Which agents a window starts with, as the command line says it and as `:reload` writes it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 
@@ -70,26 +73,43 @@ impl Launch {
         Ok(config)
     }
 
-    /// Register with the other windows, in place of the session with the key `old` if there is one.
-    /// Without the store the agent still runs, but a `picked` session that is open is refused.
-    /// May wait for git and the store, so keep it off the UI thread.
-    pub fn prepare(self, config: AgentConfig, store: &Path, picked: bool, old: Option<&str>) -> Result<Prepared> {
-        let check = || match &self.resume {
-            Some(id) if picked => {
-                let (agent, folder) = (self.agent.clone(), self.folder.clone());
-                picker::check(&Session { agent, id: id.clone(), title: String::new(), folder, updated: 0 }, store)
-            }
-            _ => Ok(()),
-        };
-        check()?;
+    /// Whether its session can be opened now. A new one always can.
+    fn check(&self, store: &Path) -> Result<()> {
+        let Some(id) = &self.resume else { return Ok(()) };
+        let (agent, folder) = (self.agent.clone(), self.folder.clone());
+        picker::check(&Session { agent, id: id.clone(), title: String::new(), folder, updated: 0 }, store)
+    }
+
+    /// Register with the other windows. Without the store the agent still runs, but a session
+    /// that is open is refused. May wait for git and the store, so keep it off the UI thread.
+    pub fn prepare(self, config: AgentConfig, store: &Path) -> Result<Prepared> {
+        self.check(store)?;
         let (name, resume) = (self.name.as_deref(), self.resume.as_deref());
-        let bus = Bus::take_over(store, bus::project(&self.folder), &self.agent, name, resume, old);
+        let bus = Bus::join(store, bus::project(&self.folder), &self.agent, name, resume);
         if bus.is_err() {
             // Another window may have opened it since it was checked.
-            check()?;
+            self.check(store)?;
         }
         Ok((self, config, bus.map_err(|e| e.to_string())))
     }
+}
+
+/// `prepare` for everything a window starts with, or nothing if one session can't be opened.
+/// Gives whoever still has one open until `limit` to let go of it.
+pub fn prepare_all(list: Vec<(Launch, AgentConfig)>, store: &Path, limit: Duration) -> Result<Vec<Prepared>> {
+    let start = Instant::now();
+    let check = |launch: &Launch| {
+        let id = launch.resume.as_deref().unwrap_or_default();
+        launch.check(store).with_context(|| format!("Can't resume {}", one_line(id)))
+    };
+    // All are checked before any is registered, so a refusal leaves nothing looking open.
+    while let Err(e) = list.iter().try_for_each(|(launch, _)| check(launch)) {
+        if start.elapsed() >= limit {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    list.into_iter().map(|(launch, config)| launch.prepare(config, store)).collect()
 }
 
 /// What the command line asks for: the agents in order, and which of them to show.
@@ -217,21 +237,47 @@ mod tests {
         let room = tempfile::tempdir().unwrap();
         let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
         let config = || AgentConfig { command: vec!["x".into()], mode: None };
-        let open =
-            |resume, old: Option<&str>| launch("mock", resume, None, folder).prepare(config(), &store, true, old);
-        let first = open(None, None).unwrap().2.unwrap();
+        let open = |resume| launch("mock", resume, None, folder).prepare(config(), &store);
+        let first = open(None).unwrap().2.unwrap();
         first.ready("s1").unwrap();
-        assert!(open(Some("s1"), None).err().unwrap().to_string().contains("already open"));
-        // Refused at the last step, so the agent to be replaced keeps its place.
-        let other = open(None, None).unwrap().2.unwrap();
-        other.ready("s3").unwrap();
-        let project = bus::project(room.path());
-        assert!(Bus::take_over(&store, project, "mock", None, Some("s1"), Some(&other.key)).is_err());
-        assert!(Bus::is_open(&store, "mock", "s3").unwrap());
+        assert!(open(Some("s1")).err().unwrap().to_string().contains("already open"));
 
-        let second = open(Some("s2"), Some(&first.key)).unwrap().2.unwrap();
-        assert_eq!((first.name.as_str(), second.name.as_str()), ("mock", "mock"));
-        assert!(!Bus::is_open(&store, "mock", "s1").unwrap());
-        assert_eq!(open(None, None).unwrap().2.unwrap().name, "mock-3", "a default name of its own");
+        let mut second = open(Some("s2")).unwrap().2.unwrap();
+        let mut third = open(Some("s3")).unwrap().2.unwrap();
+        assert_eq!((first.name.as_str(), second.name.as_str()), ("mock", "mock-2"), "both may stay");
+        second.replace(&first).unwrap();
+        assert_eq!(second.name, "mock");
+        assert!(Bus::is_open(&store, "mock", "s1").unwrap(), "its agent hasn't exited yet");
+        assert_eq!(open(None).unwrap().2.unwrap().name, "mock-2", "a default name of its own");
+        // One that has a name of its own is left alone.
+        let mut helper = launch("mock", None, Some("helper"), folder).prepare(config(), &store).unwrap().2.unwrap();
+        helper.replace(&second).unwrap();
+        assert_eq!(helper.name, "helper");
+        second.rename("critic").unwrap();
+        third.replace(&second).unwrap();
+        assert_eq!(third.name, "mock-3", "and so is the user's name for the one replaced");
+    }
+
+    #[test]
+    fn a_session_open_in_another_window_is_refused_once_it_had_time_to_close() {
+        let room = tempfile::tempdir().unwrap();
+        let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
+        let config = || AgentConfig { command: vec!["x".into()], mode: None };
+        let list = || ["free", "held"].map(|id| (launch("mock", Some(id), None, folder), config())).to_vec();
+        let other = launch("mock", Some("held"), None, folder).prepare(config(), &store).unwrap().2.unwrap();
+        let start = Instant::now();
+        let refused = prepare_all(list(), &store, Duration::ZERO).err().expect("it's open");
+        assert!(start.elapsed() < Duration::from_secs(2), "only a reload waits");
+        assert_eq!(format!("{refused:#}"), "Can't resume held: This session is already open in another window");
+        assert!(prepare_all(list(), &store, Duration::from_millis(300)).is_err(), "still open");
+        assert!(!Bus::is_open(&store, "mock", "free").unwrap(), "a refusal opens nothing");
+
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            other.leave().unwrap();
+        });
+        assert_eq!(prepare_all(list(), &store, bus::LET_GO).unwrap().len(), 2);
+        closes.join().unwrap();
+        assert!(<crate::Cli as clap::Parser>::parse_from(["booth", "mock", "--resume", "a", "--reload"]).reload);
     }
 }

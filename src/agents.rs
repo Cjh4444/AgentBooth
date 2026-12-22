@@ -17,6 +17,7 @@ use tokio::{
 use crate::{
     agent::FromAgent,
     app::{self, App, CONFIRM},
+    bus::{self, Bus},
     grid::{self, Card, Grid},
     launch::Launch,
 };
@@ -138,6 +139,7 @@ impl Agents {
         let seen = self.shown_id();
         self.list.swap(from, to);
         let gone = self.list.remove(from);
+        self.list[to].app.replaces(&gone.app);
         self.end_one(gone);
         self.show(if seen == old { new } else { seen });
     }
@@ -169,9 +171,9 @@ impl Agents {
     /// Let one agent exit without the window waiting for it. Returns how to pick it up again.
     fn end_one(&mut self, gone: Running) -> Option<String> {
         let session = gone.app.open_session().map(|(agent, id)| (agent.to_owned(), id.to_owned()));
-        let resume = leave(gone.app);
+        let (resume, bus) = leave(gone.app);
         self.closing.retain(|(_, task)| !task.is_finished());
-        self.closing.push((session, tokio::spawn(end(gone.task, Instant::now() + GRACE))));
+        self.closing.push((session, tokio::spawn(end(bus.into_iter().collect(), vec![gone.task]))));
         resume
     }
 
@@ -323,12 +325,10 @@ impl Agents {
 
     /// End every agent. Returns how to pick up each of them again.
     pub async fn close(self) -> Vec<String> {
-        let deadline = Instant::now() + GRACE;
         // All are told before any is waited for, so they share the time.
-        let (resume, tasks): (Vec<_>, Vec<_>) = self.list.into_iter().map(|r| (leave(r.app), r.task)).unzip();
-        for task in tasks {
-            end(task, deadline).await;
-        }
+        let (apps, tasks): (Vec<_>, Vec<_>) = self.list.into_iter().map(|r| (r.app, r.task)).unzip();
+        let (resume, buses): (Vec<_>, Vec<_>) = apps.into_iter().map(leave).unzip();
+        end(buses.into_iter().flatten().collect(), tasks).await;
         for (_, task) in self.closing {
             _ = task.await;
         }
@@ -336,21 +336,31 @@ impl Agents {
     }
 }
 
-/// Cancel what the agent still asks, tell the other windows and let the agent
-/// exit. Returns how to pick it up again.
-fn leave(mut app: App) -> Option<String> {
+/// Cancel what the agent still asks and let it exit. Returns how to pick it up again, and
+/// its place in the message store, which it keeps until it has.
+fn leave(mut app: App) -> (Option<String>, Option<Bus>) {
     app.cancel_panels();
-    app.leave();
-    let resume = app.resume_command();
-    // This closes the command channel, which ends the agent cleanly.
-    drop(app);
-    resume
+    // Dropping the app closes the command channel, which ends the agent cleanly.
+    (app.resume_command(), app.take_bus())
 }
 
-async fn end(mut task: JoinHandle<()>, deadline: Instant) {
-    if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-        // This kills it, so it can't go on working behind the next session.
-        task.abort();
-        _ = task.await;
+/// Wait for agents that were told to exit, and then tell the other windows, once for all of them.
+async fn end(buses: Vec<Bus>, tasks: Vec<JoinHandle<()>>) {
+    let deadline = Instant::now() + GRACE;
+    let buses = tokio::task::spawn_blocking(move || {
+        // If the store is busy, the last check-in still covers most of the wait.
+        _ = bus::closing(&buses);
+        buses
+    });
+    for mut task in tasks {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            // This kills it, so it can't go on working behind the next session.
+            task.abort();
+            _ = task.await;
+        }
+    }
+    if let Ok(buses) = buses.await {
+        // If this fails, the sessions count as closed a few seconds later.
+        _ = tokio::task::spawn_blocking(move || bus::leave(&buses)).await;
     }
 }

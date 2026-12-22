@@ -405,9 +405,16 @@ impl App {
         }
     }
 
-    pub fn leave(&self) {
-        if let Some(bus) = &self.bus {
-            _ = bus.leave();
+    /// Stop taking part in the message store. The caller says when the session has closed.
+    pub fn take_bus(&mut self) -> Option<Bus> {
+        self.bus.take()
+    }
+
+    /// Go by the name of the agent this one takes the place of, if it would have had that name.
+    pub fn replaces(&mut self, old: &Self) {
+        if let (Some(bus), Some(old)) = (&mut self.bus, &old.bus) {
+            // Otherwise it keeps the name it has.
+            _ = bus.replace(old);
         }
     }
 
@@ -844,11 +851,6 @@ impl App {
     /// Where this agent runs.
     pub fn folder(&self) -> &Path {
         &self.cwd
-    }
-
-    /// What the message store knows this session by.
-    pub fn bus_key(&self) -> Option<&str> {
-        self.bus.as_ref().map(|b| b.key.as_str())
     }
 
     /// The agent and session this has open, or is opening.

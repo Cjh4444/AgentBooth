@@ -25,6 +25,8 @@ const THREAD_LIMIT: i64 = 10;
 pub const BODY_LIMIT: usize = 16 * 1024;
 /// A window that hasn't checked in for this long is closed.
 const ALIVE: i64 = 6_000;
+/// By then, a session whose window ended without saying so counts as closed.
+pub const LET_GO: Duration = Duration::from_millis(ALIVE as u64 + 500);
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const READ_AT_ONCE: usize = 5;
 const HISTORY: i64 = 200;
@@ -55,6 +57,8 @@ pub struct Bus {
     id: i64,
     pub key: String,
     pub name: String,
+    /// The name it would have had, if that was free.
+    wanted: Option<String>,
     project: String,
     /// The last state written, and when.
     written: Option<(String, Option<String>, Instant)>,
@@ -202,6 +206,34 @@ pub fn keep_open(buses: &[&Bus]) -> Option<KeepOpen> {
     Some(KeepOpen(Some((stop, thread))))
 }
 
+/// These agents have been told to exit. Their sessions stay open to the other windows until `leave`.
+pub fn closing(buses: &[Bus]) -> Result<()> {
+    let Some(first) = buses.first() else { return Ok(()) };
+    let sql = "UPDATE sessions SET seen = ?2, attention = NULL WHERE id IN (SELECT value FROM json_each(?1))";
+    first.db.execute(sql, params![ids(buses.iter()), now()])?;
+    Ok(())
+}
+
+/// These agents have exited. Mail for their sessions waits until they're resumed.
+pub fn leave(buses: &[Bus]) -> Result<()> {
+    let Some(first) = buses.first() else { return Ok(()) };
+    let ids = ids(buses.iter());
+    let tx = first.db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE sessions SET seen = 0, state = 'closed', attention = NULL
+            WHERE id IN (SELECT value FROM json_each(?1))",
+        [&ids],
+    )?;
+    // A session that never started can't be resumed or written to.
+    tx.execute(
+        "DELETE FROM sessions WHERE id IN (SELECT value FROM json_each(?1)) AND acp IS NULL
+            AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = sessions.id OR recipient = sessions.id)",
+        [&ids],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Say how a window's agents are doing, as (session, state, attention), and find out
 /// what's new for each. However many there are, the store is read once.
 pub fn poll(agents: &mut [(&mut Bus, &str, Option<String>)]) -> Result<Vec<News>> {
@@ -277,23 +309,8 @@ pub fn poll(agents: &mut [(&mut Bus, &str, Option<String>)]) -> Result<Vec<News>
 }
 
 impl Bus {
-    /// `take_over` when there is nothing to replace.
-    #[cfg(test)]
-    pub fn join(path: &Path, project: String, agent: &str, name: Option<&str>, resume: Option<&str>) -> Result<Self> {
-        Self::take_over(path, project, agent, name, resume, None)
-    }
-
     /// Register a window's session, or take an earlier one back up with its name and mail.
-    /// The session with the key `old` closes in the same step, so its name is free. If this
-    /// fails, it stays as it was.
-    pub fn take_over(
-        path: &Path,
-        project: String,
-        agent: &str,
-        name: Option<&str>,
-        resume: Option<&str>,
-        old: Option<&str>,
-    ) -> Result<Self> {
+    pub fn join(path: &Path, project: String, agent: &str, name: Option<&str>, resume: Option<&str>) -> Result<Self> {
         if let Some(name) = name {
             valid_name(name)?;
         }
@@ -307,7 +324,6 @@ impl Bus {
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)),
             )
             .optional()?;
-        tx.execute("UPDATE sessions SET seen = 0 WHERE key = ?1", [old])?;
         let (id, old_name) = match earlier {
             Some((_, seen, _)) if seen > now() - ALIVE => bail!("this session is already open in another window"),
             Some((id, _, old)) => {
@@ -327,6 +343,7 @@ impl Bus {
                 (tx.last_insert_rowid(), None)
             }
         };
+        let mut wanted = None;
         let taken = match name {
             Some(name) => {
                 ensure!(claim(&tx, id, &project, name)?, "another open agent here is already called \"{name}\"");
@@ -346,12 +363,26 @@ impl Bus {
                         found = Some(name);
                         break;
                     }
+                    wanted.get_or_insert(name);
                 }
                 found.context("too many agents are open in this project")?
             }
         };
         tx.commit()?;
-        Ok(Self { db, id, key, name: taken, project, written: None })
+        Ok(Self { db, id, key, name: taken, wanted, project, written: None })
+    }
+
+    /// Take the name this would have had, if the session it replaces has it.
+    pub fn replace(&mut self, old: &Self) -> Result<()> {
+        if self.wanted.as_ref() != Some(&old.name) {
+            return Ok(());
+        }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE sessions SET name = NULL WHERE id = ?1", [old.id])?;
+        ensure!(claim(&tx, self.id, &self.project, &old.name)?, "another agent has the name");
+        tx.commit()?;
+        self.name.clone_from(&old.name);
+        Ok(())
     }
 
     /// Whether a window has this session open now. `join` still has the last word.
@@ -370,7 +401,7 @@ impl Bus {
             })
             .optional()?
             .context("this booth session has ended")?;
-        Ok(Self { db, id, key: key.to_owned(), name, project, written: None })
+        Ok(Self { db, id, key: key.to_owned(), name, wanted: None, project, written: None })
     }
 
     // ---- For the window ----
@@ -444,16 +475,9 @@ impl Bus {
         Ok(out.trim_end().to_owned())
     }
 
-    /// The window is closing. Mail for this session waits until it's resumed.
+    #[cfg(test)]
     pub fn leave(&self) -> Result<()> {
-        self.db.execute("UPDATE sessions SET seen = 0, state = 'closed', attention = NULL WHERE id = ?1", [self.id])?;
-        // A session that never started can't be resumed or written to.
-        self.db.execute(
-            "DELETE FROM sessions WHERE id = ?1 AND acp IS NULL
-                AND NOT EXISTS (SELECT 1 FROM messages WHERE sender = ?1 OR recipient = ?1)",
-            [self.id],
-        )?;
-        Ok(())
+        leave(std::slice::from_ref(self))
     }
 
     // ---- For the agent ----

@@ -66,6 +66,9 @@ struct Cli {
     /// Which of several sessions to show, counted from 1
     #[arg(long, hide = true)]
     show: Option<usize>,
+    /// These sessions were open here until just now
+    #[arg(long, hide = true)]
+    reload: bool,
     /// What other agents call this one
     #[arg(long)]
     name: Option<String>,
@@ -152,7 +155,7 @@ fn again(agents: &Agents) -> Result<Command> {
     let program = std::env::current_exe()?;
     anyhow::ensure!(program.is_file(), "booth is no longer at {}", program.display());
     let mut command = Command::new(program);
-    command.args(launch::write(&list, shown)?).current_dir(&list[shown].folder);
+    command.args(launch::write(&list, shown)?).arg("--reload").current_dir(&list[shown].folder);
     Ok(command)
 }
 
@@ -233,8 +236,18 @@ async fn run(
     let store = bus::default_path()?;
     let (ready, shown) = match launches {
         Some((list, shown)) => {
-            let ready = list.into_iter().map(|l| l.config().and_then(|config| l.prepare(config, &store, false, None)));
-            (ready.collect::<Result<Vec<_>>>()?, shown)
+            let list = list.into_iter().map(|l| l.config().map(|config| (l, config))).collect::<Result<Vec<_>>>()?;
+            // The booth that `:reload` replaced may still be letting go of the sessions.
+            let limit = if cli.reload { bus::LET_GO } else { Duration::ZERO };
+            let mut ready = tokio::task::spawn_blocking(move || launch::prepare_all(list, &store, limit));
+            let ready = match tokio::time::timeout(TICK, &mut ready).await {
+                Ok(ready) => ready,
+                Err(_) => {
+                    terminal.draw(|frame| frame.render_widget("Opening...", frame.area()))?;
+                    ready.await
+                }
+            };
+            (ready??, shown)
         }
         None => {
             let mut problem = None;
@@ -244,7 +257,7 @@ async fn run(
                 };
                 let launch = Launch { name: cli.name.clone(), ..session.into() };
                 // Another window may have opened the session since it was checked.
-                match launch.config().and_then(|config| launch.prepare(config, &store, true, None)) {
+                match launch.config().and_then(|config| launch.prepare(config, &store)) {
                     Ok(ready) => break (vec![ready], 0),
                     Err(e) => problem = Some(e.to_string()),
                 }
@@ -352,7 +365,6 @@ fn open_asked(agents: &mut Agents, busy: bool, opened: &UnboundedSender<Opened>)
         (None, Some(agent)) => (Launch { agent, resume: None, name: None, folder: app.folder().into() }, false),
         (None, None) => return false,
     };
-    let old = app.bus_key().filter(|_| replace).map(str::to_owned);
     let open = launch.resume.as_deref().and_then(|id| agents.refusal(&launch.agent, id));
     if let Some(why) = open.or_else(|| busy.then(|| "Wait for the last one to open".into())) {
         agents.shown().refused(&why);
@@ -365,7 +377,7 @@ fn open_asked(agents: &mut Agents, busy: bool, opened: &UnboundedSender<Opened>)
     let opened = opened.clone();
     tokio::task::spawn_blocking(move || {
         let store = bus::default_path();
-        let ready = launch.config().and_then(|config| launch.prepare(config, &store?, true, old.as_deref()));
+        let ready = launch.config().and_then(|config| launch.prepare(config, &store?));
         _ = opened.send(Opened { by, replace, result: ready });
     });
     true
