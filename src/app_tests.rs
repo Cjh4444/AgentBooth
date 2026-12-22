@@ -485,3 +485,155 @@ fn status_line_follows_config_and_survives_absurd_numbers() {
     let screen = r.draw().join("\n");
     assert!(screen.contains("mock") && !screen.contains("context"), "{screen}");
 }
+
+fn long_talk(r: &mut Rig) {
+    let filler = |n: usize| (0..n).map(|i| format!("filler {i}")).collect::<Vec<_>>().join("\n\n");
+    r.say(&format!("{}\n\nthe Old Marker\n\n{}\n\nanother old marker here\n\n{}", filler(30), filler(30), filler(30)));
+    r.draw();
+}
+
+fn find_via_keys(r: &mut Rig, words: &str) {
+    r.kind(&format!(":find {words}"));
+    r.press(KeyCode::Enter);
+    r.draw();
+}
+
+#[test]
+fn find_brings_an_old_match_into_view_then_goes_older_and_wraps() {
+    let mut r = Rig::new(80, 24);
+    long_talk(&mut r);
+    assert!(!r.draw().join("\n").contains("old marker"));
+    find_via_keys(&mut r, "OLD MARKER");
+    let s = r.draw().join("\n");
+    assert!(s.contains("another old marker here") && !s.contains("the Old Marker"), "{s}");
+    r.kind(":find");
+    r.press(KeyCode::Enter);
+    let s = r.draw().join("\n");
+    assert!(s.contains("the Old Marker"), "{s}");
+    r.kind(":find");
+    r.press(KeyCode::Enter);
+    assert!(r.draw().join("\n").contains("another old marker here"), "wraps to the newest");
+}
+
+#[test]
+fn find_sees_a_phrase_split_by_wrapping() {
+    let mut r = Rig::new(40, 24);
+    r.say(&format!(
+        "{}\n\nalpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike\n\n{}",
+        "x\n\n".repeat(30),
+        "y\n\n".repeat(30)
+    ));
+    r.draw();
+    assert!(!r.draw().join("\n").contains("foxtrot"));
+    find_via_keys(&mut r, "foxtrot golf");
+    let s = r.draw().join("\n");
+    assert!(s.contains("foxtrot") && !s.contains("foxtrot golf"), "found across the wrap: {s}");
+}
+
+#[test]
+fn ctrl_f_sets_the_draft_aside_and_every_way_out_gives_it_back() {
+    let mut r = Rig::new(80, 24);
+    long_talk(&mut r);
+    let ctrl_f = |r: &mut Rig| r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    for way in 0..3 {
+        r.kind("my draft");
+        ctrl_f(&mut r);
+        assert_eq!(r.app.composer.text, ":find ");
+        match way {
+            0 => {
+                r.kind("marker");
+                r.press(KeyCode::Enter);
+            }
+            1 => r.press(KeyCode::Esc),
+            _ => r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))),
+        }
+        assert_eq!(r.app.composer.text, "my draft", "way {way}");
+        r.app.composer.take();
+    }
+    ctrl_f(&mut r);
+    ctrl_f(&mut r);
+    assert_eq!(r.app.composer.text, ":find ", "a second ctrl+f changes nothing");
+    r.press(KeyCode::Enter);
+    r.draw();
+    assert!(r.app.selection.is_some(), "ctrl+f then enter repeats the last search");
+}
+
+#[test]
+fn closing_a_search_while_working_does_not_stop_the_agent() {
+    let mut r = Rig::new(80, 24);
+    r.press(KeyCode::Char('a'));
+    r.press(KeyCode::Enter);
+    while r.sent.try_recv().is_ok() {}
+    r.app.state = State::Working;
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    r.press(KeyCode::Esc);
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    assert!(r.sent.try_recv().is_err(), "no Cancel was sent");
+    assert!(r.app.state == State::Working);
+}
+
+#[test]
+fn ctrl_f_does_nothing_while_something_is_asked() {
+    let mut r = Rig::new(80, 24);
+    r.kind("draft");
+    let _answer = r.ask("ls");
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    assert!(r.app.searching.is_none());
+    assert_eq!(r.app.composer.text, "draft");
+}
+
+#[test]
+fn a_question_closes_a_search_so_enter_cannot_answer_with_find() {
+    let mut r = Rig::new(80, 24);
+    r.kind("draft");
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    let (tx, answer) = std::sync::mpsc::channel();
+    r.app.agent_event(FromAgent::Question {
+        message: "Which?".into(),
+        schema: json!({"properties": {"q": {"type": "string", "title": "Which?"}}}),
+        reply: Box::new(move |a| tx.send(a).unwrap()),
+    });
+    assert!(r.app.searching.is_none());
+    assert_eq!(r.app.composer.text, "", "the question starts empty");
+    std::thread::sleep(Duration::from_millis(550));
+    r.kind("blue");
+    r.press(KeyCode::Enter);
+    assert_eq!(serde_json::to_value(answer.try_recv().unwrap()).unwrap(), json!({"q": "blue"}));
+    assert_eq!(r.app.composer.text, "draft");
+}
+
+#[test]
+fn an_approval_closes_a_search() {
+    let mut r = Rig::new(80, 24);
+    r.kind("draft");
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    let _answer = r.ask("ls");
+    assert!(r.app.searching.is_none());
+    assert_eq!(r.app.composer.text, "draft");
+}
+
+#[test]
+fn find_sees_text_that_has_not_been_drawn_yet() {
+    let mut r = Rig::new(80, 24);
+    r.draw();
+    r.say("just streamed");
+    r.kind(":find streamed");
+    r.press(KeyCode::Enter);
+    assert!(r.app.selection.is_some());
+}
+
+#[test]
+fn no_match_leaves_the_view_alone_and_says_so() {
+    let mut r = Rig::new(80, 24);
+    long_talk(&mut r);
+    r.press(KeyCode::PageUp);
+    r.draw();
+    let top = r.app.top;
+    find_via_keys(&mut r, "zebra");
+    assert_eq!(r.app.top, top);
+    assert!(r.draw().last().unwrap().contains("No match for zebra"));
+    r.app.find.clear();
+    find_via_keys(&mut r, "");
+    assert!(r.draw().last().unwrap().contains("Type :find and what to look for"));
+}
