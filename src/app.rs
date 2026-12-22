@@ -26,6 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     agent::{FromAgent, ToAgent},
+    bus::{Bus, News},
     composer::Composer,
     config,
     panel::{Outcome, Panel},
@@ -78,6 +79,16 @@ pub struct App {
     composer: Composer,
     panels: VecDeque<Box<Panel>>,
     queue: VecDeque<String>,
+    /// `None` when the message store can't be used; chat works without it.
+    bus: Option<Bus>,
+    news: News,
+    /// Whether the user, rather than another agent, started this turn.
+    own_turn: bool,
+    focused: bool,
+    /// Desktop notifications for the main loop to show.
+    pub notify: Vec<String>,
+    /// The unsent prompt, set aside while a question uses the editor.
+    draft: Option<String>,
     review: Option<Review>,
     reviewing: bool,
     /// Plan file the agent asked for feedback on during this turn.
@@ -134,6 +145,12 @@ impl App {
             composer: Composer::default(),
             panels: VecDeque::new(),
             queue: VecDeque::new(),
+            bus: None,
+            news: News::default(),
+            own_turn: true,
+            focused: true,
+            notify: Vec::new(),
+            draft: None,
             review: None,
             reviewing: false,
             plan_file: None,
@@ -157,6 +174,106 @@ impl App {
         };
         app.read_branch();
         app
+    }
+
+    pub fn use_bus(&mut self, bus: Result<Bus, String>) {
+        match bus {
+            Ok(bus) => self.bus = Some(bus),
+            Err(e) => self.transcript.push(Item::Notice(format!("Messages between agents are off: {e}."))),
+        }
+    }
+
+    /// What other agents and alerts call this window.
+    fn name(&self) -> &str {
+        self.bus.as_ref().map_or(&self.agent, |b| &b.name)
+    }
+
+    pub fn window_title(&self) -> String {
+        let mark = if self.needs_you() { "● " } else { "" };
+        if self.title == self.name() {
+            format!("{mark}{}", self.title)
+        } else {
+            format!("{mark}{}: {}", self.name(), self.title)
+        }
+    }
+
+    /// What this agent needs from the user, for other windows to show.
+    fn attention(&self) -> Option<String> {
+        if !self.needs_you() {
+            return None;
+        }
+        let what = self.panels.front().map_or("Review the plan", |p| p.title.as_str());
+        Some(what.chars().take(80).collect())
+    }
+
+    /// Check in with the other windows. Called about twice a second.
+    pub fn tick(&mut self) {
+        let attention = self.attention();
+        let state = match self.state {
+            State::Starting => "starting",
+            State::Idle => "idle",
+            State::Working => "working",
+            State::Gone => "stopped",
+        };
+        let Some(bus) = &mut self.bus else { return };
+        // The store may be busy for a moment; the next tick tries again.
+        let Ok(news) = bus.poll(state, attention) else { return };
+        let done = self.news.others.iter().find(|old| {
+            old.working
+                && news
+                    .others
+                    .iter()
+                    .any(|n| n.name == old.name && n.folder == old.folder && !n.working && n.attention.is_none())
+        });
+        let done = done.map(|o| format!("{} ({}) finished", o.name, o.folder));
+        self.news = news;
+        if let Some(done) = done {
+            self.say(&done);
+        }
+        self.ring();
+    }
+
+    /// Tell an idle agent it has mail. Only names go in the prompt; it reads the
+    /// messages with a tool, so they never look like the user's own words.
+    fn ring(&mut self) {
+        let free = self.state == State::Idle && self.panels.is_empty() && self.queue.is_empty() && !self.needs_you();
+        if !free || self.news.ring.is_empty() {
+            return;
+        }
+        let Some(bus) = &self.bus else { return };
+        if bus.rung().is_err() {
+            return;
+        }
+        let from = std::mem::take(&mut self.news.ring).join(", ");
+        self.transcript.push(Item::Notice(format!("✉ message from {from}")));
+        self.send(ToAgent::Prompt(format!("New acpx message from {from}. Use the acpx read_messages tool.")));
+        self.state = State::Working;
+        self.own_turn = false;
+        self.since = Instant::now();
+    }
+
+    /// Tell the user something happened, if they're looking elsewhere.
+    fn alert(&mut self, what: &str) {
+        if !self.focused {
+            self.notify.push(format!("{} {what}", self.name()));
+        }
+    }
+
+    pub fn leave(&self) {
+        if let Some(bus) = &self.bus {
+            _ = bus.leave();
+        }
+    }
+
+    /// Keep an unsent prompt out of the answer to a question, and bring it back after.
+    fn park_draft(&mut self) {
+        let asking = self.panels.front().is_some_and(|p| p.takes_text());
+        if asking && self.draft.is_none() {
+            self.draft = Some(self.composer.text.clone());
+            self.composer.set(String::new());
+        } else if !asking && let Some(draft) = self.draft.take() {
+            self.composer.set(draft);
+        }
     }
 
     fn read_branch(&mut self) {
@@ -184,8 +301,21 @@ impl App {
     // ---- From the agent ----
 
     pub fn agent_event(&mut self, event: FromAgent) {
+        let needed = self.needs_you();
+        self.handle(event);
+        self.park_draft();
+        if self.needs_you() && !needed {
+            self.alert("needs you");
+        }
+    }
+
+    fn handle(&mut self, event: FromAgent) {
         match event {
             FromAgent::Ready { session, options } => {
+                if let Some(e) = self.bus.as_ref().and_then(|b| b.ready(&session).err()) {
+                    self.transcript.push(Item::Notice(format!("Messages between agents are off: {e}.")));
+                    self.bus = None;
+                }
                 self.session = Some(session);
                 self.options = options;
                 self.state = State::Idle;
@@ -205,6 +335,9 @@ impl App {
             FromAgent::Turn(result) => {
                 self.state = State::Idle;
                 self.read_branch();
+                if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) {
+                    self.alert("finished");
+                }
                 match result {
                     Ok(StopReason::Cancelled) => self.transcript.push(Item::Notice("Stopped.".into())),
                     Ok(StopReason::MaxTokens) => {
@@ -391,6 +524,10 @@ impl App {
     }
 
     fn prompt(&mut self, text: String) {
+        if let Some(bus) = &self.bus {
+            _ = bus.user_spoke();
+        }
+        self.own_turn = true;
         self.transcript.push(Item::User(text.clone()));
         self.send(ToAgent::Prompt(text));
         self.state = State::Working;
@@ -413,6 +550,15 @@ impl App {
     // ---- From the user ----
 
     pub fn input(&mut self, event: Event) {
+        match event {
+            Event::FocusGained => self.focused = true,
+            Event::FocusLost => self.focused = false,
+            event => self.user_event(event),
+        }
+        self.park_draft();
+    }
+
+    fn user_event(&mut self, event: Event) {
         if self.reviewing
             && let Some(review) = &mut self.review
         {
@@ -560,6 +706,7 @@ impl App {
     fn stop(&mut self) {
         self.send(ToAgent::Cancel);
         self.cancel_panels();
+        self.park_draft();
         // Give queued prompts back rather than sending them after a stop.
         if !self.queue.is_empty() {
             let mut text: Vec<String> = self.queue.drain(..).collect();
@@ -595,6 +742,7 @@ impl App {
         match name {
             "quit" | "q" => return self.quit = true,
             "review" => return self.review_command(value),
+            "name" | "continue" | "messages" => return self.bus_command(name, value),
             "help" => return self.transcript.push(Item::Notice(HELP.into())),
             _ => {}
         }
@@ -614,6 +762,30 @@ impl App {
         } else {
             self.say(&format!("\"{value}\" isn't a choice for :{name}"));
         }
+    }
+
+    fn bus_command(&mut self, name: &str, value: &str) {
+        let Some(bus) = &mut self.bus else { return self.say("Messages between agents are off") };
+        let result = match name {
+            "name" if value.is_empty() => Ok(format!("This is {}. Use :name and a new name", bus.name)),
+            "name" => bus.rename(value).map(|()| format!("Now called {value}")),
+            "continue" => bus.release().map(|n| match n {
+                0 => "Nothing is paused".to_owned(),
+                _ => "Going on".into(),
+            }),
+            _ => match bus.history(value) {
+                Ok(text) if text.is_empty() => Ok("No messages found".into()),
+                Ok(text) => {
+                    self.open_review(Origin::Other, "agent messages".into(), text);
+                    if let Some(review) = &mut self.review {
+                        review.go(usize::MAX);
+                    }
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+        };
+        self.say(&result.unwrap_or_else(|e| format!("Couldn't do that: {e}")));
     }
 
     /// Shift+tab: the next mode, skipping any that turns permission checks off.
@@ -642,6 +814,14 @@ impl App {
                 .map(|o| (format!(":{}", setting_name(o)), one_line(&o.name)))
                 .collect();
             list.push((":review".into(), "Comment on the last message, or a file".into()));
+            if self.bus.is_some() {
+                list.push((
+                    ":messages".into(),
+                    "What agents said to each other, or :messages and words to find".into(),
+                ));
+                list.push((":name".into(), "Rename this agent".into()));
+                list.push((":continue".into(), "Let paused agent messages go on".into()));
+            }
             list.push((":help".into(), "Keys and commands".into()));
             list.push((":quit".into(), "Close acpx".into()));
             list
@@ -804,10 +984,12 @@ impl App {
         let input_height = input.len().min(usize::from(area.height) / 3).max(1);
         let panel = self.panel_rows(inner, usize::from(area.height) * 2 / 3 - input_height.min(4));
         let popup_height = panel.as_ref().map_or(0, |(rows, _)| rows.len() + 2);
-        let [view, popup, composer, status] = Layout::vertical([
+        let alerts = self.alerts();
+        let [view, popup, composer, alert, status] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(popup_height as u16),
             Constraint::Length(input_height as u16 + 2),
+            Constraint::Length(alerts.len() as u16),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -846,6 +1028,13 @@ impl App {
         }
         if self.panels.front().is_none_or(|p| p.takes_text()) {
             frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, composer.y + 1 + (cursor.1 - skip) as u16));
+        }
+        for (i, text) in alerts.iter().enumerate() {
+            let y = alert.y + i as u16;
+            if y < alert.bottom() {
+                let style = Style::new().fg(Color::Yellow);
+                frame.buffer_mut().set_stringn(alert.x + 1, y, text, usize::from(alert.width) - 1, style);
+            }
         }
         self.draw_status(frame, status);
     }
@@ -1022,8 +1211,27 @@ impl App {
         }
     }
 
+    /// Lines about other agents that need the user, and paused messages.
+    fn alerts(&self) -> Vec<String> {
+        let needy = self.news.others.iter().filter_map(|o| Some((o, o.attention.as_ref()?)));
+        let mut lines: Vec<String> =
+            needy.map(|(o, what)| format!("● {} ({}) needs you: {}", o.name, o.folder, one_line(what))).collect();
+        if lines.len() > 3 {
+            let more = lines.len() - 2;
+            lines.truncate(2);
+            lines.push(format!("● and {more} more agents need you"));
+        }
+        if self.news.held > 0 {
+            lines.push("✉ Agents reached the message limit · :continue lets them go on".into());
+        }
+        lines
+    }
+
     fn draw_status(&mut self, frame: &mut Frame, at: Rect) {
-        let mut parts = vec![self.agent.clone()];
+        let mut parts = vec![self.name().to_owned()];
+        if self.news.unread > 0 {
+            parts.push(format!("✉ {}", self.news.unread));
+        }
         for category in [SessionConfigOptionCategory::Model, SessionConfigOptionCategory::Mode] {
             let option = self.options.iter().find(|o| o.category.as_ref() == Some(&category));
             if let Some((_, choices, current)) = option.and_then(choices) {
@@ -1054,6 +1262,7 @@ impl App {
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file
+:messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists acpx's own";
 

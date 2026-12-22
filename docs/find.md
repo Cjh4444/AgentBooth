@@ -8,6 +8,7 @@ acpx draws its own full-window transcript, so iTerm's cmd+F can't reach anything
 ## Behaviour
 - `:find some words` jumps to the newest matching line and highlights it. Case is ignored.
 - **ctrl+f** starts a search: it puts `:find ` in the prompt, ready to type. An unsent draft is set aside and comes back after the search, or on esc or ctrl+c. While the search is open, esc and ctrl+c close it instead of stopping the agent. ctrl+f then enter repeats the last search.
+- If an approval or question arrives while a search is open, the search closes and the draft comes back. Otherwise enter would send the `:find` text as the answer.
 - ctrl+f does nothing while an approval, question or picker is open, or on the review screen.
 - `:find` alone goes to the next older match, wrapping back to the newest.
 - No match shows the toast "No match for …" and the view doesn't move. `:find` with no earlier search shows "Type :find and what to look for".
@@ -24,13 +25,14 @@ acpx draws its own full-window transcript, so iTerm's cmd+F can't reach anything
      - Call `transcript.layout()` first, because text streamed since the last draw has no rows yet.
      - New words search from the bottom. A bare `:find` searches above `selection.from`, or from the bottom if nothing is selected. If nothing is above, retry from the bottom.
      - On a hit, reuse `Selection` with `moved: true` for the highlight. Set `top` two rows above the match, then call `scroll(0)` to clamp it.
-   - Add a `draft: Option<String>` field and a ctrl+f branch in `key()`, after the panel check and only when no panel is open. If no search is open, move the composer text into `draft` and set `:find `.
-   - Put `draft` back at the end of `submit()`. Check it first in the esc branch and in `interrupt()`, before either one can stop the agent.
+   - `App::draft` already sets a prompt aside while a question is open (`park_draft`). Close an open search there first, so the real draft is what gets parked.
+   - Add a field for the draft a search sets aside, and a ctrl+f branch in `key()`, after the panel check and only when no panel is open. If no search is open, move the composer text into it and set `:find `.
+   - Put that draft back at the end of `submit()`. Check it first in the esc branch and in `interrupt()`, before either one can stop the agent.
    - Add `:find` to `completions()` and one line covering it and ctrl+f to `HELP`.
 
 ## ctrl+f and cmd+F in iTerm
 - **ctrl+f** normally reaches acpx, because iTerm's own find is cmd+F. Nothing in acpx uses ctrl+f today, so no override is needed.
-- **cmd+F** is taken by iTerm before acpx sees it, so acpx can't override it. To use it anyway, add a key binding in the iTerm profile used for acpx: Settings > Profiles > Keys > Key Mappings, cmd+F, action "Send Hex Code", value `0x06`. That sends ctrl+f. Other windows using the same profile lose iTerm's find, so a separate acpx profile is best. This is a manual step; acpx gets no iTerm-specific code.
+- **cmd+F** is taken by iTerm before acpx sees it, so acpx can't override it. To use it anyway, add a key binding in the iTerm profile used for acpx: Settings > Profiles > Keys > Key Mappings, cmd+F, action "Send Hex Code", value `0x06`. That sends ctrl+f. Other windows using the same profile lose iTerm's find, so a separate acpx profile is best. This is an optional setting for the user to make; don't write code for it.
 
 No new dependency or panel. Left out: regex, a match counter, and searching collapsed output.
 
@@ -39,6 +41,7 @@ No new dependency or panel. Left out: regex, a match counter, and searching coll
 - In a 40-column window, a phrase split by wrapping is found.
 - ctrl+f with a draft: the draft returns after enter, esc and ctrl+c, and closing the search while the agent works sends no `Cancel`.
 - ctrl+f while an approval or question is open changes nothing.
+- A question that arrives during a search closes it: enter doesn't answer with the `:find` text, and the draft comes back afterwards.
 - No match leaves the scroll position alone and shows the toast.
 
 ## Verification

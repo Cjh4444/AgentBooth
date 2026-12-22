@@ -11,7 +11,7 @@ use agent_client_protocol::{
             CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
             ElicitationFormCapabilities, ElicitationMode, Implementation, InitializeRequest, LoadSessionRequest,
-            NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+            McpServer, NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionValue,
             SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
         },
@@ -55,10 +55,11 @@ pub async fn run(
     config: AgentConfig,
     cwd: PathBuf,
     resume: Option<String>,
+    tools: Option<McpServer>,
     commands: UnboundedReceiver<ToAgent>,
     events: UnboundedSender<FromAgent>,
 ) {
-    let result = connect(config, cwd, resume, commands, events.clone()).await;
+    let result = connect(config, cwd, resume, tools, commands, events.clone()).await;
     _ = events.send(FromAgent::Exited(result.err().map(|e| explain(&e))));
 }
 
@@ -66,6 +67,7 @@ async fn connect(
     config: AgentConfig,
     cwd: PathBuf,
     resume: Option<String>,
+    tools: Option<McpServer>,
     mut commands: UnboundedReceiver<ToAgent>,
     events: UnboundedSender<FromAgent>,
 ) -> Result<(), Error> {
@@ -120,14 +122,18 @@ async fn connect(
             )
             .block_task()
             .await?;
+            let tools: Vec<McpServer> = tools.into_iter().collect();
             let (session, options) = match resume {
                 Some(id) => {
                     let id = SessionId::from(Arc::<str>::from(id));
-                    let r = cx.send_request(LoadSessionRequest::new(id.clone(), cwd)).block_task().await?;
+                    let r = cx
+                        .send_request(LoadSessionRequest::new(id.clone(), cwd).mcp_servers(tools))
+                        .block_task()
+                        .await?;
                     (id, r.config_options)
                 }
                 None => {
-                    let r = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
+                    let r = cx.send_request(NewSessionRequest::new(cwd).mcp_servers(tools)).block_task().await?;
                     (r.session_id, r.config_options)
                 }
             };

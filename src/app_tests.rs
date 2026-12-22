@@ -227,6 +227,87 @@ fn an_agent_cannot_point_review_at_files_outside_its_plan_folder() {
 }
 
 #[test]
+fn a_question_never_takes_the_unsent_prompt_as_its_answer() {
+    let mut r = Rig::new(80, 24);
+    r.kind("first");
+    r.press(KeyCode::Enter);
+    r.kind("queued");
+    r.press(KeyCode::Enter);
+    r.kind("half a prompt");
+    let (tx, answer) = std::sync::mpsc::channel();
+    r.app.agent_event(FromAgent::Question {
+        message: "Which?".into(),
+        schema: json!({"properties": {"q": {"type": "string", "title": "Which?"}}}),
+        reply: Box::new(move |a| tx.send(a).unwrap()),
+    });
+    std::thread::sleep(Duration::from_millis(550));
+    r.kind("blue");
+    r.press(KeyCode::Enter);
+    assert_eq!(serde_json::to_value(answer.try_recv().unwrap()).unwrap(), json!({"q": "blue"}));
+    assert_eq!(r.app.composer.text, "half a prompt");
+    r.press(KeyCode::Up);
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "queued", "history survives");
+    r.press(KeyCode::Down);
+    r.press(KeyCode::Down);
+    let question = json!({"properties": {"q": {"type": "string"}}});
+    r.app.agent_event(FromAgent::Question { message: "?".into(), schema: question, reply: Box::new(|_| ()) });
+    r.app.interrupt();
+    assert_eq!(r.app.composer.text, "queued\nhalf a prompt", "stopping gives everything back");
+}
+
+fn on_bus(r: &mut Rig, path: &Path, agent: &str) {
+    let bus = Bus::join(path, "/p".into(), agent, None, None).unwrap();
+    r.app.use_bus(Ok(bus));
+    r.app.agent_event(FromAgent::Ready { session: agent.into(), options: Vec::new() });
+    r.app.tick();
+}
+
+#[test]
+fn mail_wakes_an_idle_agent_but_never_carries_the_message() {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("acpx.db");
+    let (mut a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    on_bus(&mut a, &path, "claude");
+    on_bus(&mut b, &path, "gemini");
+    b.working();
+    a.app.bus.as_mut().unwrap().send("gemini", "task", "SECRET PLAN", None).unwrap();
+    b.app.tick();
+    assert!(b.sent.try_recv().is_err(), "not while it works");
+    let _answer = b.ask("ls");
+    b.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    b.app.tick();
+    assert!(b.sent.try_recv().is_err(), "not over an approval");
+    b.app.cancel_panels();
+    b.app.tick();
+    let Ok(ToAgent::Prompt(text)) = b.sent.try_recv() else { panic!("never woken") };
+    assert!(text.contains("from claude") && !text.contains("SECRET"), "{text}");
+    b.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    b.app.tick();
+    assert!(b.sent.try_recv().is_err(), "rings once per message");
+    assert!(b.draw().last().unwrap().contains("✉ 1"));
+}
+
+#[test]
+fn every_window_shows_who_needs_you() {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("acpx.db");
+    let (mut a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    on_bus(&mut a, &path, "claude");
+    on_bus(&mut b, &path, "gemini");
+    b.app.input(Event::FocusLost);
+    let _answer = b.ask("ls");
+    b.app.tick();
+    a.app.tick();
+    assert!(a.draw().join("\n").contains("● gemini (p) needs you: Run it"));
+    assert_eq!(b.app.notify, ["gemini needs you"]);
+    b.app.cancel_panels();
+    b.app.tick();
+    a.app.tick();
+    assert!(!a.draw().join("\n").contains("needs you"));
+}
+
+#[test]
 fn prompts_queue_while_working_and_return_on_stop() {
     let mut r = Rig::new(80, 24);
     for text in ["one", "two"] {
@@ -292,7 +373,7 @@ impl Live {
         let exe = std::env::current_exe().unwrap();
         let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
         let config = crate::config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: None };
-        tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), rx, tx));
+        tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, rx, tx));
         Self { rig, events }
     }
     async fn see(&mut self, text: &str) -> String {

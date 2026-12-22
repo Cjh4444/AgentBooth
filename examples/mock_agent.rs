@@ -1,7 +1,10 @@
 //! A scripted ACP agent for tests. It speaks raw JSON so it can misbehave.
 //! The first word of a prompt picks what it does.
 
-use std::io::{BufRead, Write, stdin, stdout};
+use std::{
+    io::{BufRead, Write, stdin, stdout},
+    process::{Command, Stdio},
+};
 
 use serde_json::{Value, json};
 
@@ -18,6 +21,23 @@ fn say(text: &str) {
     update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}));
 }
 
+/// Call one tool on the server acpx passed in, as a real agent would.
+fn call_tool(server: &Value, name: &str, arguments: Value) -> String {
+    let args = server["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut child = Command::new(server["command"].as_str().expect("no tools were passed in"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("tool process");
+    let call =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    writeln!(child.stdin.take().expect("stdin"), "{call}").expect("write");
+    let out = child.wait_with_output().expect("output").stdout;
+    let reply: Value = serde_json::from_slice(&out).expect("json");
+    reply["result"]["content"][0]["text"].as_str().unwrap_or("no text").to_owned()
+}
+
 fn mode(current: &str) -> Value {
     json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current, "options": [
         {"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"},
@@ -27,6 +47,7 @@ fn mode(current: &str) -> Value {
 fn main() {
     // The prompt waiting for an answer or a cancel.
     let mut turn: Option<Value> = None;
+    let mut server = Value::Null;
     let end = |turn: &mut Option<Value>, reason: &str| {
         if let Some(id) = turn.take() {
             send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": reason}}));
@@ -38,6 +59,7 @@ fn main() {
         match m["method"].as_str() {
             Some("initialize") => reply(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}})),
             Some("session/new") => {
+                server = m["params"]["mcpServers"][0].clone();
                 reply(json!({"sessionId": "mock-1", "configOptions": mode("default")}));
                 update(json!({"sessionUpdate": "available_commands_update",
                     "availableCommands": [{"name": "review", "description": "Review changes"}]}));
@@ -57,6 +79,17 @@ fn main() {
                 turn = Some(m["id"].clone());
                 let text = m["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                 match text.split_whitespace().next().unwrap_or("") {
+                    "tell" => {
+                        let mut words = text.splitn(3, ' ').skip(1);
+                        let (to, body) = (words.next(), words.next());
+                        say(&call_tool(&server, "send_message", json!({"to": to, "kind": "task", "body": body})));
+                        end(&mut turn, "end_turn");
+                    }
+                    // How acpx says there is mail.
+                    "New" => {
+                        say(&call_tool(&server, "read_messages", json!({})));
+                        end(&mut turn, "end_turn");
+                    }
                     "hang" => say("working on it"),
                     "crash" => std::process::exit(3),
                     "ask" => {

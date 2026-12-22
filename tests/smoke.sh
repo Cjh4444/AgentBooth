@@ -16,24 +16,25 @@ printf '[agents.mock]\ncommand = ["%s/target/debug/examples/mock_agent"]\nmode =
 start() {
     $S kill-server 2>/dev/null || true
     # The new tmux server passes this environment on, so PATH needs no quoting.
-    HOME="$dir/home" PATH="$dir/bin:$PATH" VISUAL="$dir/bin/editor" $S -f /dev/null new-session -d -x 44 -y 30 \
+    T=main
+    HOME="$dir/home" PATH="$dir/bin:$PATH" VISUAL="$dir/bin/editor" $S -f /dev/null new-session -d -s main -x 44 -y 30 \
         "'$root/target/debug/acpx' mock $*; sleep 30"
 }
 see() {
     for _ in $(seq 50); do
-        $S capture-pane -p | grep -qF -- "$1" && return 0
+        $S capture-pane -t $T -p | grep -qF -- "$1" && return 0
         sleep 0.1
     done
     echo "FAILED: never saw \"$1\"" >&2
-    $S capture-pane -p >&2
+    $S capture-pane -t $T -p >&2
     exit 1
 }
-type_in() { $S send-keys -l "$1"; $S send-keys Enter; }
+type_in() { $S send-keys -t $T -l "$1"; $S send-keys -t $T Enter; }
 click() {
-    y=$($S capture-pane -p | grep -nF -- "$1" | tail -1 | cut -d: -f1)
-    line=$($S capture-pane -p | sed -n "${y}p")
+    y=$($S capture-pane -t $T -p | grep -nF -- "$1" | tail -1 | cut -d: -f1)
+    line=$($S capture-pane -t $T -p | sed -n "${y}p")
     x=$(($(printf %s "${line%%"$1"*}" | LC_ALL=en_US.UTF-8 wc -m) + 2))
-    $S send-keys -l "$(printf '\033[<0;%d;%dM\033[<0;%d;%dm' "$x" "$y" "$x" "$y")"
+    $S send-keys -t $T -l "$(printf '\033[<0;%d;%dM\033[<0;%d;%dm' "$x" "$y" "$x" "$y")"
 }
 
 start
@@ -47,35 +48,52 @@ see Copied
 type_in ask
 see "rm -rf ./build"
 sleep 0.6
-$S send-keys 2
+$S send-keys -t $T 2
 see '"optionId":"no"'
 
 type_in plan
 see "Review your plan"
 sleep 0.6
-$S send-keys e
+$S send-keys -t $T e
 see "added in the editor"
-$S send-keys c
+$S send-keys -t $T c
 type_in "too short"
 see "└ too short"
-$S send-keys s
+$S send-keys -t $T s
 see "Please update the plan"
 
 type_in hang
 see "working on it"
-$S send-keys Escape
+$S send-keys -t $T Escape
 see Stopped.
 
 type_in hostile
 see "still here"
 see "echo hidden"
-[ "$($S display-message -p '#{pane_title}')" != OWNED ] || { echo "FAILED: title was changed" >&2; exit 1; }
+[ "$($S display-message -t $T -p '#{pane_title}')" != OWNED ] || { echo "FAILED: title was changed" >&2; exit 1; }
 
 type_in crash
 see "To pick up again"
-$S send-keys C-d
+$S send-keys -t $T C-d
 see "acpx mock --resume mock-1"
 
 start --resume mock-1
 see "old question"; see "old answer"; see ready
+
+start
+see ready
+# The server already has the test environment, so a second window gets it too.
+$S new-session -d -s other -x 60 -y 30 "'$root/target/debug/acpx' mock --name helper; sleep 30"
+T=other
+see "helper ·"; see ready
+T=main
+type_in "tell helper greetings-from-mock"
+see "Sent #1"
+T=other
+see "message from mock"
+see "greetings-from-mock"
+type_in ask
+see "rm -rf ./build"
+T=main
+see "● helper"; see "needs you:"
 echo "smoke test passed"
