@@ -79,6 +79,13 @@ see "acpx mock --resume mock-"
 
 start --resume mock-1
 see "old question"; see "old answer"; see ready
+type_in ":search nothing like this"
+see "Find a session"; see "No sessions found"
+$S send-keys -t $T Escape
+see "old answer"; see ready
+
+start --resume
+see "Find a session"; see "Type to search"
 
 start
 see ready

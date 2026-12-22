@@ -391,6 +391,7 @@ fn every_size_draws() {
 struct Live {
     rig: Rig,
     events: UnboundedReceiver<FromAgent>,
+    agent: tokio::task::JoinHandle<()>,
 }
 
 impl Live {
@@ -404,8 +405,8 @@ impl Live {
         let exe = std::env::current_exe().unwrap();
         let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
         let config = crate::config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: None };
-        tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, rx, tx));
-        Self { rig, events }
+        let agent = tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, rx, tx));
+        Self { rig, events, agent }
     }
     async fn see(&mut self, text: &str) -> String {
         let wait = async {
@@ -463,4 +464,57 @@ async fn resuming_replays_and_a_crash_says_how_to_return() {
     l.see("Auto").await;
     l.prompt("crash");
     l.see("acpx mock --resume mock-1").await;
+}
+
+#[test]
+fn searching_covers_the_window_without_answering_the_agent() {
+    use crate::picker::tests::{fake, hit};
+    let room = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(80, 24);
+    r.app.history = Some((room.path().join("search.db"), room.path().into()));
+    r.kind(":search old words");
+    r.press(KeyCode::Enter);
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("Find a session") && screen.contains("old words"), "{screen}");
+
+    let (mut picker, _asks) = fake("");
+    picker.found(vec![hit("mock", "s1", "This one", room.path()), hit("claude", "s1", "Other", room.path())]);
+    r.app.picker = Some(picker);
+    let answer = r.ask("ls");
+    std::thread::sleep(Duration::from_millis(550));
+    assert!(r.draw().last().unwrap().contains("needs an answer"));
+    r.press(KeyCode::Char('1'));
+    r.press(KeyCode::Backspace);
+    assert!(answer.try_recv().is_err(), "the key was for the search box");
+    r.app
+        .picker
+        .as_mut()
+        .unwrap()
+        .found(vec![hit("mock", "s1", "This one", room.path()), hit("claude", "s1", "Other", room.path())]);
+    r.press(KeyCode::Enter);
+    assert!(r.app.switch.is_none(), "it's the session already on the screen");
+    r.press(KeyCode::Down);
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.switch.as_ref().unwrap().agent, "claude");
+    r.press(KeyCode::Esc);
+    assert!(r.draw().join("\n").contains("Allow? Run it"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_ends_its_agent_before_another_starts() {
+    let room = tempfile::tempdir().unwrap();
+    let store = room.path().join("acpx.db");
+    let mut l = Live::start(None);
+    l.rig.app.use_bus(Ok(Bus::join(&store, "/p".into(), "mock", None, None).unwrap()));
+    l.see("Auto").await;
+    l.prompt("ask");
+    l.see("rm -rf ./build").await;
+    let id = l.rig.app.session.clone().unwrap();
+    // The mock's session id holds its process id.
+    let pid = id.strip_prefix("mock-").unwrap().to_owned();
+    let running = || Command::new("kill").args(["-0", &pid]).output().unwrap().status.success();
+    assert!(running() && Bus::is_open(&store, "mock", &id).unwrap());
+    let resume = crate::close(l.rig.app, l.agent).await;
+    assert_eq!(resume, Some(format!("acpx mock --resume {id}")));
+    assert!(!running() && !Bus::is_open(&store, "mock", &id).unwrap());
 }

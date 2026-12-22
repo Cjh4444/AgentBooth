@@ -3,14 +3,17 @@ mod app;
 mod bus;
 mod composer;
 mod config;
+mod history;
 mod mcp;
 mod panel;
+mod picker;
 mod review;
 mod text;
 mod transcript;
 
 use std::{
     io::{Write, stdout},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -20,16 +23,21 @@ use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
 use anyhow::{Context, Result};
 use bus::Bus;
 use clap::Parser;
+use history::Session;
+use picker::Picker;
 use ratatui::crossterm::{
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-        EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll,
-        read,
+        EnableMouseCapture, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        poll, read,
     },
     execute,
     terminal::{SetTitle, supports_keyboard_enhancement},
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc::{self, UnboundedReceiver},
+    task::JoinHandle,
+};
 
 /// How often a window checks for messages and alerts.
 const TICK: Duration = Duration::from_millis(500);
@@ -41,8 +49,8 @@ struct Cli {
     /// Agent to run: claude, gemini, or one from ~/.config/acpx/config.toml
     #[arg(default_value = "claude")]
     agent: String,
-    /// Pick up an earlier session
-    #[arg(long, value_name = "SESSION")]
+    /// Pick up an earlier session, chosen from a list if you don't name one
+    #[arg(long, value_name = "SESSION", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
     /// What other agents call this one
     #[arg(long)]
@@ -134,12 +142,10 @@ fn restore(enhanced: bool) {
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     enhanced: bool,
-    cli: Cli,
-    config: config::AgentConfig,
-    cwd: std::path::PathBuf,
+    mut cli: Cli,
+    mut config: config::AgentConfig,
+    mut cwd: PathBuf,
 ) -> Result<Option<String>> {
-    let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, mut events) = mpsc::unbounded_channel();
     let (input_tx, mut input) = mpsc::unbounded_channel();
     // Reading the terminal blocks, so it gets a thread. It ends with the process.
     // Holding the gate keeps it off the keyboard while an editor runs.
@@ -167,16 +173,129 @@ async fn run(
             }
         }
     });
-    let bus = bus::default_path()
-        .and_then(|path| Bus::join(&path, bus::project(&cwd), &cli.agent, cli.name.as_deref(), cli.resume.as_deref()))
-        .map_err(|e| e.to_string());
+    let (mut chosen, mut problem) = (None, None);
+    loop {
+        if chosen.is_none() && (cli.resume.as_deref() == Some("") || problem.is_some()) {
+            chosen = pick(terminal, &mut input, &cli.agent, &cwd, problem.take()).await?;
+            if chosen.is_none() {
+                return Ok(None);
+            }
+        }
+        let picked: Option<Session> = chosen.take();
+        if let Some(s) = &picked {
+            // As if acpx had been started there: agents may look at the process's own folder.
+            match can_open(s).and_then(|config| Ok((config, std::env::set_current_dir(&s.folder)?))) {
+                Ok((found, ())) => config = found,
+                Err(e) => {
+                    problem = Some(e.to_string());
+                    continue;
+                }
+            }
+            (cli.agent, cli.resume, cwd) = (s.agent.clone(), Some(s.id.clone()), s.folder.clone());
+        }
+        let bus = bus::default_path().and_then(|path| {
+            Bus::join(&path, bus::project(&cwd), &cli.agent, cli.name.as_deref(), cli.resume.as_deref())
+        });
+        // Another window may have opened the session since it was checked.
+        if let (Some(s), Err(_)) = (&picked, &bus)
+            && let Err(e) = can_open(s)
+        {
+            problem = Some(e.to_string());
+            continue;
+        }
+        let bus = bus.map_err(|e| e.to_string());
+        let (resume, next) =
+            session(terminal, enhanced, &cli, config.clone(), cwd.clone(), bus, &mut input, &gate).await?;
+        if next.is_none() {
+            return Ok(resume);
+        }
+        // The name was for the first session only.
+        (chosen, cli.name) = (next, None);
+    }
+}
+
+/// The agent to run for a session, if it can be opened now.
+fn can_open(session: &Session) -> Result<config::AgentConfig> {
+    let config = config::agent(&session.agent)?;
+    picker::check(session, &bus::default_path()?)?;
+    Ok(config)
+}
+
+/// The index of past sessions, and the home folder it covers.
+fn history_paths() -> Result<(PathBuf, PathBuf)> {
+    Ok((bus::default_path()?.with_file_name("search.db"), config::home()?))
+}
+
+/// Let the user choose a session while no agent runs. `None` if they'd rather quit.
+async fn pick(
+    terminal: &mut ratatui::DefaultTerminal,
+    input: &mut UnboundedReceiver<Event>,
+    agent: &str,
+    cwd: &Path,
+    problem: Option<String>,
+) -> Result<Option<Session>> {
+    let (store, home) = history_paths()?;
+    let mut picker = Picker::open(store, home, cwd.to_owned(), agent, "");
+    if let Some(problem) = problem {
+        picker.say(&problem);
+    }
+    loop {
+        terminal.draw(|frame| picker.draw(frame, false))?;
+        let event = tokio::select! {
+            event = input.recv() => event,
+            () = picker.changed() => continue,
+        };
+        let Some(event) = event else { return Ok(None) };
+        match picker.input(event) {
+            picker::Outcome::Open => {}
+            picker::Outcome::Close => return Ok(None),
+            picker::Outcome::Resume(session) => match can_open(&session) {
+                Ok(_) => return Ok(Some(session)),
+                Err(e) => picker.say(&e.to_string()),
+            },
+        }
+    }
+}
+
+/// End a session: cancel what the agent still asks, tell the other windows, and
+/// wait for the agent to exit. Returns how to pick it up again.
+async fn close(mut app: app::App, mut agent: JoinHandle<()>) -> Option<String> {
+    app.cancel_panels();
+    app.leave();
+    let resume = app.resume_command();
+    // Dropping the app closes the command channel, which ends the agent cleanly.
+    drop(app);
+    if tokio::time::timeout(Duration::from_secs(3), &mut agent).await.is_err() {
+        // This kills it, so it can't go on working behind the next session.
+        agent.abort();
+        _ = agent.await;
+    }
+    resume
+}
+
+/// Run one session. Returns how to pick it up again, and which one to open next, if any.
+#[allow(clippy::too_many_arguments)]
+async fn session(
+    terminal: &mut ratatui::DefaultTerminal,
+    enhanced: bool,
+    cli: &Cli,
+    config: config::AgentConfig,
+    cwd: PathBuf,
+    bus: Result<Bus, String>,
+    input: &mut UnboundedReceiver<Event>,
+    gate: &Mutex<()>,
+) -> Result<(Option<String>, Option<Session>)> {
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut events) = mpsc::unbounded_channel();
     let tools = bus.as_ref().ok().and_then(|bus| {
         let args = ["mcp", "--session", &bus.key].map(String::from).to_vec();
         Some(McpServer::Stdio(McpServerStdio::new("acpx", std::env::current_exe().ok()?).args(args)))
     });
-    let mut app = app::App::new(cli.agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
-    let agent = tokio::spawn(agent::run(config, cwd, cli.resume, tools, command_rx, event_tx));
+    let mut app = app::App::new(cli.agent.clone(), cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    let agent = tokio::spawn(agent::run(config, cwd, cli.resume.clone(), tools, command_rx, event_tx));
     app.use_bus(bus);
+    app.history = history_paths().ok();
+    let mut next = None;
     let mut title = String::new();
     let mut ticked = Instant::now();
     while !app.quit {
@@ -203,14 +322,27 @@ async fn run(
             capture(enhanced)?;
             app.edited(result);
         }
+        if let Some(session) = app.switch.take() {
+            // Checked before closing anything, so a refusal leaves this session running.
+            let refused = can_open(&session).err().map(|e| e.to_string());
+            if let Some(picker) = &mut app.picker {
+                picker.say(refused.as_deref().unwrap_or("Closing this session..."));
+            }
+            next = refused.is_none().then_some(session);
+        }
         terminal.draw(|frame| app.draw(frame))?;
+        if next.is_some() {
+            break;
+        }
+        let wait = if app.animated() { TICK / 2 } else { TICK };
         tokio::select! {
             event = input.recv() => match event {
                 Some(event) => app.input(event),
                 None => break,
             },
             Some(event) = events.recv() => app.agent_event(event),
-            () = tokio::time::sleep(if app.animated() { TICK / 2 } else { TICK }) => {}
+            () = app.search_results() => {}
+            () = tokio::time::sleep(wait) => {}
         }
         // Handle everything that arrived meanwhile before drawing again.
         while let Ok(event) = input.try_recv() {
@@ -221,11 +353,5 @@ async fn run(
             app.agent_event(event);
         }
     }
-    app.cancel_panels();
-    app.leave();
-    let resume = app.resume_command();
-    // Dropping the app closes the command channel, which ends the agent cleanly.
-    drop(app);
-    _ = tokio::time::timeout(Duration::from_secs(3), agent).await;
-    Ok(resume)
+    Ok((close(app, agent).await, next))
 }

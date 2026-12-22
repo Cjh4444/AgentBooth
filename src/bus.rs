@@ -70,7 +70,7 @@ pub struct News {
     pub others: Vec<Other>,
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -195,6 +195,13 @@ impl Bus {
         };
         tx.commit()?;
         Ok(Self { db, id, key, name: taken, project, written: None })
+    }
+
+    /// Whether a window has this session open now. `join` still has the last word.
+    pub fn is_open(path: &Path, agent: &str, acp: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE agent = ?1 AND acp = ?2 AND seen > ?3)";
+        let db = open(path, Duration::from_millis(250))?;
+        Ok(db.query_row(sql, params![agent, acp, now() - ALIVE], |r| r.get(0))?)
     }
 
     /// The session an agent's tool process speaks for.
