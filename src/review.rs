@@ -117,6 +117,24 @@ impl Review {
         self.approve_armed.is_some_and(|t| t.elapsed() < CONFIRM)
     }
 
+    /// Ignore keys and buttons for a moment: the user is only now seeing this.
+    pub fn unsettle(&mut self) {
+        self.approve_armed = None;
+        if self.origin != Origin::Other {
+            self.ready = Instant::now() + SETTLE;
+        }
+    }
+
+    /// False while what the user does may still be meant for something else. Each such try restarts the wait.
+    pub fn settled(&mut self) -> bool {
+        let now = Instant::now();
+        if now < self.ready {
+            self.ready = now + SETTLE;
+            return false;
+        }
+        true
+    }
+
     pub fn status(&self) -> String {
         if self.armed() {
             let without = if self.unsent() { " without your comments" } else { "" };
@@ -149,9 +167,7 @@ impl Review {
             self.draft = Some((composer, from, to));
             return Verdict::Open;
         }
-        let now = Instant::now();
-        if now < self.ready {
-            self.ready = now + SETTLE;
+        if !self.settled() {
             return Verdict::Open;
         }
         if k.code != KeyCode::Char('a') {

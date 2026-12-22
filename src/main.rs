@@ -7,6 +7,7 @@ mod cache;
 mod composer;
 mod config;
 mod history;
+mod launch;
 mod mcp;
 mod panel;
 mod picker;
@@ -26,11 +27,11 @@ use std::{
 
 use agent::FromAgent;
 use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
-use agents::Agents;
+use agents::{Agents, Losing};
 use anyhow::{Context, Result};
-use bus::Bus;
 use clap::Parser;
 use history::Session;
+use launch::{Launch, Prepared};
 use picker::Picker;
 use ratatui::crossterm::{
     event::{
@@ -42,7 +43,7 @@ use ratatui::crossterm::{
     terminal::{SetTitle, supports_keyboard_enhancement},
 };
 use tokio::{
-    sync::mpsc::{self, UnboundedReceiver},
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
 };
 
@@ -56,9 +57,13 @@ struct Cli {
     /// Agent to run: claude, gemini, or one from ~/.config/booth/config.toml
     #[arg(default_value = "claude")]
     agent: String,
-    /// Pick up an earlier session, chosen from a list if you don't name one
+    /// Pick up an earlier session, chosen from a list if you don't name one.
+    /// Repeat it for several, as AGENT=SESSION if they're of different kinds
     #[arg(long, value_name = "SESSION", num_args = 0..=1, default_missing_value = "")]
-    resume: Option<String>,
+    resume: Vec<String>,
+    /// Which of several sessions to show, counted from 1
+    #[arg(long, hide = true)]
+    show: Option<usize>,
     /// What other agents call this one
     #[arg(long)]
     name: Option<String>,
@@ -91,13 +96,14 @@ fn main() -> Result<()> {
         _ = stdout().write_all(history::report(&words.join(" "), stdout().is_terminal())?.as_bytes());
         return Ok(());
     }
-    if let Some(name) = &cli.name {
-        bus::valid_name(name)?;
-    }
-    let config = config::agent(&cli.agent)?;
+    config::agent(&cli.agent)?;
     // Each session loads its own; a mistake in the config is reported here.
     status::Status::load()?;
     let cwd = std::env::current_dir().context("Can't read the current folder")?;
+    let launches = launch::read(&cli.agent, &cli.resume, cli.name.as_deref(), cli.show, &cwd)?;
+    for launch in launches.iter().flat_map(|(list, _)| list) {
+        launch.config()?;
+    }
     let runtime = tokio::runtime::Runtime::new()?;
 
     let mut terminal = ratatui::init();
@@ -109,14 +115,14 @@ fn main() -> Result<()> {
     }));
     capture(enhanced)?;
     let mut reload = None;
-    let result = runtime.block_on(run(&mut terminal, enhanced, cli, config, cwd, &mut reload));
+    let result = runtime.block_on(run(&mut terminal, enhanced, cli, launches, cwd, &mut reload));
     restore(enhanced);
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
     let resume = result?;
     // The new booth takes over this process, so this comes back only if it can't start.
     let failed = reload.map(|mut again| std::os::unix::process::CommandExt::exec(&mut again));
-    if let Some(command) = resume {
+    for command in resume {
         println!("To pick up again: {command}");
     }
     failed.map_or(Ok(()), |e| Err(e).context("Can't start booth again"))
@@ -133,23 +139,25 @@ fn new_version(age: Duration) -> Option<String> {
     (minutes < 15).then(|| format!("Running the new booth, installed {ago}."))
 }
 
-/// The installed booth, which may be newer than this one. Fails if it couldn't
-/// start with the current settings.
-fn again(agent: &str) -> Result<Command> {
-    config::agent(agent)?;
+/// The installed booth, which may be newer than this one, with the same agents. Fails
+/// if it couldn't start all of them with the current settings.
+fn again(agents: &Agents) -> Result<Command> {
+    let (list, shown) = agents.launches();
+    for launch in &list {
+        launch.config()?;
+    }
     status::Status::load()?;
     let program = std::env::current_exe()?;
     anyhow::ensure!(program.is_file(), "booth is no longer at {}", program.display());
-    Ok(Command::new(program))
+    let mut command = Command::new(program);
+    command.args(launch::write(&list, shown)?).current_dir(&list[shown].folder);
+    Ok(command)
 }
 
 /// Let the user change `text` in their editor. Returns what they saved.
 fn edit(text: &str) -> Result<String> {
     let chosen = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()));
-    let installed = |name: &str| {
-        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(name).is_file()))
-    };
-    let editor = chosen.unwrap_or_else(|| if installed("zed") { "zed" } else { "vi" }.into());
+    let editor = chosen.unwrap_or_else(|| if config::installed("zed", Path::new("/")) { "zed" } else { "vi" }.into());
     let mut words = editor.split_whitespace();
     let program = words.next().context("no editor is set")?;
     let mut args: Vec<&str> = words.collect();
@@ -186,11 +194,11 @@ fn restore(enhanced: bool) {
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     enhanced: bool,
-    mut cli: Cli,
-    mut config: config::AgentConfig,
-    mut cwd: PathBuf,
+    cli: Cli,
+    launches: Option<(Vec<Launch>, usize)>,
+    cwd: PathBuf,
     reload: &mut Option<Command>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let (input_tx, mut input) = mpsc::unbounded_channel();
     // Reading the terminal blocks, so it gets a thread. It ends with the process.
     // Holding the gate keeps it off the keyboard while an editor runs.
@@ -220,45 +228,28 @@ async fn run(
     });
     // Index what's new for searching. Searching reports any problem itself.
     std::thread::spawn(history::update);
-    let (mut chosen, mut problem) = (None, None);
-    loop {
-        if chosen.is_none() && (cli.resume.as_deref() == Some("") || problem.is_some()) {
-            chosen = pick(terminal, &mut input, &cli.agent, &cwd, problem.take()).await?;
-            if chosen.is_none() {
-                return Ok(None);
-            }
+    let store = bus::default_path()?;
+    let (ready, shown) = match launches {
+        Some((list, shown)) => {
+            let ready = list.into_iter().map(|l| l.config().and_then(|config| l.prepare(config, &store, false, None)));
+            (ready.collect::<Result<Vec<_>>>()?, shown)
         }
-        let picked: Option<Session> = chosen.take();
-        if let Some(s) = &picked {
-            // As if booth had been started there: agents may look at the process's own folder.
-            match can_open(s).and_then(|config| Ok((config, std::env::set_current_dir(&s.folder)?))) {
-                Ok((found, ())) => config = found,
-                Err(e) => {
-                    problem = Some(e.to_string());
-                    continue;
+        None => {
+            let mut problem = None;
+            loop {
+                let Some(session) = pick(terminal, &mut input, &cli.agent, &cwd, problem.take()).await? else {
+                    return Ok(Vec::new());
+                };
+                let launch = Launch { name: cli.name.clone(), ..session.into() };
+                // Another window may have opened the session since it was checked.
+                match launch.config().and_then(|config| launch.prepare(config, &store, true, None)) {
+                    Ok(ready) => break (vec![ready], 0),
+                    Err(e) => problem = Some(e.to_string()),
                 }
             }
-            (cli.agent, cli.resume, cwd) = (s.agent.clone(), Some(s.id.clone()), s.folder.clone());
         }
-        let bus = bus::default_path().and_then(|path| {
-            Bus::join(&path, bus::project(&cwd), &cli.agent, cli.name.as_deref(), cli.resume.as_deref())
-        });
-        // Another window may have opened the session since it was checked.
-        if let (Some(s), Err(_)) = (&picked, &bus)
-            && let Err(e) = can_open(s)
-        {
-            problem = Some(e.to_string());
-            continue;
-        }
-        let bus = bus.map_err(|e| e.to_string());
-        let (resume, next) =
-            session(terminal, enhanced, &cli, config.clone(), cwd.clone(), bus, &mut input, &gate, reload).await?;
-        if next.is_none() {
-            return Ok(resume);
-        }
-        // The name was for the first session only.
-        (chosen, cli.name) = (next, None);
-    }
+    };
+    session(terminal, enhanced, ready, shown, &mut input, &gate, reload).await
 }
 
 /// The agent to run for a session, if it can be opened now.
@@ -307,16 +298,13 @@ async fn pick(
 /// End one agent, as a window with only that one does.
 #[cfg(test)]
 async fn close(app: app::App, agent: JoinHandle<()>) -> Option<String> {
-    Agents::new(app, mpsc::unbounded_channel().1, agent).0.close().await
+    Agents::new(app, mpsc::unbounded_channel().1, agent).0.close().await.pop()
 }
 
 /// Start an agent and the app in front of it. Only a new session gets the `context`.
 fn start(
-    cli: &Cli,
-    config: config::AgentConfig,
+    (launch, config, bus): Prepared,
     context: Option<String>,
-    cwd: PathBuf,
-    bus: Result<Bus, String>,
 ) -> (app::App, UnboundedReceiver<FromAgent>, JoinHandle<()>) {
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
@@ -324,40 +312,111 @@ fn start(
         let args = ["mcp", "--session", &bus.key].map(String::from).to_vec();
         Some(McpServer::Stdio(McpServerStdio::new("booth", std::env::current_exe().ok()?).args(args)))
     });
-    let mut app = app::App::new(cli.agent.clone(), cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
-    app.context = context.filter(|_| cli.resume.is_none());
+    let Launch { agent, resume, folder: cwd, .. } = launch;
+    let mut app = app::App::new(agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    app.context = context.filter(|_| resume.is_none());
+    app.resumed = resume.clone();
     app.attach.events = Some(event_tx.clone());
-    let agent = tokio::spawn(agent::run(config, cwd, cli.resume.clone(), tools, command_rx, event_tx));
+    let agent = tokio::spawn(agent::run(config, cwd, resume, tools, command_rx, event_tx));
     app.use_bus(bus);
     (app, events, agent)
 }
 
-/// Run the window's agents, beginning with one session. Returns how to pick up the one
-/// on screen again, and which session to open next, if any.
-#[allow(clippy::too_many_arguments)]
+/// `start`, with what the user has set up for every agent.
+fn open(ready: Prepared) -> (app::App, UnboundedReceiver<FromAgent>, JoinHandle<()>) {
+    let mut started = start(ready, config::context());
+    let app = &mut started.0;
+    app.status = status::Status::load().unwrap_or_default();
+    app.history = history_paths().ok();
+    app.kinds = config::names().unwrap_or_default();
+    started
+}
+
+/// A session checked for the agent with the id `by`, which it may take the place of.
+struct Opened {
+    by: usize,
+    replace: bool,
+    result: Result<Prepared>,
+}
+
+/// Do what the user asked for with `:new` or `:resume`. Checking takes a while, so the
+/// result comes later. Returns whether to wait for one.
+fn open_asked(agents: &mut Agents, busy: bool, opened: &UnboundedSender<Opened>) -> bool {
+    let by = agents.shown_id();
+    let app = agents.shown();
+    let (launch, replace) = match (app.switch.take(), app.new.take()) {
+        (Some(session), _) => (Launch::from(session), true),
+        (None, Some(agent)) => (Launch { agent, resume: None, name: None, folder: app.folder().into() }, false),
+        (None, None) => return false,
+    };
+    let old = app.bus_key().filter(|_| replace).map(str::to_owned);
+    let open = launch.resume.as_deref().and_then(|id| agents.refusal(&launch.agent, id));
+    if let Some(why) = open.or_else(|| busy.then(|| "Wait for the last one to open".into())) {
+        agents.shown().refused(&why);
+        return false;
+    }
+    match &mut agents.shown().picker {
+        Some(picker) => picker.say("Opening..."),
+        None => agents.shown().say("Starting..."),
+    }
+    let opened = opened.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = bus::default_path();
+        let ready = launch.config().and_then(|config| launch.prepare(config, &store?, true, old.as_deref()));
+        _ = opened.send(Opened { by, replace, result: ready });
+    });
+    true
+}
+
+/// Run the window's agents. Returns how to pick up each of them again.
 async fn session(
     terminal: &mut ratatui::DefaultTerminal,
     enhanced: bool,
-    cli: &Cli,
-    config: config::AgentConfig,
-    cwd: PathBuf,
-    bus: Result<Bus, String>,
+    ready: Vec<Prepared>,
+    shown: usize,
     input: &mut UnboundedReceiver<Event>,
     gate: &Mutex<()>,
     reload: &mut Option<Command>,
-) -> Result<(Option<String>, Option<Session>)> {
-    let (mut app, events, agent) = start(cli, config, config::context(), cwd, bus);
-    app.status = status::Status::load().unwrap_or_default();
-    app.history = history_paths().ok();
-    let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
-    app.greeting = age.and_then(new_version);
+) -> Result<Vec<String>> {
+    let mut ready = ready.into_iter().map(open);
+    let (app, events, agent) = ready.next().context("no agent to start")?;
     let (mut agents, mut events) = Agents::new(app, events, agent);
-    let mut next = None;
+    for (app, events, agent) in ready {
+        agents.add(app, events, agent);
+    }
+    agents.show(agents.list[shown].id);
+    let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
+    agents.shown().greeting = age.and_then(new_version);
+    let (opened_tx, mut opened) = mpsc::unbounded_channel();
+    let mut opening = false;
+    let mut folder = PathBuf::new();
     let mut title = String::new();
     let mut ticked = Instant::now();
     // Whether the screen may have changed. What hidden agents do doesn't change it.
     let mut stale = true;
-    while !agents.shown().quit {
+    loop {
+        opening |= open_asked(&mut agents, opening, &opened_tx);
+        if std::mem::take(&mut agents.shown().close) && agents.agreed(Losing::Close) && !agents.close_shown() {
+            break;
+        }
+        if std::mem::take(&mut agents.shown().quit) && agents.agreed(Losing::Quit) {
+            break;
+        }
+        if std::mem::take(&mut agents.shown().reload) && agents.agreed(Losing::Reload) {
+            // Checked before closing anything, so a refusal leaves every agent running.
+            match again(&agents) {
+                Ok(command) => {
+                    *reload = Some(command);
+                    break;
+                }
+                Err(e) => agents.shown().reload_refused(&format!("{e:#}")),
+            }
+        }
+        if agents.shown().folder() != folder {
+            folder = agents.shown().folder().into();
+            // The user's status commands may look at it.
+            _ = std::env::set_current_dir(&folder);
+        }
         if ticked.elapsed() >= TICK {
             agents.tick();
             ticked = Instant::now();
@@ -383,31 +442,10 @@ async fn session(
             capture(enhanced)?;
             agents.shown().edited(result);
         }
-        let app = agents.shown();
-        if let Some(session) = app.switch.take() {
-            // Checked before closing anything, so a refusal leaves this session running.
-            let refused = can_open(&session).err().map(|e| e.to_string());
-            if let Some(picker) = &mut app.picker {
-                picker.say(refused.as_deref().unwrap_or("Closing this session..."));
-            }
-            next = refused.is_none().then_some(session);
-        }
-        if app.reload {
-            // Checked before closing anything, as above.
-            match again(&cli.agent) {
-                Ok(mut command) => {
-                    command.args(app.reload_args(cli.resume.as_deref()));
-                    *reload = Some(command);
-                }
-                Err(e) => app.reload_refused(&format!("{e:#}")),
-            }
-        }
         if std::mem::take(&mut stale) {
-            terminal.draw(|frame| app.draw(frame))?;
+            terminal.draw(|frame| agents.draw(frame))?;
         }
-        if next.is_some() || reload.is_some() {
-            break;
-        }
+        let app = agents.shown();
         let wait = if app.animated() { TICK / 2 } else { TICK };
         tokio::select! {
             event = input.recv() => match event {
@@ -418,6 +456,17 @@ async fn session(
                 None => break,
             },
             Some(event) = events.recv() => stale |= agents.event(event),
+            Some(Opened { by, replace, result }) = opened.recv() => {
+                (opening, stale) = (false, true);
+                match result {
+                    Ok(ready) => {
+                        let (app, events, agent) = open(ready);
+                        let new = agents.add(app, events, agent);
+                        if replace { agents.replace(by, new) } else { agents.show(new) }
+                    }
+                    Err(e) => agents.get(by).refused(&format!("{e:#}")),
+                }
+            }
             () = app.search_results() => stale = true,
             () = tokio::time::sleep(wait) => stale = true,
         }
@@ -431,5 +480,5 @@ async fn session(
             stale |= agents.event(event);
         }
     }
-    Ok((agents.close().await, next))
+    Ok(agents.close().await)
 }

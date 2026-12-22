@@ -275,8 +275,23 @@ pub fn poll(agents: &mut [(&mut Bus, &str, Option<String>)]) -> Result<Vec<News>
 }
 
 impl Bus {
-    /// Register a window's session, or take an earlier one back up with its name and mail.
+    /// `take_over` when there is nothing to replace.
+    #[cfg(test)]
     pub fn join(path: &Path, project: String, agent: &str, name: Option<&str>, resume: Option<&str>) -> Result<Self> {
+        Self::take_over(path, project, agent, name, resume, None)
+    }
+
+    /// Register a window's session, or take an earlier one back up with its name and mail.
+    /// The session with the key `old` closes in the same step, so its name is free. If this
+    /// fails, it stays as it was.
+    pub fn take_over(
+        path: &Path,
+        project: String,
+        agent: &str,
+        name: Option<&str>,
+        resume: Option<&str>,
+        old: Option<&str>,
+    ) -> Result<Self> {
         if let Some(name) = name {
             valid_name(name)?;
         }
@@ -290,6 +305,7 @@ impl Bus {
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)),
             )
             .optional()?;
+        tx.execute("UPDATE sessions SET seen = 0 WHERE key = ?1", [old])?;
         let (id, old_name) = match earlier {
             Some((_, seen, _)) if seen > now() - ALIVE => bail!("this session is already open in another window"),
             Some((id, _, old)) => {

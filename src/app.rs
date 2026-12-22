@@ -23,6 +23,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear},
 };
 use tokio::sync::mpsc::UnboundedSender;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     agent::{FromAgent, ToAgent},
@@ -32,6 +33,7 @@ use crate::{
     composer::Composer,
     config,
     history::{Session, valid_id},
+    launch::Launch,
     mcp,
     panel::{Outcome, Panel},
     picker::{self, Picker},
@@ -53,8 +55,8 @@ const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
 /// Columns kept free for "working 100s · esc to stop".
 const STATE_ROOM: usize = 26;
-/// How long choosing a session again counts as agreeing to lose what isn't finished.
-const SWITCH_CONFIRM: Duration = Duration::from_secs(5);
+/// How long doing it again counts as agreeing to lose what isn't finished.
+pub const CONFIRM: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 enum Target {
@@ -126,11 +128,20 @@ pub struct App {
     pub switch: Option<Session>,
     /// The session the user must choose again, and since when.
     switch_armed: Option<(Session, Instant)>,
+    /// The agents the user can start, for completions and help.
+    pub kinds: Vec<String>,
+    /// The kind of agent the main loop should start beside this one.
+    pub new: Option<String>,
+    /// Whether the main loop should close this agent.
+    pub close: bool,
     /// Whether the main loop should start booth again in this window.
     pub reload: bool,
+    /// The session this was started with. `session` is set once the agent has it open.
+    pub resumed: Option<String>,
+    /// Which agents behind this one need the user.
+    pub waiting: Option<String>,
     /// Something to say once the agent is ready, below what it replays.
     pub greeting: Option<String>,
-    reload_armed: Option<Instant>,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
     completion: usize,
@@ -143,6 +154,7 @@ pub struct App {
     cache: Cache,
     toast: Option<(String, Instant)>,
     quit_armed: Option<Instant>,
+    /// Whether the main loop should close the window.
     pub quit: bool,
     /// First visible row, or `None` to follow the newest output.
     top: Option<usize>,
@@ -234,9 +246,13 @@ impl App {
             picker: None,
             switch: None,
             switch_armed: None,
+            kinds: Vec::new(),
+            new: None,
+            close: false,
             reload: false,
+            resumed: None,
+            waiting: None,
             greeting: None,
-            reload_armed: None,
             options: Vec::new(),
             slash: Vec::new(),
             completion: 0,
@@ -268,7 +284,7 @@ impl App {
     }
 
     /// What other agents and alerts call this window.
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         self.bus.as_ref().map_or(&self.agent, |b| &b.name)
     }
 
@@ -692,7 +708,7 @@ impl App {
                 }
             }
             picker::Outcome::Resume(s) => {
-                let armed = self.switch_armed.take().filter(|(_, since)| since.elapsed() < SWITCH_CONFIRM);
+                let armed = self.switch_armed.take().filter(|(_, since)| since.elapsed() < CONFIRM);
                 let agreed = armed.is_some_and(|(a, _)| (a.agent, &a.id) == (s.agent.clone(), &s.id));
                 match self.unfinished().filter(|_| !agreed) {
                     Some(what) => {
@@ -708,7 +724,7 @@ impl App {
     }
 
     /// What would be lost by closing this session now.
-    fn unfinished(&self) -> Option<&'static str> {
+    pub fn unfinished(&self) -> Option<&'static str> {
         let mut drafts = self.draft.iter().chain(&self.searching).chain([&self.composer.text]);
         if self.state == State::Working || self.handoff.is_some() {
             Some("The agent is still working")
@@ -721,17 +737,52 @@ impl App {
         }
     }
 
-    /// Ask the main loop for a reload. What it would lose has to be agreed to first.
     fn reload_command(&mut self) {
-        let agreed = self.reload_armed.take().is_some_and(|since| since.elapsed() < SWITCH_CONFIRM);
         if self.state == State::Starting {
             self.say("The agent is still starting");
-        } else if let Some(what) = self.unfinished().filter(|_| !agreed) {
-            self.say(&format!("{what}. :reload again to drop it"));
-            self.reload_armed = Some(Instant::now());
         } else {
             self.reload = true;
         }
+    }
+
+    /// Say why an agent couldn't be started or resumed, where the user asked for it.
+    pub fn refused(&mut self, why: &str) {
+        match &mut self.picker {
+            Some(picker) => picker.say(why),
+            None => self.transcript.push(Item::Error(clean(why))),
+        }
+    }
+
+    /// Leave a line in the conversation.
+    pub fn note(&mut self, text: &str) {
+        self.transcript.push(Item::Notice(clean(text)));
+    }
+
+    /// This agent comes on screen. What the user pressed for the one before must not answer it.
+    pub fn unsettle(&mut self) {
+        self.panels.iter_mut().for_each(|p| p.unsettle());
+        if let Some(review) = &mut self.review {
+            review.unsettle();
+        }
+        // Where things were when this was last on screen.
+        self.targets.clear();
+        self.selection.take_if(|s| !s.moved);
+        self.pointer = None;
+    }
+
+    /// Where this agent runs.
+    pub fn folder(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// What the message store knows this session by.
+    pub fn bus_key(&self) -> Option<&str> {
+        self.bus.as_ref().map(|b| b.key.as_str())
+    }
+
+    /// The agent and session this has open, or is opening.
+    pub fn open_session(&self) -> Option<(&str, &str)> {
+        Some((&self.agent, self.session.as_deref().or(self.resumed.as_deref())?))
     }
 
     pub fn reload_refused(&mut self, why: &str) {
@@ -739,16 +790,17 @@ impl App {
         self.transcript.push(Item::Error(format!("Couldn't reload, so nothing was closed. {}", clean(why))));
     }
 
-    /// The arguments that start booth again where this window is now. An agent has
-    /// nothing to resume before the first prompt, so then only the name is kept.
-    pub fn reload_args(&self, resumed: Option<&str>) -> Vec<String> {
+    /// What starts this agent again where it is now. It has nothing to resume before
+    /// the first prompt, so then only the name is kept.
+    pub fn launch(&self) -> Launch {
         let spoken = self.transcript.items().any(|i| matches!(i, Item::User(_)));
-        let id = self.session.as_deref().filter(|_| spoken).or(resumed).filter(|id| valid_id(id));
-        let (flag, value) =
-            id.map_or(("--name", self.bus.as_ref().map(|b| b.name.as_str())), |id| ("--resume", Some(id)));
-        let mut args = vec![self.agent.clone()];
-        args.extend(value.into_iter().flat_map(|v| [flag.to_owned(), v.to_owned()]));
-        args
+        let id = self.session.as_ref().filter(|_| spoken).or(self.resumed.as_ref()).filter(|id| valid_id(id));
+        Launch {
+            agent: self.agent.clone(),
+            resume: id.cloned(),
+            name: self.bus.as_ref().filter(|_| id.is_none()).map(|b| b.name.clone()),
+            folder: self.cwd.clone(),
+        }
     }
 
     /// Wait for search results, forever if nobody is searching.
@@ -766,7 +818,7 @@ impl App {
     }
 
     pub fn resume_command(&self) -> Option<String> {
-        let id = self.session.as_deref()?;
+        let (_, id) = self.open_session()?;
         valid_id(id).then(|| format!("booth {} --resume {id}", self.agent))
     }
 
@@ -1094,12 +1146,14 @@ impl App {
         match name {
             "quit" | "q" => return self.quit = true,
             "reload" => return self.reload_command(),
+            "new" => return self.new = Some(if value.is_empty() { &self.agent } else { value }.to_owned()),
+            "close" => return self.close = true,
             "review" => return self.review_command(value),
             "find" => return self.find_command(value),
             "handoff" => return self.handoff_command(value),
             "resume" | "search" => return self.find_session(value),
             "name" | "continue" | "messages" => return self.bus_command(name, value),
-            "help" => return self.transcript.push(Item::Notice(HELP.into())),
+            "help" => return self.help(),
             _ => {}
         }
         let found = self.options.iter().find(|o| setting_name(o) == name || o.id.to_string() == name);
@@ -1118,6 +1172,11 @@ impl App {
         } else {
             self.say(&format!("\"{value}\" isn't a choice for :{name}"));
         }
+    }
+
+    fn help(&mut self) {
+        let new: Vec<String> = self.kinds.iter().map(|k| format!(":new {k}")).collect();
+        self.note(&format!("{HELP}\nagents you can start: {}", new.join(" · ")));
     }
 
     fn bus_command(&mut self, name: &str, value: &str) {
@@ -1165,7 +1224,7 @@ impl App {
         if let Some(typed) = self.composer.mention() {
             return self.attach.find(typed);
         }
-        if text.contains(char::is_whitespace) {
+        if text.contains(char::is_whitespace) && !text.starts_with(":new ") {
             return Vec::new();
         }
         let own = || {
@@ -1188,7 +1247,14 @@ impl App {
                 list.push((":name".into(), "Rename this agent".into()));
                 list.push((":continue".into(), "Let paused agent messages go on".into()));
             }
-            list.push((":reload".into(), "Start booth and the agent again, in this session".into()));
+            list.push((":new".into(), "Start another agent like this one, in this window".into()));
+            // This kind first, as it's also what `:new` alone starts.
+            let (same, others): (Vec<_>, Vec<_>) = self.kinds.iter().partition(|k| **k == self.agent);
+            for kind in same.into_iter().chain(others) {
+                list.push((format!(":new {}", one_line(kind)), "Start this agent too, in this window".into()));
+            }
+            list.push((":close".into(), "Stop this agent and show the next".into()));
+            list.push((":reload".into(), "Start booth and its agents again, in these sessions".into()));
             list.push((":help".into(), "Keys and commands".into()));
             list.push((":quit".into(), "Close booth".into()));
             list
@@ -1285,7 +1351,10 @@ impl App {
                 self.transcript.toggle(i);
             }
             Target::Option(i) => {
-                if let Some(p) = self.panels.pop_front() {
+                // As with keys, a click just after it shows was meant for something else.
+                if self.panels.front_mut().is_some_and(|p| p.settled())
+                    && let Some(p) = self.panels.pop_front()
+                {
                     let outcome = p.choose(i);
                     self.outcome(outcome);
                 }
@@ -1297,7 +1366,9 @@ impl App {
             }
             Target::Bottom => self.top = None,
             Target::Review(key) => {
-                if let Some(review) = &mut self.review {
+                if let Some(review) = &mut self.review
+                    && review.settled()
+                {
                     let verdict = review.act(key);
                     self.verdict(verdict);
                 }
@@ -1312,7 +1383,7 @@ impl App {
         }
     }
 
-    fn say(&mut self, text: &str) {
+    pub fn say(&mut self, text: &str) {
         self.toast = Some((one_line(text), Instant::now()));
     }
 
@@ -1685,6 +1756,18 @@ impl App {
             (_, State::Idle) => ("ready".into(), Color::Green),
             (_, State::Gone) => ("stopped".into(), Color::Red),
         };
+        let (state, color) = match &self.waiting {
+            Some(others) if self.toast.is_none() => {
+                let own = match self.state {
+                    State::Idle if !self.needs_you() => String::new(),
+                    _ => format!(" · {}", state.split(" · ").next().unwrap_or_default()),
+                };
+                // In a narrow window, who waits matters more.
+                let own = if (others.width() + own.width()) < width { own } else { String::new() };
+                (format!("{others}{own}"), Color::Yellow)
+            }
+            _ => (state, color),
+        };
         let right = Line::styled(format!("{state} "), Style::new().fg(color)).right_aligned();
         // Always the same room for the state, so the prompt box doesn't move when it changes.
         let first = width.saturating_sub(STATE_ROOM + 2);
@@ -1699,7 +1782,8 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
-:reload starts booth and the agent again in this session, with new versions and settings
+:new <agent> starts another agent in this window, and the others go on · :close stops the one you see
+:reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists booth's own";

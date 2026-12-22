@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::*;
-use crate::agents::{Agents, Tagged};
+use crate::agents::{Agents, Losing, Tagged};
 
 struct Rig {
     app: App,
@@ -153,6 +153,9 @@ fn approvals_can_be_clicked_refused_and_cancelled() {
     let mut r = Rig::new(80, 24);
     let answer = r.ask("a");
     r.click("2. No");
+    assert!(answer.try_recv().is_err(), "the click was meant for what was there before");
+    std::thread::sleep(Duration::from_millis(550));
+    r.click("2. No");
     assert_eq!(answer.try_recv().unwrap().as_deref(), Some("n"));
     let answer = r.ask("b");
     std::thread::sleep(Duration::from_millis(550));
@@ -195,6 +198,7 @@ fn a_plan_opens_for_comments_which_refuse_it_and_follow_as_one_prompt() {
     let mut r = Rig::new(80, 24);
     r.working();
     let answer = r.ask_plan("# Plan\n1. delete everything\n2. rest");
+    std::thread::sleep(Duration::from_millis(550));
     r.click("delete everything");
     r.click("c comment");
     r.kind("only the cache");
@@ -218,8 +222,10 @@ fn approving_a_plan_still_asks_which_mode_comes_next() {
     for (key, label) in r.app.review.as_ref().unwrap().actions() {
         assert!(screen.contains(&format!("{key} {label}")), "{label} is missing in\n{screen}");
     }
+    std::thread::sleep(Duration::from_millis(550));
     r.click("a approve");
     assert!(answer.try_recv().is_err());
+    std::thread::sleep(Duration::from_millis(550));
     r.click("2. Yes, ask");
     assert_eq!(answer.try_recv().unwrap().as_deref(), Some("ask"));
 }
@@ -544,21 +550,21 @@ impl Live {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_context() {
-    use clap::Parser;
     let room = tempfile::tempdir().unwrap();
     let store = room.path().join("booth.db");
     let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
-    let open = |args: &[&str]| {
-        let cli = crate::Cli::parse_from(args);
+    let open = |resume: Option<&str>| {
+        let (agent, folder) = ("mock".into(), room.path().into());
+        let launch = Launch { agent, resume: resume.map(Into::into), name: None, folder };
         let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
-        let bus = Bus::join(&store, "/p".into(), "mock", None, cli.resume.as_deref()).map_err(|e| e.to_string());
+        let ready = launch.prepare(config, &store, true, None).unwrap();
         // Before the agent: it could inherit the pipe of the `git` this runs, and keep it open.
         let mut rig = Rig::new(80, 40);
-        let (app, events, agent) = crate::start(&cli, config, Some("the notes".into()), room.path().into(), bus);
+        let (app, events, agent) = crate::start(ready, Some("the notes".into()));
         rig.app = app;
         Live { rig, events, agent }
     };
-    let mut l = open(&["booth", "mock"]);
+    let mut l = open(None);
     l.see("Auto").await;
     l.prompt("hello");
     l.see("[ Copy ]").await;
@@ -573,7 +579,7 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
     crate::close(l.rig.app, l.agent).await;
     assert!(!Bus::is_open(&store, "mock", &first).unwrap());
 
-    let mut l = open(&["booth", &chosen.agent, "--resume", &chosen.id]);
+    let mut l = open(Some(&chosen.id));
     let screen = l.see("old answer").await;
     assert!(!screen.contains("hello"), "{screen}");
     l.see("Auto").await;
@@ -705,7 +711,7 @@ fn switching_asks_before_anything_is_lost() {
     r.app.state = State::Idle;
     choose(&mut r);
     assert!(r.app.switch.is_none() && r.draw().last().unwrap().contains("queued prompt"));
-    r.app.switch_armed.as_mut().unwrap().1 -= SWITCH_CONFIRM;
+    r.app.switch_armed.as_mut().unwrap().1 -= CONFIRM;
     r.press(KeyCode::Enter);
     assert!(r.app.switch.is_none(), "a late second press asks again");
     (r.app.picker, r.app.switch_armed) = (None, None);
@@ -811,6 +817,7 @@ async fn a_whole_session_with_a_real_process() {
 
     l.prompt("ask");
     l.see("rm -rf ./build").await;
+    std::thread::sleep(Duration::from_millis(550));
     l.rig.click("2. No");
     l.see("\"optionId\":\"no\"").await;
     l.see("ready").await;
@@ -890,25 +897,23 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
 }
 
 #[test]
-fn reloading_keeps_the_session_and_asks_before_losing_work() {
+fn reloading_keeps_the_session() {
     let room = tempfile::tempdir().unwrap();
     let mut r = Rig::new(90, 20);
     r.app.use_bus(Ok(Bus::join(&room.path().join("booth.db"), "/p".into(), "mock", Some("helper"), None).unwrap()));
+    let args = |r: &Rig| crate::launch::write(&[r.app.launch()], 0).unwrap();
     r.run(":reload");
     assert!(r.app.reload);
-    assert_eq!(r.app.reload_args(None), ["mock", "--name", "helper"], "there's nothing to resume yet");
-    assert_eq!(r.app.reload_args(Some("s0")), ["mock", "--resume", "s0"]);
+    assert_eq!(args(&r), ["mock", "--name", "helper"], "there's nothing to resume yet");
+    r.app.resumed = Some("s0".into());
+    assert_eq!(args(&r), ["mock", "--resume", "s0"]);
+    r.app.resumed = None;
     r.app.reload_refused("bad\u{1b}[2J config");
     assert!(!r.app.reload && r.draw().join("\n").contains("nothing was closed. bad config"));
-
     r.run("hello");
-    r.run(":reload");
-    assert!(!r.app.reload && r.draw().join("\n").contains("still working. :reload again"));
-    r.run(":reload");
-    assert!(r.app.reload);
-    assert_eq!(r.app.reload_args(None), ["mock", "--resume", "s1"]);
+    assert_eq!(args(&r), ["mock", "--resume", "s1"]);
     r.app.session = Some("--name=x; rm".into());
-    assert_eq!(r.app.reload_args(None), ["mock", "--name", "helper"], "an agent can't add arguments");
+    assert_eq!(args(&r), ["mock", "--name", "helper"], "an agent can't add arguments");
 }
 
 #[test]
@@ -1353,7 +1358,7 @@ async fn a_hidden_agent_changes_only_its_own_transcript_and_gets_no_input() {
     agents.input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
     assert!(answer.try_recv().is_err(), "the keys were for the agent on screen");
     assert!(b.sent.try_recv().is_err());
-    agents.shown = 1;
+    agents.show(1);
     assert_eq!(agents.window_title(), "● mock", "it no longer counts as hidden");
 }
 
@@ -1415,9 +1420,9 @@ async fn two_real_agents_share_a_window_and_both_end_with_it() {
         agents.input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
     };
     type_in(&mut agents, "hang");
-    agents.shown = 1;
+    agents.show(1);
     type_in(&mut agents, "ask");
-    agents.shown = 0;
+    agents.show(0);
     let both = async {
         while !(draw(&mut agents.list[0].app).contains("working on it") && agents.list[1].app.needs_you()) {
             let event = events.recv().await.unwrap();
@@ -1426,11 +1431,267 @@ async fn two_real_agents_share_a_window_and_both_end_with_it() {
     };
     tokio::time::timeout(Duration::from_secs(10), both).await.unwrap();
     assert!(!agents.list[0].app.needs_you() && !draw(&mut agents.list[1].app).contains("working on it"));
-    let ids: Vec<String> = agents.apps().map(|app| app.session.clone().unwrap()).collect();
+    let mut ids: Vec<String> = agents.apps().map(|app| app.session.clone().unwrap()).collect();
     assert_ne!(ids[0], ids[1]);
-    assert_eq!(agents.close().await, Some(format!("booth mock --resume {}", ids[0])));
+    let mut c = Live::start(None);
+    c.see("Auto").await;
+    let closed = c.rig.app.session.clone().unwrap();
+    let id = agents.add(c.rig.app, c.events, c.agent);
+    agents.show(id);
+    assert!(agents.close_shown());
+    assert_eq!(agents.close().await, ids.iter().map(|id| format!("booth mock --resume {id}")).collect::<Vec<_>>());
+    ids.push(closed);
     for id in ids {
         let pid = id.strip_prefix("mock-").unwrap();
         assert!(!Command::new("kill").args(["-0", pid]).output().unwrap().status.success(), "{id} still runs");
     }
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn screen(agents: &mut Agents, width: u16) -> Vec<String> {
+    let mut screen = Terminal::new(TestBackend::new(width, 24)).unwrap();
+    screen.draw(|f| agents.draw(f)).unwrap();
+    let cells = &screen.backend().buffer().content;
+    cells.chunks(width.into()).map(|row| row.iter().map(|c| c.symbol()).collect()).collect()
+}
+
+fn click_at(agents: &mut Agents, (column, row): (u16, u16)) {
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        agents.input(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    }
+}
+
+/// Every way an agent can come on screen.
+const REVEAL: [fn(&mut Agents); 3] = [
+    |agents| agents.show(1),
+    |agents| assert!(agents.close_shown()),
+    // Showing what is on screen already, as coming back from a list does.
+    |agents| {
+        agents.show(1);
+        std::thread::sleep(Duration::from_millis(550));
+        agents.show(1);
+    },
+];
+
+#[tokio::test]
+async fn switching_to_an_approval_never_answers_it_at_once() {
+    for (way, reveal) in REVEAL.into_iter().enumerate() {
+        for click in [false, true] {
+            let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+            let (mut agents, mut events, [_, b_tx]) = together(a.app, b.app);
+            let (ask, answer) = permission();
+            b_tx.send(ask).unwrap();
+            assert!(agents.event(events.recv().await.unwrap()), "the status line says so");
+            // An option was highlighted, and buttons drawn, when it was last on screen.
+            agents.show(1);
+            std::thread::sleep(Duration::from_millis(550));
+            agents.input(key(KeyCode::Down));
+            let yes = find(&screen(&mut agents, 80), "1. Yes");
+            agents.show(0);
+            std::thread::sleep(Duration::from_millis(550));
+
+            reveal(&mut agents);
+            if click {
+                click_at(&mut agents, yes);
+                assert_eq!(find(&screen(&mut agents, 80), "1. Yes"), yes);
+                click_at(&mut agents, yes);
+            } else {
+                agents.input(key(KeyCode::Enter));
+                agents.input(key(KeyCode::Char('1')));
+            }
+            assert!(answer.try_recv().is_err(), "way {way}, click {click}");
+            std::thread::sleep(Duration::from_millis(550));
+            if click {
+                click_at(&mut agents, yes)
+            } else {
+                agents.input(key(KeyCode::Enter))
+            }
+            assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"), "way {way}, click {click}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_to_a_plan_never_approves_it_at_once() {
+    for click in [false, true] {
+        let (a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+        b.app.open_review(Origin::File, "your plan".into(), "# Plan".into());
+        let (mut agents, _events, _senders) = together(a.app, b.app);
+        agents.show(1);
+        std::thread::sleep(Duration::from_millis(550));
+        let approve = find(&screen(&mut agents, 80), "a approve");
+        let press = |agents: &mut Agents| {
+            if click { click_at(agents, approve) } else { agents.input(key(KeyCode::Char('a'))) }
+        };
+        press(&mut agents);
+        agents.show(0);
+        agents.show(1);
+        screen(&mut agents, 80);
+        press(&mut agents);
+        press(&mut agents);
+        assert!(b.sent.try_recv().is_err(), "click {click}");
+        std::thread::sleep(Duration::from_millis(550));
+        press(&mut agents);
+        assert!(b.sent.try_recv().is_err(), "the first press before the switch no longer counts");
+        press(&mut agents);
+        assert!(matches!(b.sent.try_recv(), Ok(ToAgent::Prompt(_))));
+    }
+}
+
+#[tokio::test]
+async fn the_status_line_says_who_waits_behind_the_agent_on_screen() {
+    let (_room, a, b) = pair();
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let last = |agents: &mut Agents, width| screen(agents, width).join("\n");
+    assert!(!last(&mut agents, 80).contains("←"));
+    agents.list[1].app.agent_event(permission().0);
+    assert!(last(&mut agents, 80).contains("gemini needs you · ← "));
+    agents.input(key(KeyCode::Char('x')));
+    agents.input(key(KeyCode::Enter));
+    assert!(last(&mut agents, 80).contains("gemini needs you · ← · working 0s"));
+    assert!(last(&mut agents, 30).contains("gemini needs you · ← "), "the name isn't cut off");
+    let (_tx, rx) = unbounded_channel();
+    let mut c = Rig::new(80, 24);
+    c.app.agent_event(permission().0);
+    agents.add(c.app, rx, tokio::spawn(async {}));
+    assert!(last(&mut agents, 80).contains("gemini and 1 more need you · ←"));
+    agents.show(1);
+    assert!(last(&mut agents, 80).contains("mock needs you · ← · needs you"));
+}
+
+#[tokio::test]
+async fn leaving_asks_once_and_names_whose_work_would_be_lost() {
+    let (_room, a, mut b) = pair();
+    b.working();
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    for what in [Losing::Quit, Losing::Reload] {
+        assert!(!agents.agreed(what));
+        assert!(screen(&mut agents, 90).join("\n").contains("gemini: The agent is still working."));
+        assert!(agents.agreed(what), "asked only once");
+        assert!(!agents.agreed(what), "an answer counts once");
+    }
+    assert!(agents.agreed(Losing::Close), "only the one on screen would go");
+    assert!(!agents.agreed(Losing::Quit));
+    agents.shown().composer.set("draft".into());
+    assert!(!agents.agreed(Losing::Quit), "that wasn't in the question");
+    let line = screen(&mut agents, 100).join("\n");
+    assert!(line.contains("Unfinished work in claude, gemini. Quit again to drop it"), "{line}");
+    assert!(agents.agreed(Losing::Quit));
+
+    assert!(!agents.agreed(Losing::Close));
+    agents.show(1);
+    assert!(!agents.agreed(Losing::Close), "agreeing covers one agent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_shows_the_next_agent_at_once_and_says_how_to_return() {
+    let (room, a, b) = pair();
+    let ((a_tx, a_rx), (_b_tx, b_rx)) = (unbounded_channel(), unbounded_channel());
+    // An agent that ignores being told to stop.
+    let stuck = tokio::spawn(async move {
+        let _events = a_tx;
+        std::future::pending().await
+    });
+    let (mut agents, _events) = Agents::new(a.app, a_rx, stuck);
+    agents.add(b.app, b_rx, tokio::spawn(async {}));
+    let start = Instant::now();
+    assert!(agents.close_shown());
+    assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
+    let seen = screen(&mut agents, 80).join("\n");
+    assert!(seen.contains("Closed claude. To pick up again: booth mock --resume claude"), "{seen}");
+    assert_eq!((agents.list.len(), agents.shown().name()), (1, "gemini"));
+    assert!(!Bus::is_open(&room.path().join("booth.db"), "claude", "claude").unwrap());
+    assert!(agents.refusal("mock", "claude").unwrap().contains("still closing"));
+    assert!(!agents.close_shown(), "the last one closes with the window");
+    assert_eq!(agents.close().await, ["booth mock --resume gemini"]);
+    assert!(start.elapsed() >= Duration::from_secs(2), "quitting waits for it too");
+}
+
+#[tokio::test]
+async fn resuming_replaces_one_agent_and_leaves_the_rest_alone() {
+    let (_room, a, mut b) = pair();
+    b.working();
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let add = |agents: &mut Agents, id: &str| {
+        let mut c = Rig::new(80, 24);
+        c.app.session = Some(id.into());
+        agents.add(c.app, unbounded_channel().1, tokio::spawn(async {}))
+    };
+    assert!(agents.refusal("mock", "gemini").unwrap().contains("as gemini"), "a hidden one counts");
+    assert_eq!(agents.refusal("claude", "gemini"), None, "another kind of agent");
+    let new = add(&mut agents, "new");
+    agents.replace(0, new);
+    let ids = |agents: &Agents| agents.list.iter().map(|r| r.app.session.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!((ids(&agents), agents.shown_id()), (vec!["new".into(), "gemini".into()], new));
+    assert!(agents.list[1].app.unfinished().is_some());
+
+    // The user went elsewhere before it opened.
+    agents.show(1);
+    let newer = add(&mut agents, "newer");
+    agents.replace(new, newer);
+    assert_eq!((ids(&agents), agents.shown_id()), (vec!["newer".into(), "gemini".into()], 1));
+    // Or closed the one it was for.
+    let last = add(&mut agents, "last");
+    agents.replace(new, last);
+    assert_eq!((agents.list.len(), agents.shown_id()), (3, last));
+}
+
+#[test]
+fn new_and_close_are_offered_and_only_ask_the_window() {
+    let mut r = Rig::new(100, 40);
+    r.app.kinds = ["claude", "mock", "x\u{1b}[2J"].map(Into::into).to_vec();
+    r.kind(":new");
+    let names = |r: &Rig| r.app.completions().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(names(&r), [":new", ":new mock", ":new claude", ":new x"]);
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.new.take().as_deref(), Some("mock"), "the same kind");
+    r.kind(":new cl");
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.new.take().as_deref(), Some("claude"));
+    r.run(":new rm -rf /");
+    let asked = r.app.new.take().unwrap();
+    assert!(config::agent(&asked).is_err(), "what is typed is a name to look up, never a command");
+    r.run(":close");
+    assert!(std::mem::take(&mut r.app.close));
+    r.run(":help");
+    let help = r.draw().join("\n");
+    assert!(help.contains(":new claude · :new mock · :new x") && help.contains(":close stops"), "{help}");
+    r.app.refused("no\u{1b}]0;OWNED\u{7} such agent");
+    assert!(r.draw().join("\n").contains("no such agent"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_in_one_window_each_start_in_their_own_folder() {
+    let room = tempfile::tempdir().unwrap();
+    let folder = room.path().canonicalize().unwrap();
+    let config = config::AgentConfig { command: vec!["/bin/sh".into(), "-c".into(), "pwd > here".into()], mode: None };
+    let (_commands, rx) = unbounded_channel();
+    crate::agent::run(config, folder.clone(), None, None, rx, unbounded_channel().0).await;
+    assert_eq!(std::fs::read_to_string(folder.join("here")).unwrap().trim(), folder.to_str().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_with_thirty_agents_stays_quick() {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("booth.db");
+    let rig = |i: usize| {
+        let mut r = Rig::new(80, 24);
+        on_bus(&mut r, &path, &format!("a{i}"));
+        r.app
+    };
+    let (mut agents, _events) = Agents::new(rig(0), unbounded_channel().1, tokio::spawn(async {}));
+    for i in 1..30 {
+        let id = agents.add(rig(i), unbounded_channel().1, tokio::spawn(std::future::pending()));
+        agents.show(id);
+    }
+    let start = Instant::now();
+    agents.tick();
+    screen(&mut agents, 80);
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+    let start = Instant::now();
+    assert_eq!(agents.close().await.len(), 30);
+    assert!(start.elapsed() < Duration::from_secs(6), "they share the time: {:?}", start.elapsed());
 }

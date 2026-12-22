@@ -1,6 +1,9 @@
 //! `~/.config/booth/config.toml`. Works without one.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -46,13 +49,34 @@ pub fn context() -> Option<String> {
     read().ok()?.context.filter(|c| !c.trim().is_empty())
 }
 
-fn find(mut config: Config, name: &str) -> Result<AgentConfig> {
+/// Every agent that can be started.
+pub fn names() -> Result<Vec<String>> {
+    Ok(with_built_in(read()?).agents.into_keys().collect())
+}
+
+/// Whether a program can be started from `folder`: at its path, or by name on `PATH`.
+pub fn installed(program: &str, folder: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |path: PathBuf| path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if program.contains('/') {
+        return runs(folder.join(program));
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| runs(folder.join(dir).join(program))))
+}
+
+fn with_built_in(mut config: Config) -> Config {
     for (slug, command) in [("claude", vec!["claude-agent-acp"]), ("gemini", vec!["agy", "acp"])] {
         config.agents.entry(slug.into()).or_insert_with(|| AgentConfig {
             command: command.into_iter().map(Into::into).collect(),
             mode: Some("auto".into()),
         });
     }
+    config
+}
+
+fn find(config: Config, name: &str) -> Result<AgentConfig> {
+    let config = with_built_in(config);
     match config.agents.get(name) {
         Some(a) if a.command.is_empty() => bail!("Agent \"{name}\" has an empty command in config.toml."),
         Some(a) => Ok(a.clone()),
@@ -71,6 +95,22 @@ mod tests {
     fn context_is_read_from_the_top_level() {
         let config: Config = toml::from_str("context = \"notes are in ~/wiki\"").unwrap();
         assert_eq!(config.context.as_deref(), Some("notes are in ~/wiki"));
+    }
+
+    #[test]
+    fn only_a_program_that_can_run_counts_as_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let room = tempfile::tempdir().unwrap();
+        let file = room.path().join("agent");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!installed("./agent", room.path()));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(installed("./agent", room.path()) && installed(file.to_str().unwrap(), Path::new("/")));
+        assert!(installed("sh", Path::new("/")));
+        for bad in ["agent", "sh -c ls", "", "/", "./gone"] {
+            assert!(!installed(bad, room.path()), "{bad:?}");
+        }
     }
 
     #[test]

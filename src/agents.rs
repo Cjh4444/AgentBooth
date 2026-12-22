@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ratatui::crossterm::event::Event;
+use ratatui::{Frame, crossterm::event::Event};
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
@@ -11,7 +11,8 @@ use tokio::{
 
 use crate::{
     agent::FromAgent,
-    app::{self, App},
+    app::{self, App, CONFIRM},
+    launch::Launch,
 };
 
 /// How long agents get to exit by themselves.
@@ -20,6 +21,9 @@ const GRACE: Duration = Duration::from_secs(3);
 /// An event and the `Running::id` of the agent it came from.
 pub type Tagged = (usize, FromAgent);
 
+/// An agent's name and session id.
+type Open = (String, String);
+
 pub struct Running {
     /// Never used again in this window, so an event that arrives late can't reach another agent.
     pub id: usize,
@@ -27,13 +31,25 @@ pub struct Running {
     pub task: JoinHandle<()>,
 }
 
+/// What can cost the user unfinished work.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Losing {
+    Close,
+    Quit,
+    Reload,
+}
+
 /// Never empty: a window without agents closes.
 pub struct Agents {
     /// In the order they started.
     pub list: Vec<Running>,
-    /// Which of the list is on screen.
-    pub shown: usize,
+    /// Which of the list is on screen. Private, so `show` is the only way to change it.
+    shown: usize,
     next_id: usize,
+    /// Agents on their way out, and the session each had open.
+    closing: Vec<(Option<Open>, JoinHandle<()>)>,
+    /// What the user was warned about, for which agents, and when.
+    warned: Option<(Losing, Vec<usize>, Instant)>,
     events: UnboundedSender<Tagged>,
 }
 
@@ -45,13 +61,13 @@ impl Agents {
         task: JoinHandle<()>,
     ) -> (Self, UnboundedReceiver<Tagged>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut agents = Self { list: Vec::new(), shown: 0, next_id: 0, events: tx };
+        let mut agents = Self { list: Vec::new(), shown: 0, next_id: 0, closing: Vec::new(), warned: None, events: tx };
         agents.add(app, events, task);
         (agents, rx)
     }
 
-    /// Add an agent behind the one on screen.
-    pub fn add(&mut self, app: App, mut events: UnboundedReceiver<FromAgent>, task: JoinHandle<()>) {
+    /// Add an agent behind the one on screen. Returns its id.
+    pub fn add(&mut self, app: App, mut events: UnboundedReceiver<FromAgent>, task: JoinHandle<()>) -> usize {
         let (id, all) = (self.next_id, self.events.clone());
         self.next_id += 1;
         // Ends once the app and the agent, which hold the other end, are gone.
@@ -63,6 +79,124 @@ impl Agents {
             }
         });
         self.list.push(Running { id, app, task });
+        id
+    }
+
+    fn at(&self, id: usize) -> Option<usize> {
+        self.list.iter().position(|r| r.id == id)
+    }
+
+    /// Put an agent on screen. What it asks counts as new, so keys and clicks meant for
+    /// what was there before can't answer it.
+    pub fn show(&mut self, id: usize) {
+        if let Some(at) = self.at(id) {
+            self.shown = at;
+            self.shown().unsettle();
+        }
+    }
+
+    pub fn shown_id(&self) -> usize {
+        self.list[self.shown].id
+    }
+
+    /// The agent with this id, or the one on screen if it has closed.
+    pub fn get(&mut self, id: usize) -> &mut App {
+        let at = self.at(id).unwrap_or(self.shown);
+        &mut self.list[at].app
+    }
+
+    /// Put a newly added agent in the place of another, which ends. The rest go on.
+    pub fn replace(&mut self, old: usize, new: usize) {
+        // It may have closed since.
+        let (Some(from), Some(to)) = (self.at(new), self.at(old)) else { return self.show(new) };
+        let seen = self.shown_id();
+        self.list.swap(from, to);
+        let gone = self.list.remove(from);
+        self.end_one(gone);
+        self.show(if seen == old { new } else { seen });
+    }
+
+    /// Close the agent on screen and show the next. False if it's the only one, which closes with the window.
+    pub fn close_shown(&mut self) -> bool {
+        if self.list.len() < 2 {
+            return false;
+        }
+        let gone = self.list.remove(self.shown);
+        let next = self.list[self.shown.min(self.list.len() - 1)].id;
+        let name = gone.app.name().to_owned();
+        let resume = self.end_one(gone).map(|c| format!(" To pick up again: {c}")).unwrap_or_default();
+        self.show(next);
+        self.shown().note(&format!("Closed {name}.{resume}"));
+        true
+    }
+
+    /// Let one agent exit without the window waiting for it. Returns how to pick it up again.
+    fn end_one(&mut self, gone: Running) -> Option<String> {
+        let session = gone.app.open_session().map(|(agent, id)| (agent.to_owned(), id.to_owned()));
+        let resume = leave(gone.app);
+        self.closing.retain(|(_, task)| !task.is_finished());
+        self.closing.push((session, tokio::spawn(end(gone.task, Instant::now() + GRACE))));
+        resume
+    }
+
+    /// Why a session can't be opened again now, if this window has it. Works without the message store.
+    pub fn refusal(&self, agent: &str, id: &str) -> Option<String> {
+        if let Some(r) = self.list.iter().find(|r| r.app.open_session() == Some((agent, id))) {
+            return Some(format!("This session is already open in this window, as {}", r.app.name()));
+        }
+        let closing = self.closing.iter().any(|(session, task)| {
+            !task.is_finished() && session.as_ref().is_some_and(|(a, i)| (a.as_str(), i.as_str()) == (agent, id))
+        });
+        closing.then(|| "This session is still closing. Try again in a moment".into())
+    }
+
+    /// Whether the user accepts what would be lost. If not yet, asks once, naming the
+    /// agents. The answer covers only those.
+    pub fn agreed(&mut self, what: Losing) -> bool {
+        let asked = self.list.iter().filter(|r| what != Losing::Close || r.id == self.shown_id());
+        let busy: Vec<(&Running, &str)> = asked.filter_map(|r| Some((r, r.app.unfinished()?))).collect();
+        let ids: Vec<usize> = busy.iter().map(|(r, _)| r.id).collect();
+        let problem = match busy[..] {
+            [] => return true,
+            [(r, why)] if r.id == self.shown_id() => why.to_owned(),
+            [(r, why)] => format!("{}: {why}", r.app.name()),
+            _ => {
+                let names: Vec<&str> = busy.iter().take(3).map(|(r, _)| r.app.name()).collect();
+                let more = busy.len() - names.len();
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                format!("Unfinished work in {}{more}", names.join(", "))
+            }
+        };
+        let warned = self.warned.take().filter(|(w, _, since)| *w == what && since.elapsed() < CONFIRM);
+        if warned.is_some_and(|(_, about, _)| ids.iter().all(|id| about.contains(id))) {
+            return true;
+        }
+        self.warned = Some((what, ids, Instant::now()));
+        let again = match what {
+            Losing::Close => ":close",
+            Losing::Quit => "Quit",
+            Losing::Reload => ":reload",
+        };
+        self.shown().say(&format!("{problem}. {again} again to drop it"));
+        false
+    }
+
+    /// What starts all of these again, and which of them is on screen.
+    pub fn launches(&self) -> (Vec<Launch>, usize) {
+        (self.list.iter().map(|r| r.app.launch()).collect(), self.shown)
+    }
+
+    /// Draw the agent on screen, which also says who waits behind it.
+    pub fn draw(&mut self, frame: &mut Frame) {
+        let hidden = self.list.iter().enumerate().filter(|(i, r)| *i != self.shown && r.app.needs_you());
+        let names: Vec<&str> = hidden.map(|(_, r)| r.app.name()).collect();
+        let waiting = match names[..] {
+            [] => None,
+            [one] => Some(format!("{one} needs you · ←")),
+            [first, ..] => Some(format!("{first} and {} more need you · ←", names.len() - 1)),
+        };
+        self.shown().waiting = waiting;
+        self.shown().draw(frame);
     }
 
     pub fn shown(&mut self) -> &mut App {
@@ -73,12 +207,14 @@ impl Agents {
         self.list.iter_mut().map(|r| &mut r.app)
     }
 
-    /// Returns whether the event was for the agent on screen.
+    /// Returns whether the event may have changed the screen.
     pub fn event(&mut self, (id, event): Tagged) -> bool {
         // An agent closed since then has no use for it.
-        let Some(at) = self.list.iter().position(|r| r.id == id) else { return false };
-        self.list[at].app.agent_event(event);
-        at == self.shown
+        let Some(at) = self.at(id) else { return false };
+        let app = &mut self.list[at].app;
+        let needed = app.needs_you();
+        app.agent_event(event);
+        app.needs_you() != needed || at == self.shown
     }
 
     /// Only the agent on screen gets input. Focus is about the window, so all of them hear of it.
@@ -101,21 +237,18 @@ impl Agents {
         if hidden == 0 { title } else { format!("({hidden}) {title}") }
     }
 
-    /// End every agent. Returns how to pick up the one on screen again.
-    pub async fn close(mut self) -> Option<String> {
+    /// End every agent. Returns how to pick up each of them again.
+    pub async fn close(self) -> Vec<String> {
         let deadline = Instant::now() + GRACE;
-        let shown = self.list.remove(self.shown);
-        let resume = leave(shown.app);
         // All are told before any is waited for, so they share the time.
-        let mut tasks = vec![shown.task];
-        for hidden in self.list {
-            leave(hidden.app);
-            tasks.push(hidden.task);
-        }
+        let (resume, tasks): (Vec<_>, Vec<_>) = self.list.into_iter().map(|r| (leave(r.app), r.task)).unzip();
         for task in tasks {
             end(task, deadline).await;
         }
-        resume
+        for (_, task) in self.closing {
+            _ = task.await;
+        }
+        resume.into_iter().flatten().collect()
     }
 }
 

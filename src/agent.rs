@@ -89,7 +89,12 @@ async fn connect(
     mut commands: UnboundedReceiver<ToAgent>,
     events: UnboundedSender<FromAgent>,
 ) -> Result<(), Error> {
-    let agent = AcpAgent::new(AcpAgentConfig::new(&config.command[0]).args(&config.command[1..]));
+    // Agents may look at the folder they start in, and those in one window can have different ones.
+    let program = match cwd.to_str() {
+        Some(folder) => AcpAgentConfig::new("/usr/bin/env").args(["-C", folder]).args(&config.command),
+        None => AcpAgentConfig::new(&config.command[0]).args(&config.command[1..]),
+    };
+    let agent = AcpAgent::new(program);
     let (updates, permissions, questions) = (events.clone(), events.clone(), events.clone());
     Client
         .v1()

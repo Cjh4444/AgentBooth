@@ -113,6 +113,21 @@ done
 see "old answer"; see ready
 $S capture-pane -t $T -p | grep -qF "[ Copy ]" && { echo "FAILED: :reload did nothing" >&2; exit 1; }
 
+# A second agent beside the first. Both come back after a reload, and each can be picked up again.
+type_in ":new nobody"
+see "No agent called"
+type_in ":new mock"
+see "mock-2"
+type_in hello
+see "[ Copy ]"; see ready
+sleep 0.6
+type_in ":reload"
+see "old answer"; see "mock-2"; see ready
+type_in ":close"
+see "Closed mock-2. To pick up again"
+type_in ":quit"
+see "To pick up again: booth mock --resume mock-1"
+
 start --resume
 see "Find a session"; see "Type to search"
 
