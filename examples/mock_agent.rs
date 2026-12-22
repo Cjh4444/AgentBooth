@@ -62,7 +62,8 @@ fn main() {
         let m: Value = serde_json::from_str(&line.expect("stdin")).expect("json");
         let reply = |r: Value| send(json!({"jsonrpc": "2.0", "id": m["id"], "result": r}));
         match m["method"].as_str() {
-            Some("initialize") => reply(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}})),
+            Some("initialize") => reply(json!({"protocolVersion": 1,
+                "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}})),
             Some("session/new") => {
                 server = m["params"]["mcpServers"][0].clone();
                 reply(json!({"sessionId": session(), "configOptions": mode("default")}));
@@ -106,8 +107,9 @@ fn main() {
                     // Shows what the prompt was made of.
                     "blocks" => {
                         let blocks = m["params"]["prompt"].as_array().into_iter().flatten();
-                        let texts: Vec<_> = blocks.filter_map(|b| b["text"].as_str()).collect();
-                        say(&format!("got {}: {}", texts.len(), texts.join(" + ")));
+                        let kinds: Vec<&str> = blocks.clone().filter_map(|b| b["type"].as_str()).collect();
+                        let texts: Vec<&str> = blocks.filter_map(|b| b["text"].as_str()).collect();
+                        say(&format!("got {}: {}", kinds.join(" "), texts.join(" + ")));
                         end(&mut turn, "end_turn");
                     }
                     "hang" => say("working on it"),

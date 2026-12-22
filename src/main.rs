@@ -1,5 +1,6 @@
 mod agent;
 mod app;
+mod attach;
 mod bus;
 mod composer;
 mod config;
@@ -110,7 +111,7 @@ fn edit(text: &str) -> Result<String> {
     }
     // A folder only this user can open, removed when dropped.
     let folder = tempfile::tempdir()?;
-    let path = folder.path().join("plan.md");
+    let path = folder.path().join("acpx.md");
     std::fs::File::create_new(&path)?.write_all(text.as_bytes())?;
     println!("Editing in {name}. Save and close the file to come back.");
     let status = Command::new(program).args(args).arg(&path).status().with_context(|| format!("can't start {name}"))?;
@@ -181,6 +182,7 @@ async fn run(
     if cli.resume.is_none() {
         app.context = config::context();
     }
+    app.attach.events = Some(event_tx.clone());
     let agent = tokio::spawn(agent::run(config, cwd, cli.resume, tools, command_rx, event_tx));
     app.use_bus(bus);
     app.status = status;

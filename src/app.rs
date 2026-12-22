@@ -26,6 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     agent::{FromAgent, ToAgent},
+    attach::{Attach, Found},
     bus::{Bus, News},
     composer::Composer,
     config, mcp,
@@ -104,6 +105,9 @@ pub struct App {
     plan_file: Option<PathBuf>,
     /// Text for the main loop to open in an editor.
     pub edit: Option<String>,
+    /// Whether that text is the prompt rather than the review.
+    edit_prompt: bool,
+    pub attach: Attach,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
     completion: usize,
@@ -169,6 +173,8 @@ impl App {
             reviewing: false,
             plan_file: None,
             edit: None,
+            edit_prompt: false,
+            attach: Attach::default(),
             options: Vec::new(),
             slash: Vec::new(),
             completion: 0,
@@ -263,7 +269,8 @@ impl App {
         }
         let from = std::mem::take(&mut self.news.ring).join(", ");
         self.transcript.push(Item::Notice(format!("✉ message from {from}")));
-        self.send(ToAgent::Prompt(format!("New acpx message from {from}. Use the acpx read_messages tool.")));
+        let wake = format!("New acpx message from {from}. Use the acpx read_messages tool.");
+        self.send(ToAgent::Prompt(vec![wake.into()]));
         self.state = State::Working;
         self.own_turn = false;
         self.since = Instant::now();
@@ -344,6 +351,8 @@ impl App {
                 self.send_context();
                 self.send_next();
             }
+            FromAgent::Images(ok) => self.attach.images_ok = Some(ok),
+            FromAgent::Found(found) => self.found(found),
             FromAgent::Update(update) => self.update(*update),
             FromAgent::Permission(request, reply) => {
                 if let Some(once) = self.own_tool(&request) {
@@ -496,7 +505,7 @@ impl App {
             Verdict::Open => {}
             Verdict::Close => self.reviewing = false,
             Verdict::Say(text) => self.say(&text),
-            Verdict::Edit(text) => self.edit = Some(text),
+            Verdict::Edit(text) => (self.edit, self.edit_prompt) = (Some(text), false),
             Verdict::Send(_) | Verdict::Approve if self.state == State::Gone => self.say("The agent has stopped"),
             Verdict::Send(text) => {
                 if approval
@@ -533,7 +542,16 @@ impl App {
     }
 
     pub fn edited(&mut self, result: Result<String, String>) {
+        let prompt = std::mem::take(&mut self.edit_prompt);
         match (result, &mut self.review) {
+            (Ok(text), _) if prompt => {
+                let text = clean_paste(&text).trim_end().to_owned();
+                // A question may have come up while the key was being handled.
+                match &mut self.draft {
+                    Some(draft) => *draft = text,
+                    None => self.composer.set(text),
+                }
+            }
             (Ok(text), Some(review)) => review.edited(&text),
             (Err(e), _) => self.say(&format!("Couldn't edit: {e}")),
             _ => {}
@@ -570,8 +588,8 @@ impl App {
             _ = bus.user_spoke();
         }
         self.own_turn = true;
-        self.transcript.push(Item::User(text.clone()));
-        self.send(ToAgent::Prompt(text));
+        self.send(ToAgent::Prompt(self.attach.blocks(&self.cwd, &text)));
+        self.transcript.push(Item::User(text));
         self.state = State::Working;
         self.since = Instant::now();
         self.top = None;
@@ -598,6 +616,7 @@ impl App {
             event => self.user_event(event),
         }
         self.park_draft();
+        self.attach.picker(self.composer.mention().is_some(), &self.cwd);
     }
 
     fn user_event(&mut self, event: Event) {
@@ -622,6 +641,8 @@ impl App {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
             Event::Mouse(m) => self.mouse(m),
+            // Some terminals paste an image as nothing at all.
+            Event::Paste(t) if t.is_empty() && self.panels.is_empty() => self.paste_image(),
             Event::Paste(t) if self.panels.front().is_none_or(|p| p.takes_text()) => {
                 self.composer.insert(&clean_paste(&t));
             }
@@ -656,6 +677,15 @@ impl App {
             KeyCode::Up if !completions.is_empty() => self.completion = self.completion.saturating_sub(1),
             KeyCode::Down if !completions.is_empty() => {
                 self.completion = (self.completion + 1).min(completions.len() - 1);
+            }
+            KeyCode::Tab | KeyCode::Enter
+                if !shift && !alt && !completions.is_empty() && self.composer.mention().is_some() =>
+            {
+                self.complete(&completions[self.completion.min(completions.len() - 1)].0);
+            }
+            KeyCode::Char('v') if ctrl => self.paste_image(),
+            KeyCode::Char('g') if ctrl && self.draft.is_none() => {
+                (self.edit, self.edit_prompt) = (Some(self.composer.text.clone()), true);
             }
             KeyCode::Tab if !completions.is_empty() => {
                 self.composer.set(format!("{} ", completions[self.completion.min(completions.len() - 1)].0));
@@ -767,6 +797,37 @@ impl App {
         self.say("Stopping...");
     }
 
+    fn paste_image(&mut self) {
+        if self.draft.is_some() {
+            self.say("An answer can't hold an image");
+        } else if let Err(e) = self.attach.paste() {
+            self.say(e);
+        }
+    }
+
+    fn found(&mut self, found: Found) {
+        let image = match found {
+            Found::Files(files) => return self.attach.listed(files),
+            Found::Image(image) => image,
+        };
+        let mut unsent = self.queue.iter().chain(&self.draft).cloned().collect::<String>();
+        unsent.push_str(&self.composer.text);
+        match (self.attach.pasted(image, &unsent), &mut self.draft) {
+            (Ok(marker), Some(draft)) => draft.push_str(&marker),
+            (Ok(marker), None) => self.composer.insert(&marker),
+            (Err(e), _) => self.say(&e),
+        }
+    }
+
+    /// Use a suggestion: a file for the `@` at the cursor, or a whole command.
+    fn complete(&mut self, name: &str) {
+        if self.composer.mention().is_some() {
+            self.composer.complete(&format!("{name} "));
+        } else {
+            self.composer.set(format!("{name} "));
+        }
+    }
+
     fn submit(&mut self) {
         self.send_composer();
         self.end_find();
@@ -810,6 +871,9 @@ impl App {
         if self.composer.text.starts_with(':') {
             let text = self.composer.take();
             return self.command(text.trim_start_matches(':').trim());
+        }
+        if let Err(e) = self.attach.check(&self.composer.text) {
+            return self.say(&e);
         }
         match self.state {
             State::Gone => self.say("The agent has stopped"),
@@ -892,7 +956,13 @@ impl App {
 
     fn completions(&self) -> Vec<(String, String)> {
         let text = &self.composer.text;
-        if text.contains(char::is_whitespace) || self.panels.iter().any(|p| p.takes_text()) {
+        if self.panels.iter().any(|p| p.takes_text()) {
+            return Vec::new();
+        }
+        if let Some(typed) = self.composer.mention() {
+            return self.attach.find(typed);
+        }
+        if text.contains(char::is_whitespace) {
             return Vec::new();
         }
         let own = || {
@@ -1016,7 +1086,7 @@ impl App {
             }
             Target::Completion(i) => {
                 if let Some((name, _)) = self.completions().get(i) {
-                    self.composer.set(format!("{name} "));
+                    self.complete(name);
                 }
             }
             Target::Bottom => self.top = None,
@@ -1361,6 +1431,7 @@ impl App {
 }
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
+@ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
