@@ -23,6 +23,8 @@ pub enum Item {
 }
 
 pub struct Tool {
+    /// The agent's internal name for the tool.
+    name: Option<String>,
     title: String,
     status: ToolCallStatus,
     text: String,
@@ -96,6 +98,7 @@ impl Transcript {
             SessionUpdate::ToolCall(c) => {
                 let mut fields = ToolCallUpdateFields::new().title(c.title).status(c.status);
                 fields.content = Some(c.content);
+                fields.name = c.name;
                 self.tool(c.tool_call_id.to_string(), fields);
             }
             SessionUpdate::ToolCallUpdate(u) => self.tool(u.tool_call_id.to_string(), u.fields),
@@ -118,6 +121,7 @@ impl Transcript {
         let index = *self.tools.entry(id).or_insert_with(|| {
             self.entries.push(Entry {
                 item: Item::Tool(Tool {
+                    name: None,
                     title: "Tool".into(),
                     status: ToolCallStatus::Pending,
                     text: String::new(),
@@ -130,6 +134,9 @@ impl Transcript {
         });
         let entry = &mut self.entries[index];
         let Item::Tool(tool) = &mut entry.item else { return };
+        if fields.name.is_some() {
+            tool.name = fields.name;
+        }
         if let Some(title) = fields.title {
             tool.title = one_line(&title);
         }
@@ -177,6 +184,14 @@ impl Transcript {
             out.push_str(&row.slice(start..end.max(start)));
         }
         out
+    }
+
+    /// The internal name of a tool call, if the agent gave one.
+    pub fn tool_name(&self, id: &str) -> Option<&str> {
+        match &self.entries.get(*self.tools.get(id)?)?.item {
+            Item::Tool(t) => t.name.as_deref(),
+            _ => None,
+        }
     }
 
     /// The newest message from the agent.

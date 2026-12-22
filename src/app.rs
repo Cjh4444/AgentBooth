@@ -9,8 +9,8 @@ use std::{
 };
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionUpdate,
-    StopReason,
+    PermissionOptionKind, RequestPermissionRequest, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionUpdate, StopReason,
 };
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -28,7 +28,7 @@ use crate::{
     agent::{FromAgent, ToAgent},
     bus::{Bus, News},
     composer::Composer,
-    config,
+    config, mcp,
     panel::{Outcome, Panel},
     review::{Origin, Review, Verdict},
     text::{Action, Row, clean, dim, one_line, plain},
@@ -324,6 +324,9 @@ impl App {
             }
             FromAgent::Update(update) => self.update(*update),
             FromAgent::Permission(request, reply) => {
+                if let Some(once) = self.own_tool(&request) {
+                    return reply(Some(once));
+                }
                 self.panels.push_back(Box::new(Panel::permission(*request, reply)));
                 if self.panels.len() == 1 {
                     self.review_plan();
@@ -400,6 +403,17 @@ impl App {
             SessionUpdate::UsageUpdate(u) => self.usage = Some((u.used, u.size)),
             other => self.transcript.apply(other, self.state == State::Starting),
         }
+    }
+
+    /// How to allow a request once, if it's for acpx's own messaging tools. The
+    /// user already chose to let messages flow; the thread limit is the brake.
+    fn own_tool(&self, r: &RequestPermissionRequest) -> Option<String> {
+        self.bus.as_ref()?;
+        let call = &r.tool_call.fields;
+        let name = call.name.as_deref().or_else(|| self.transcript.tool_name(&r.tool_call.tool_call_id.to_string()));
+        let own = mcp::is_own_tool(name, call.title.as_deref().unwrap_or(""), call.raw_input.as_ref());
+        let once = r.options.iter().find(|o| own && o.kind == PermissionOptionKind::AllowOnce)?;
+        Some(once.option_id.to_string())
     }
 
     /// Open the plan the front panel asks about, keeping any comments already made on it.

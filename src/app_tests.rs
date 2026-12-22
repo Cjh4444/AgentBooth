@@ -1,6 +1,5 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use agent_client_protocol::v1::schema::RequestPermissionRequest;
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -286,6 +285,38 @@ fn mail_wakes_an_idle_agent_but_never_carries_the_message() {
     b.app.tick();
     assert!(b.sent.try_recv().is_err(), "rings once per message");
     assert!(b.draw().last().unwrap().contains("✉ 1"));
+}
+
+#[test]
+fn messaging_tools_never_ask_but_everything_else_does() {
+    let room = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(80, 24);
+    let request = |server: &str| -> Box<RequestPermissionRequest> {
+        serde_json::from_value(json!({"sessionId": "s1",
+            "toolCall": {"toolCallId": "m", "title": "MCP Tool read_messages",
+                "rawInput": {"Arguments": {}, "ServerName": server, "ToolName": "read_messages"}},
+            "options": [{"optionId": "always", "name": "Always", "kind": "allow_always"},
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"}]}))
+        .unwrap()
+    };
+    let (tx, answer) = std::sync::mpsc::channel();
+    let ask = |r: &mut Rig, server: &str| {
+        let tx = tx.clone();
+        r.app.agent_event(FromAgent::Permission(request(server), Box::new(move |o| tx.send(o).unwrap())));
+    };
+    ask(&mut r, "acpx");
+    assert!(answer.try_recv().is_err(), "acpx passed no tools in, so this isn't its own");
+    r.app.cancel_panels();
+    answer.try_recv().unwrap();
+    on_bus(&mut r, &room.path().join("acpx.db"), "gemini");
+    ask(&mut r, "acpx");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("once"));
+    ask(&mut r, "other");
+    assert!(answer.try_recv().is_err());
+    let u = json!({"sessionUpdate": "tool_call", "toolCallId": "m", "title": "x", "name": "run_command"});
+    r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(u).unwrap())));
+    ask(&mut r, "acpx");
+    assert!(answer.try_recv().is_err(), "the call was announced as a different tool");
 }
 
 #[test]
