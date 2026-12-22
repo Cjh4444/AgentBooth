@@ -89,6 +89,9 @@ pub struct App {
     pub notify: Vec<String>,
     /// The unsent prompt, set aside while a question uses the editor.
     draft: Option<String>,
+    /// The last `:find`, and the draft a search has set aside while it is open.
+    find: String,
+    searching: Option<String>,
     review: Option<Review>,
     reviewing: bool,
     /// Plan file the agent asked for feedback on during this turn.
@@ -151,6 +154,8 @@ impl App {
             focused: true,
             notify: Vec::new(),
             draft: None,
+            find: String::new(),
+            searching: None,
             review: None,
             reviewing: false,
             plan_file: None,
@@ -267,6 +272,10 @@ impl App {
 
     /// Keep an unsent prompt out of the answer to a question, and bring it back after.
     fn park_draft(&mut self) {
+        // Enter must never answer what has just been asked with the `:find` text.
+        if !self.panels.is_empty() || self.needs_you() {
+            self.end_find();
+        }
         let asking = self.panels.front().is_some_and(|p| p.takes_text());
         if asking && self.draft.is_none() {
             self.draft = Some(self.composer.text.clone());
@@ -639,6 +648,11 @@ impl App {
                 }
                 self.submit();
             }
+            KeyCode::Char('f') if ctrl && self.panels.is_empty() && self.searching.is_none() => {
+                self.searching = Some(std::mem::take(&mut self.composer.text));
+                self.composer.set(":find ".into());
+            }
+            KeyCode::Esc if self.end_find() => {}
             KeyCode::Esc if self.state == State::Working => self.stop(),
             KeyCode::Esc => self.selection = None,
             KeyCode::Char('d') if ctrl && self.composer.text.is_empty() => self.quit = true,
@@ -705,6 +719,9 @@ impl App {
     }
 
     fn interrupt(&mut self) {
+        if self.end_find() {
+            return;
+        }
         if self.state == State::Working {
             self.stop();
         } else if !self.composer.text.is_empty() {
@@ -731,6 +748,42 @@ impl App {
     }
 
     fn submit(&mut self) {
+        self.send_composer();
+        self.end_find();
+    }
+
+    /// Close a search, putting back the draft it set aside. False if none was open.
+    fn end_find(&mut self) -> bool {
+        let Some(draft) = self.searching.take() else { return false };
+        self.composer.set(draft);
+        true
+    }
+
+    fn find_command(&mut self, value: &str) {
+        if !value.is_empty() {
+            self.find = value.to_owned();
+        }
+        if self.find.is_empty() {
+            return self.say("Type :find and what to look for");
+        }
+        let width = usize::from(self.view.width);
+        if width == 0 {
+            return;
+        }
+        // Text streamed since the last draw has no rows yet.
+        self.rows = self.transcript.layout(width);
+        let above = if value.is_empty() { self.selection.as_ref().filter(|s| s.moved).map(|s| s.from.0) } else { None };
+        let hit = self
+            .transcript
+            .find(&self.find, above.unwrap_or(self.rows))
+            .or_else(|| above.and_then(|_| self.transcript.find(&self.find, self.rows)));
+        let Some((first, last)) = hit else { return self.say(&format!("No match for {}", self.find)) };
+        self.selection = Some(Selection { from: (first, 0), to: (last, width), target: None, moved: true });
+        self.top = Some(first.saturating_sub(2));
+        self.scroll(0);
+    }
+
+    fn send_composer(&mut self) {
         if self.composer.text.trim().is_empty() {
             return;
         }
@@ -756,6 +809,7 @@ impl App {
         match name {
             "quit" | "q" => return self.quit = true,
             "review" => return self.review_command(value),
+            "find" => return self.find_command(value),
             "name" | "continue" | "messages" => return self.bus_command(name, value),
             "help" => return self.transcript.push(Item::Notice(HELP.into())),
             _ => {}
@@ -827,6 +881,7 @@ impl App {
                 .filter(|o| choices(o).is_some())
                 .map(|o| (format!(":{}", setting_name(o)), one_line(&o.name)))
                 .collect();
+            list.push((":find".into(), "Search this conversation".into()));
             list.push((":review".into(), "Comment on the last message, or a file".into()));
             if self.bus.is_some() {
                 list.push((
@@ -1277,6 +1332,7 @@ const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · 
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
+ctrl+f or :find <words> searches this conversation, :find again goes older
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists acpx's own";
 

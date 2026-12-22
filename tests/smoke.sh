@@ -67,6 +67,11 @@ see "working on it"
 $S send-keys -t $T Escape
 see Stopped.
 
+$S send-keys -t $T C-f
+see ":find"
+type_in zebra
+see "No match for zebra"
+
 type_in hostile
 see "still here"
 see "echo hidden"

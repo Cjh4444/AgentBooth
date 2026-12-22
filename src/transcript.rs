@@ -172,6 +172,38 @@ impl Transcript {
         })
     }
 
+    /// The first and last row of the newest line containing `words` (case
+    /// ignored) that starts above row `before`. Wrapped rows are joined first,
+    /// so a match split by wrapping is still found. Rows must be laid out.
+    pub fn find(&self, words: &str, before: usize) -> Option<(usize, usize)> {
+        let needle = words.to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let (mut best, mut line): (_, Option<(usize, usize, String)>) = (None, None);
+        let mut check = |line: Option<(usize, usize, String)>| {
+            if let Some((a, b, _)) = line.filter(|(_, _, t)| t.to_lowercase().contains(&needle)) {
+                best = Some((a, b));
+            }
+        };
+        for (n, row) in self.rows(0..usize::MAX) {
+            if n >= before && row.join.is_none() {
+                break;
+            }
+            let text = row.slice(0..usize::MAX);
+            match (&mut line, row.join) {
+                (Some((_, end, all)), Some(join)) => {
+                    all.push_str(join);
+                    all.push_str(&text);
+                    *end = n;
+                }
+                _ => check(line.replace((n, n, text))),
+            }
+        }
+        check(line);
+        best
+    }
+
     /// Selected text with wrapped lines joined back together.
     pub fn selected(&self, from: Point, to: Point) -> String {
         let mut out = String::new();
