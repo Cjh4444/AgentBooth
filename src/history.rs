@@ -60,7 +60,7 @@ pub struct Session {
     pub updated: i64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Hit {
     pub session: Session,
     pub snippet: String,
@@ -753,7 +753,6 @@ impl History {
     }
 
     /// Newest first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the session picker"))]
     pub fn sessions(&self, filter: &Filter) -> Result<Vec<Session>> {
         Ok(self.wanted(filter)?.into_iter().map(|(_, s)| s).collect())
     }

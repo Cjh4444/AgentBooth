@@ -29,8 +29,11 @@ use crate::{
     attach::{Attach, Found},
     bus::{Bus, News},
     composer::Composer,
-    config, mcp,
+    config,
+    history::Session,
+    mcp,
     panel::{Outcome, Panel},
+    picker::{self, Picker},
     review::{Origin, Review, Verdict},
     status::Status,
     text::{Action, Row, clean, dim, one_line, plain},
@@ -108,6 +111,11 @@ pub struct App {
     /// Whether that text is the prompt rather than the review.
     edit_prompt: bool,
     pub attach: Attach,
+    /// The index of past sessions and the home folder it covers, if they can be searched.
+    pub history: Option<(PathBuf, PathBuf)>,
+    pub picker: Option<Picker>,
+    /// A session for the main loop to open in place of this one.
+    pub switch: Option<Session>,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
     completion: usize,
@@ -175,6 +183,9 @@ impl App {
             edit: None,
             edit_prompt: false,
             attach: Attach::default(),
+            history: None,
+            picker: None,
+            switch: None,
             options: Vec::new(),
             slash: Vec::new(),
             completion: 0,
@@ -595,6 +606,37 @@ impl App {
         self.top = None;
     }
 
+    /// `:resume` and `:search`.
+    fn find_session(&mut self, words: &str) {
+        match &self.history {
+            Some((store, home)) => {
+                self.picker = Some(Picker::open(store.clone(), home.clone(), self.cwd.clone(), &self.agent, words));
+            }
+            None => self.say("Past sessions can't be searched here"),
+        }
+    }
+
+    fn picked(&mut self, outcome: picker::Outcome) {
+        match outcome {
+            picker::Outcome::Open => {}
+            picker::Outcome::Close => self.picker = None,
+            picker::Outcome::Resume(s) if s.agent == self.agent && self.session.as_ref() == Some(&s.id) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.say("You're in this session now");
+                }
+            }
+            picker::Outcome::Resume(s) => self.switch = Some(s),
+        }
+    }
+
+    /// Wait for search results, forever if nobody is searching.
+    pub async fn search_results(&mut self) {
+        match &mut self.picker {
+            Some(picker) => picker.changed().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub fn cancel_panels(&mut self) {
         for p in self.panels.drain(..) {
             p.cancel();
@@ -603,8 +645,7 @@ impl App {
 
     pub fn resume_command(&self) -> Option<String> {
         let id = self.session.as_deref()?;
-        let safe = id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c));
-        safe.then(|| format!("acpx {} --resume {id}", self.agent))
+        picker::valid_id(id).then(|| format!("acpx {} --resume {id}", self.agent))
     }
 
     // ---- From the user ----
@@ -620,6 +661,10 @@ impl App {
     }
 
     fn user_event(&mut self, event: Event) {
+        if let Some(picker) = &mut self.picker {
+            let outcome = picker.input(event);
+            return self.picked(outcome);
+        }
         if self.reviewing
             && let Some(review) = &mut self.review
         {
@@ -895,6 +940,7 @@ impl App {
             "review" => return self.review_command(value),
             "find" => return self.find_command(value),
             "handoff" => return self.handoff_command(value),
+            "resume" | "search" => return self.find_session(value),
             "name" | "continue" | "messages" => return self.bus_command(name, value),
             "help" => return self.transcript.push(Item::Notice(HELP.into())),
             _ => {}
@@ -974,6 +1020,8 @@ impl App {
                 .collect();
             list.push((":find".into(), "Search this conversation".into()));
             list.push((":review".into(), "Comment on the last message, or a file".into()));
+            list.push((":resume".into(), "Open an earlier session in this window".into()));
+            list.push((":search".into(), "Find an earlier session, or :search and words to find".into()));
             if self.bus.is_some() {
                 list.push((
                     ":messages".into(),
@@ -1136,6 +1184,10 @@ impl App {
         self.targets.clear();
         if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 2) {
             self.toast = None;
+        }
+        let waiting = self.needs_you();
+        if let Some(picker) = &mut self.picker {
+            return picker.draw(frame, waiting);
         }
         if self.reviewing && self.review.is_some() {
             return self.draw_review(frame, area);
@@ -1437,6 +1489,7 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
+:resume opens an earlier session in this window · :search <words> finds one by what was said
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists acpx's own";
 
