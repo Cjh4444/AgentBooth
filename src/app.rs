@@ -991,6 +991,7 @@ impl App {
             KeyCode::Down if !completions.is_empty() => {
                 self.completion = (self.completion + 1).min(completions.len() - 1);
             }
+            KeyCode::Up if self.can_take_back() => self.take_back(),
             KeyCode::Tab | KeyCode::Enter
                 if !shift && !alt && !completions.is_empty() && self.composer.mention().is_some() =>
             {
@@ -1582,10 +1583,11 @@ impl App {
         if self.composer.text.is_empty() {
             let hint = match self.queue.len() {
                 0 => format!("Message {}   / agent commands   : booth commands", self.agent),
-                n => format!("{n} queued: {}", one_line(&self.queue[n - 1])),
+                n if !self.can_take_back() => format!("{n} queued: {}", one_line(&self.queue[n - 1])),
+                n if inner < 24 => format!("{n} queued · ↑"),
+                n => format!("{n} queued · ↑ to edit: {}", one_line(&self.queue[n - 1])),
             };
-            let hint: String = hint.chars().take(inner).collect();
-            frame.buffer_mut().set_string(composer.x + 2, text_y, hint, dim());
+            frame.buffer_mut().set_stringn(composer.x + 2, text_y, hint, inner, dim());
         }
         if self.panels.front().is_none_or(|p| p.takes_text()) {
             frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, text_y + (cursor.1 - skip) as u16));
@@ -1886,6 +1888,7 @@ impl App {
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
 ← on an empty prompt shows all agents here · there: enter shows, delete twice closes, esc goes back
+↑ on an empty prompt takes back the newest queued message, or an earlier prompt if none is queued
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
 plans open for comments by themselves · :review comments on the last message, :review <file> on a file

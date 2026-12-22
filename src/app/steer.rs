@@ -107,6 +107,22 @@ impl App {
         }
     }
 
+    /// Whether ↑ takes back a queued message: only into an empty prompt, never into an answer or a search.
+    pub(super) fn can_take_back(&self) -> bool {
+        !self.queue.is_empty() && self.composer.text.is_empty() && self.takes_image()
+    }
+
+    /// Move the newest queued message into the prompt.
+    pub(super) fn take_back(&mut self) {
+        let Some(text) = self.queue.pop_back() else { return };
+        // Forgets a place in the history, so ↓ doesn't replace the message.
+        self.composer.take();
+        self.composer.set(text);
+        self.completion = 0;
+        // An earlier prompt that ↑ brings back looks the same, but was sent.
+        self.say("Taken out of the queue");
+    }
+
     /// Put a message ahead of what the user is writing, wherever that is set aside.
     fn give_back(&mut self, text: &str) {
         let join = |now: &str| if now.is_empty() { text.to_owned() } else { format!("{text}\n{now}") };

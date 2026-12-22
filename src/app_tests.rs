@@ -2270,7 +2270,7 @@ async fn a_real_agent_gets_messages_while_it_works() {
     }
     l.prompt("refuse this");
     let screen = l.see("no thanks").await;
-    assert!(screen.contains("1 queued: refuse this") && !screen.contains("OWNED"), "{screen}");
+    assert!(screen.contains("1 queued · ↑ to edit: refuse this") && !screen.contains("OWNED"), "{screen}");
     l.rig.press(KeyCode::Esc);
     l.see("Stopped.").await;
     assert_eq!(l.rig.app.composer.text, "refuse this");
@@ -2299,7 +2299,137 @@ async fn a_real_agent_without_steering_gets_the_message_after_its_turn() {
     l.prompt("hang");
     l.see("working on it").await;
     l.prompt("blocks later");
-    l.see("1 queued: blocks later").await;
+    l.see("1 queued · ↑ to edit: blocks later").await;
     l.rig.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
     l.see("got text: blocks later").await;
+}
+
+#[test]
+fn up_takes_back_the_newest_queued_message_and_the_rest_go_in_order() {
+    let mut r = Rig::new(100, 30);
+    r.run("work");
+    r.prompted();
+    for text in ["one", "two", "three"] {
+        r.run(text);
+    }
+    // A place in the history that was left behind.
+    r.kind("x");
+    r.press(KeyCode::Up);
+    assert_eq!((r.app.composer.text.as_str(), r.app.queue.len()), ("three", 3), "not over a draft");
+    r.app.composer.set(String::new());
+    assert!(r.draw().join("\n").contains("3 queued · ↑ to edit: three"));
+    r.press(KeyCode::Up);
+    assert_eq!((r.app.composer.text.as_str(), r.app.queue.len()), ("three", 2));
+    assert!(r.draw().join("\n").contains("Taken out of the queue"));
+    r.press(KeyCode::Down);
+    assert_eq!(r.app.composer.text, "three");
+    r.app.composer.set(String::new());
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "two");
+    r.kind(" again");
+    // The turn ends while it's being edited.
+    r.end(StopReason::EndTurn);
+    assert_eq!(r.prompted(), "one");
+    r.end(StopReason::EndTurn);
+    r.quiet();
+    r.press(KeyCode::Enter);
+    assert_eq!(r.prompted(), "two again");
+    r.end(StopReason::EndTurn);
+    r.quiet();
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "two again", "with nothing queued, the last prompt");
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "three");
+}
+
+#[test]
+fn a_message_on_its_way_is_not_offered_and_one_taken_back_is_not_sent() {
+    for answer in [Steered::Taken, Steered::Not(None), Steered::Unsure("late".into())] {
+        let refused = matches!(answer, Steered::Not(_));
+        let mut r = steering("work");
+        r.run("one");
+        assert_eq!(r.steered(), "one");
+        assert!(!r.draw().join("\n").contains("queued ·"));
+        r.run("two");
+        r.press(KeyCode::Up);
+        assert_eq!(r.app.composer.text, "two");
+        r.answer(answer);
+        r.quiet();
+        // Only one the agent certainly didn't take waits again, and can be taken back.
+        r.app.composer.set(String::new());
+        r.press(KeyCode::Up);
+        assert_eq!(r.app.composer.text, if refused { "one" } else { "two" });
+        r.end(StopReason::EndTurn);
+        r.quiet();
+    }
+    let mut r = steering("work");
+    r.run("one");
+    r.steered();
+    r.run("/compact");
+    r.run("two");
+    r.run("three");
+    r.answer(Steered::Unsure("late".into()));
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "three", "the queue comes before one that may be lost");
+}
+
+#[test]
+fn a_message_taken_back_keeps_its_image_and_never_lands_in_an_answer_or_a_search() {
+    let mut r = Rig::new(100, 30);
+    r.run("work");
+    r.prompted();
+    r.image("AAAA");
+    r.run("look");
+    (0..25).for_each(|_| r.image("BBBB"));
+    r.app.composer.set(String::new());
+
+    r.ctrl('f');
+    r.app.composer.set(String::new());
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.queue.len(), 1);
+    r.press(KeyCode::Esc);
+    let schema = json!({"properties": {"q": {"type": "string"}}});
+    r.app.agent_event(FromAgent::Question { message: "?".into(), schema, reply: Box::new(|_| ()) });
+    assert!(!r.draw().join("\n").contains("↑ to edit"));
+    r.press(KeyCode::Up);
+    assert_eq!((r.app.composer.text.as_str(), r.app.queue.len()), ("", 1));
+    std::thread::sleep(Duration::from_millis(550));
+    r.press(KeyCode::Esc);
+
+    r.app.composer.set(String::new());
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "[image 1]look");
+    (0..25).for_each(|_| r.app.attach.pasted(Ok(("CCCC".into(), None)), &r.app.composer.text).map(drop).unwrap());
+    r.end(StopReason::EndTurn);
+    r.quiet();
+    r.press(KeyCode::Enter);
+    assert_eq!(r.blocks()[1]["data"], "AAAA");
+}
+
+#[test]
+fn the_queue_never_offers_text_the_user_did_not_write_and_fits_a_narrow_window() {
+    let (_room, mut a, mut b) = pair();
+    a.app.bus.as_mut().unwrap().send("gemini", "task", "SECRET PLAN", None).unwrap();
+    b.app.tick();
+    assert!(b.prompted().contains("from claude"));
+    b.press(KeyCode::Up);
+    assert_eq!(b.app.composer.text, "");
+    b.end(StopReason::EndTurn);
+    b.run(":handoff claude");
+    b.prompted();
+    b.run("mine");
+    b.press(KeyCode::Up);
+    assert_eq!(b.app.composer.text, "mine");
+    b.app.composer.set(String::new());
+    b.press(KeyCode::Up);
+    assert!(!b.app.composer.text.contains("Write a handoff"));
+
+    let mut r = Rig::new(20, 12);
+    r.run("work");
+    r.run("漢字漢字漢字漢字漢字漢字");
+    assert!(r.draw().join("\n").contains("1 queued · ↑ "));
+    r.screen = Terminal::new(TestBackend::new(30, 12)).unwrap();
+    let screen = r.draw();
+    let (_, y) = find(&screen, "1 queued · ↑ to edit");
+    assert!(screen[usize::from(y)].ends_with('│'), "{screen:?}");
 }
