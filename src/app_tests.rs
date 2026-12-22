@@ -3294,3 +3294,213 @@ async fn a_window_with_three_hundred_subagents_stays_quick() {
     screen(&mut agents, 80);
     assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
 }
+
+// ---- Found in review of 78a904c. Each fails until its problem is fixed ----
+
+/// Escape that closes the grid, pressed twice or held, must not also stop the agent behind it.
+#[tokio::test]
+async fn review_escape_out_of_the_grid_never_stops_the_agent() {
+    let mut r = Rig::new(100, 24);
+    r.working();
+    let mut sent = r.sent;
+    let (mut agents, _events) = Agents::new(r.app, unbounded_channel().1, tokio::spawn(async {}));
+    press(&mut agents, KeyCode::Left);
+    assert!(agents.grid.is_some());
+    press(&mut agents, KeyCode::Esc);
+    press(&mut agents, KeyCode::Esc);
+    assert!(sent.try_recv().is_err(), "a second escape cancelled the running turn");
+}
+
+/// What `HELP` and the plan promise: → on an agent with subagents shows those.
+#[tokio::test]
+async fn review_right_arrow_opens_the_subagents_of_the_only_agent() {
+    let (mut agents, _sent) = with_children(&["kid"]);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Right);
+    let seen = screen_of(&mut agents, 100);
+    assert!(seen.contains("Subagents of mock"), "{seen}");
+}
+
+/// The protocol lets a request leave out what the call already said.
+#[test]
+fn review_an_approval_shows_the_command_of_a_folded_call() {
+    let options = json!([{"optionId": "y", "name": "Yes", "kind": "allow_once"}]);
+    let output = json!([{"type": "content", "content": {"type": "text", "text": "rm -rf ~/DANGER"}}]);
+    let mut missing = Vec::new();
+    for (what, call, request) in [
+        ("input of the call", json!({"rawInput": {"command": "rm -rf ~/DANGER"}}), json!({"toolCallId": "c"})),
+        ("text of the call", json!({"content": output}), json!({"toolCallId": "c"})),
+        (
+            "input beside a description",
+            json!({}),
+            json!({"toolCallId": "c", "rawInput": {"command": ["sh", "-c", "rm -rf ~/DANGER"]},
+                "content": [{"type": "content", "content": {"type": "text", "text": "Tidy up"}}]}),
+        ),
+    ] {
+        let mut r = Rig::new(100, 30);
+        let mut update =
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Run a command", "status": "pending"});
+        update.as_object_mut().unwrap().extend(call.as_object().unwrap().clone());
+        r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(update).unwrap())));
+        let ask = json!({"sessionId": "s1", "toolCall": request, "options": options});
+        r.app.agent_event(FromAgent::Permission(Box::new(serde_json::from_value(ask).unwrap()), Box::new(|_| ())));
+        let screen = r.draw().join("\n");
+        if !screen.contains("DANGER") {
+            missing.push(format!("{what}:\n{screen}"));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// The end of the turn can be reported after the end of the agent.
+#[test]
+fn review_an_agent_that_is_gone_stays_gone_and_keeps_the_queue() {
+    let mut r = Rig::new(100, 24);
+    r.run("work");
+    r.prompted();
+    r.run("queued");
+    r.app.agent_event(FromAgent::Exited(None));
+    r.app.agent_event(FromAgent::Turn(Err("connection closed".into())));
+    assert!(r.app.state == State::Gone, "it looks alive again");
+    assert_eq!(r.app.queue.len(), 1, "the queued prompt went to an agent that has exited");
+}
+
+/// The same with a real process: about 1 crash in 100 arrives in that order.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_real_crashes_keep_the_queue() {
+    let mut late = 0;
+    for round in 0..300 {
+        let mut l = Live::with(None, &["steering"]);
+        l.see("Auto").await;
+        if round % 2 == 0 {
+            l.prompt("hang");
+            l.see("working on it").await;
+            l.prompt("die");
+        } else {
+            l.prompt("crash");
+        }
+        l.prompt("/queued");
+        l.see("mock stopped.").await;
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), l.events.recv()).await {
+            l.rig.app.agent_event(event);
+        }
+        late += usize::from(l.rig.app.state != State::Gone);
+    }
+    assert_eq!(late, 0, "of 300 crashes left the agent looking alive");
+}
+
+/// Review comments sent while the agent works, whose fate is unknown, are said to be behind ↑.
+#[test]
+fn review_comments_that_may_be_lost_can_be_brought_back() {
+    let mut r = steering("work");
+    r.say("the answer");
+    r.run(":review");
+    settle();
+    r.kind("cwhy so");
+    r.press(KeyCode::Enter);
+    r.kind("s");
+    assert!(r.steered().contains("why so"));
+    r.answer(Steered::Unsure("it didn't answer".into()));
+    assert!(r.draw().join(" ").contains("press ↑"));
+    r.press(KeyCode::Up);
+    assert!(r.app.composer.text.contains("why so"), "↑ gave {:?}", r.app.composer.text);
+}
+
+/// Approving a plan file while a queued prompt runs must not start a second turn beside it.
+#[test]
+fn review_approving_a_plan_file_waits_for_the_running_turn() {
+    let mut r = Rig::new(100, 24);
+    r.run("plan");
+    r.prompted();
+    r.run("queued");
+    // What the end of a turn does for a plan the agent wants reviewed.
+    r.app.open_review(Origin::File, "your plan".into(), "# Plan".into());
+    r.end(StopReason::EndTurn);
+    assert_eq!(r.prompted(), "queued");
+    settle();
+    r.kind("aa");
+    assert!(r.sent.try_recv().is_err(), "a second prompt went out while one runs");
+}
+
+/// A subagent that never says it's done, and can't be stopped, must not block a handoff for good.
+#[test]
+fn review_a_subagent_that_never_ends_does_not_block_handoffs_for_good() {
+    let (_room, mut a, _b) = pair();
+    a.app.session = Some("s1".into());
+    a.run("work");
+    a.prompted();
+    a.app.launch_child("kid");
+    a.app.sends("s1", json!({"sessionUpdate": "subagent_update", "sessionId": "kid", "capabilities": null}));
+    a.end(StopReason::EndTurn);
+    for _ in 0..2 {
+        a.press(KeyCode::Esc);
+        a.app.children[0].input(key(KeyCode::Esc));
+        settle();
+    }
+    a.run(":handoff gemini");
+    a.run(":handoff gemini");
+    assert!(a.app.handoff.is_some(), "{:?}", a.app.toast());
+}
+
+/// `cargo test --release review_cost -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "measures time"]
+async fn review_cost_of_ticks_and_draws_by_transcript_length() {
+    for lines in [100, 1000, 10_000] {
+        let rig = || {
+            let mut r = Rig::new(100, 40);
+            let fill = |app: &mut App, id: &str| {
+                for n in 0..lines {
+                    app.sends(id, json!({"sessionUpdate": "tool_call", "toolCallId": format!("t{n}"), "title": "cargo test", "status": "completed"}));
+                    if n % 10 == 0 {
+                        app.sends(id, said(&format!("line {n}\n\n")));
+                    }
+                }
+            };
+            for i in 0..10 {
+                let id = format!("kid{i}");
+                r.app.launch_child(&id);
+                fill(&mut r.app, &id);
+            }
+            fill(&mut r.app, "s1");
+            r.app
+        };
+        let (mut agents, _events) = Agents::new(rig(), unbounded_channel().1, tokio::spawn(async {}));
+        (1..30).for_each(|_| _ = agents.add(rig(), unbounded_channel().1, tokio::spawn(async {})));
+        let mut screen = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut time = |what: &str, times: u32, agents: &mut Agents, work: &dyn Fn(&mut Agents)| {
+            let start = Instant::now();
+            for _ in 0..times {
+                work(agents);
+                screen.draw(|f| agents.draw(f)).unwrap();
+            }
+            println!("{lines} entries, {what}: {:?}", start.elapsed() / times);
+        };
+        time("first draw", 1, &mut agents, &|_| ());
+        time("tick and draw", 50, &mut agents, &|a| a.tick());
+        time("child of the shown agent streams, and draw", 50, &mut agents, &|a| {
+            a.list[0].app.sends("kid0", said("x"));
+        });
+        time("child changes state, and draw", 50, &mut agents, &|a| {
+            a.list[0].app.child_is("kid0", done());
+            a.list[0].app.child_is("kid0", json!({"state": "running"}));
+        });
+        press(&mut agents, KeyCode::Left);
+        time("grid", 50, &mut agents, &|a| a.tick());
+        press(&mut agents, KeyCode::Tab);
+        time("grid of subagents", 50, &mut agents, &|a| a.tick());
+    }
+}
+
+/// Passes now. It fails without the check at the top of `App::send`, which no other test covers.
+#[test]
+fn review_no_key_in_a_subagent_changes_a_setting_of_its_agent() {
+    let mut r = Rig::new(100, 24);
+    r.app.launch_child("kid");
+    let mode = json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "a",
+        "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}]}]);
+    r.app.sends("kid", json!({"sessionUpdate": "config_option_update", "configOptions": mode}));
+    r.app.children[0].input(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    r.app.children[0].input(key(KeyCode::BackTab));
+    assert!(r.sent.try_recv().is_err(), "it went to the agent");
+}
