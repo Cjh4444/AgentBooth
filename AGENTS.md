@@ -15,3 +15,5 @@ A native Rust TUI that runs any ACP agent, one agent per terminal window. Local 
 `just check`, `just test` and `just clippy` must pass before a commit. `just install` updates the copy in daily use.
 
 What comes next is in `ROADMAP.md`. Update it when something ships.
+
+When a security risk comes up, log it in `~/llm-wiki/wiki/analyses/security-notes.md`, following the wiki's `AGENTS.md`.
