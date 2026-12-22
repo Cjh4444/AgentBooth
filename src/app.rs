@@ -26,7 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    agent::{FromAgent, ToAgent},
+    agent::{FromAgent, Steered, ToAgent},
     attach::{Attach, Found},
     bus::{self, Bus, News},
     cache::Cache,
@@ -52,6 +52,7 @@ type Choices = Vec<(String, String)>;
 type PanelRows = Vec<(Row, Option<Target>)>;
 
 mod handoff;
+mod steer;
 
 const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
@@ -96,6 +97,7 @@ pub struct App {
     composer: Composer,
     panels: VecDeque<Box<Panel>>,
     queue: VecDeque<String>,
+    steering: steer::Steering,
     /// `None` when the message store can't be used; chat works without it.
     bus: Option<Bus>,
     news: News,
@@ -227,6 +229,7 @@ impl App {
             composer: Composer::default(),
             panels: VecDeque::new(),
             queue: VecDeque::new(),
+            steering: steer::Steering::default(),
             bus: None,
             news: News::default(),
             own_turn: true,
@@ -379,7 +382,7 @@ impl App {
     /// messages with a tool, so they never look like the user's own words.
     fn ring(&mut self) {
         let free = self.state == State::Idle && self.panels.is_empty() && self.queue.is_empty() && !self.needs_you();
-        if !free || self.news.ring.is_empty() {
+        if !free || self.steering.sent.is_some() || self.news.ring.is_empty() {
             return;
         }
         let Some(bus) = &self.bus else { return };
@@ -452,6 +455,7 @@ impl App {
         let needed = self.needs_you();
         self.handle(event);
         self.park_draft();
+        self.steer();
         if self.needs_you() && !needed {
             self.alert("needs you");
         }
@@ -476,6 +480,8 @@ impl App {
                 self.send_next();
             }
             FromAgent::Images(ok) => self.attach.images_ok = Some(ok),
+            FromAgent::Steers(ok) => self.steering.ok = ok,
+            FromAgent::Steered(answer) => self.steered(answer),
             FromAgent::Found(found) => self.found(found),
             FromAgent::Update(update) => self.update(*update),
             FromAgent::Permission(request, reply) => {
@@ -492,6 +498,7 @@ impl App {
             }
             FromAgent::Turn(result) => {
                 self.state = State::Idle;
+                self.steering.closed = false;
                 self.cache.due = true;
                 self.read_branch();
                 if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) {
@@ -522,6 +529,7 @@ impl App {
             FromAgent::Exited(reason) => {
                 self.cancel_panels();
                 self.state = State::Gone;
+                self.steered(Steered::Unsure("it stopped".into()));
                 self.handoff_gone();
                 let reason = reason.map(|r| format!(" {r}")).unwrap_or_default();
                 let resume = self.resume_command().map(|c| format!("\nTo pick up again: {c}")).unwrap_or_default();
@@ -645,9 +653,10 @@ impl App {
                     && let Some(panel) = self.panels.pop_front()
                 {
                     panel.refuse();
+                    self.close_steering();
                 }
                 self.close_review();
-                if self.state == State::Idle {
+                if self.state == State::Idle && self.steering.sent.is_none() {
                     self.prompt(text);
                 } else {
                     // The refused turn ends first; then these go ahead of other queued prompts.
@@ -715,7 +724,9 @@ impl App {
     }
 
     fn send_next(&mut self) {
-        if let Some(text) = self.queue.pop_front() {
+        if self.steering.sent.is_none()
+            && let Some(text) = self.queue.pop_front()
+        {
             self.prompt(text);
         }
     }
@@ -731,13 +742,17 @@ impl App {
         }
         self.own_turn = true;
         self.send(ToAgent::Prompt(blocks));
+        self.show_prompt(text);
+        self.state = State::Working;
+        self.since = Instant::now();
+    }
+
+    fn show_prompt(&mut self, text: String) {
         let previews = self.attach.previews(&text);
         self.transcript.push(Item::User(text));
         if !previews.is_empty() {
             self.transcript.push(Item::Images(previews));
         }
-        self.state = State::Working;
-        self.since = Instant::now();
         self.top = None;
     }
 
@@ -783,6 +798,8 @@ impl App {
             Some("The agent is still working")
         } else if !self.queue.is_empty() {
             Some("A queued prompt isn't sent yet")
+        } else if self.steering.sent.is_some() || self.steering.unsure {
+            Some("The agent may not have got your last message")
         } else if self.review.as_ref().is_some_and(Review::unsent) {
             Some("Your review isn't sent yet")
         } else {
@@ -902,6 +919,7 @@ impl App {
             self.review.iter_mut().for_each(Review::unsettle);
         }
         self.park_draft();
+        self.steer();
         self.attach.picker(self.composer.mention().is_some(), &self.cwd);
     }
 
@@ -1027,8 +1045,9 @@ impl App {
                 if panel.settled() {
                     let Some(panel) = self.panels.pop_front() else { return true };
                     if k.code == KeyCode::Esc {
+                        let plan = panel.plan.is_some();
                         panel.refuse();
-                        self.review_plan();
+                        self.outcome(if plan { Outcome::PlanRefused } else { Outcome::Closed });
                     } else {
                         let text = if text_ok { self.composer.take() } else { String::new() };
                         let outcome = panel.confirm(&text);
@@ -1058,6 +1077,10 @@ impl App {
         match outcome {
             Outcome::Open(panel) => self.panels.push_front(panel),
             Outcome::Closed => self.review_plan(),
+            Outcome::PlanRefused => {
+                self.close_steering();
+                self.review_plan();
+            }
             Outcome::Set { id, value } => self.send(ToAgent::Set { id, value }),
         }
     }
@@ -1080,6 +1103,7 @@ impl App {
 
     fn stop(&mut self) {
         self.send(ToAgent::Cancel);
+        self.stop_steering();
         self.handoff_stop();
         self.cancel_panels();
         self.park_draft();
@@ -1125,7 +1149,13 @@ impl App {
             }
         };
         // On lines of their own, so a quoted line can't hide the start of the next prompt.
-        let unsent = self.queue.iter().chain(&self.draft).chain(&self.searching).chain([&self.composer.text]);
+        let unsent = self
+            .queue
+            .iter()
+            .chain(self.steering.text())
+            .chain(&self.draft)
+            .chain(&self.searching)
+            .chain([&self.composer.text]);
         let unsent = unsent.map(String::as_str).collect::<Vec<_>>().join("\n");
         match (self.attach.pasted(image, &unsent), self.draft.as_mut().or(self.searching.as_mut())) {
             (Ok(marker), Some(draft)) => draft.push_str(&marker),
@@ -1192,12 +1222,15 @@ impl App {
         }
         match self.state {
             State::Gone => self.say("The agent has stopped"),
-            State::Idle => {
+            State::Idle if self.steering.sent.is_none() => {
                 let text = self.composer.take();
+                self.steering.unsure = false;
                 self.prompt(text);
             }
-            State::Starting | State::Working => {
+            // `steer` sends it on if the agent takes it now.
+            _ => {
                 let text = self.composer.take();
+                self.steering.unsure = false;
                 self.queue.push_back(text);
             }
         }
@@ -1532,7 +1565,10 @@ impl App {
             self.draw_completions(frame, composer);
         }
 
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(dim());
+        let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(dim());
+        if let Some(hint) = self.send_hint() {
+            block = block.title_bottom(Line::styled(hint, dim()));
+        }
         frame.render_widget(block, composer);
         for (i, row) in previews.iter().enumerate() {
             self.draw_row(frame, row, Rect::new(composer.x + 2, composer.y + 1 + i as u16, inner as u16, 1), None);

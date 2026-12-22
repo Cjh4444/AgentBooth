@@ -65,7 +65,12 @@ struct Field {
 pub enum Outcome {
     Open(Box<Panel>),
     Closed,
-    Set { id: String, value: String },
+    /// The user refused a plan, which ends the agent's turn.
+    PlanRefused,
+    Set {
+        id: String,
+        value: String,
+    },
 }
 
 impl Panel {
@@ -220,9 +225,10 @@ impl Panel {
         }
         let value = self.options.swap_remove(index).1;
         match self.kind {
-            Kind::Permission { reply, .. } => {
+            Kind::Permission { reply, reject } => {
+                let refused = self.plan.is_some() && reject.as_ref() == Some(&value);
                 reply(Some(value));
-                Outcome::Closed
+                if refused { Outcome::PlanRefused } else { Outcome::Closed }
             }
             Kind::Setting(id) => Outcome::Set { id, value },
             Kind::Question(mut q) => {

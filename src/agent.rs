@@ -1,9 +1,9 @@
 //! Runs one ACP agent and turns its traffic into events for the UI.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, Error,
+    AcpAgent, AcpAgentConfig, Agent, Client, Error, UntypedMessage,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo, Responder,
@@ -20,10 +20,19 @@ use agent_client_protocol::{
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::{attach::Found, config::AgentConfig, text::clean};
+use crate::{
+    attach::Found,
+    config::AgentConfig,
+    text::{clean, one_line},
+};
+
+/// How long the agent gets to say that it has a message sent while it works.
+const STEER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 pub enum ToAgent {
     Prompt(Vec<ContentBlock>),
+    /// The user's message for the turn that is running.
+    Steer(Vec<ContentBlock>),
     /// Goes ahead of the next prompt, as a block of its own.
     Context(String),
     Cancel,
@@ -40,6 +49,10 @@ pub type Reply<T> = Box<dyn FnOnce(Option<T>) + Send>;
 pub enum FromAgent {
     /// Whether the agent takes images. Comes before `Ready`.
     Images(bool),
+    /// Whether the agent takes messages while it works. Comes before `Ready`.
+    Steers(bool),
+    /// What became of a `Steer`. Comes once for each.
+    Steered(Steered),
     /// Something booth itself looked up for the prompt.
     Found(Found),
     Ready {
@@ -58,6 +71,34 @@ pub enum FromAgent {
     Options(Vec<SessionConfigOption>),
     Failed(String),
     Exited(Option<String>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Steered {
+    Taken,
+    /// The agent certainly didn't take it, and why if it said so.
+    Not(Option<String>),
+    /// It may or may not have it, and why.
+    Unsure(String),
+}
+
+impl Steered {
+    fn read(answer: Result<serde_json::Value, Error>) -> Self {
+        // Agents choose these words, and only a line of them is shown.
+        let short = |s: &str| one_line(&s.chars().take(200).collect::<String>());
+        match answer {
+            Ok(r) => match r["outcome"].as_str() {
+                Some("injected") => Self::Taken,
+                Some("promptRequired") => Self::Not(None),
+                other => Self::Unsure(short(&format!("it answered {}", other.unwrap_or("nothing booth knows")))),
+            },
+            // These say the request itself was no good, or its session wasn't found, so nothing was done with it.
+            Err(e) if matches!(i32::from(e.code), -32700 | -32602..=-32600 | -32002) => {
+                Self::Not(Some(short(&explain(&e))))
+            }
+            Err(e) => Self::Unsure(short(&explain(&e))),
+        }
+    }
 }
 
 fn explain(e: &Error) -> String {
@@ -147,6 +188,8 @@ async fn connect(
                 .block_task()
                 .await?;
             _ = events.send(FromAgent::Images(about.agent_capabilities.prompt_capabilities.image));
+            let steers = about.meta.as_ref().and_then(|m| m.get("steering")).is_some_and(|s| s["supported"] == true);
+            _ = events.send(FromAgent::Steers(steers));
             let tools: Vec<McpServer> = tools.into_iter().collect();
             let (session, options) = match resume {
                 Some(id) => {
@@ -179,6 +222,19 @@ async fn connect(
                                 reason
                             });
                             _ = events.send(FromAgent::Turn(result));
+                        });
+                    }
+                    ToAgent::Steer(prompt) => {
+                        let request = cx.send_request(UntypedMessage::new(
+                            "_session/steering",
+                            serde_json::json!({"sessionId": session, "prompt": prompt,
+                                "_meta": {"steering": {"idleBehavior": "promptRequired"}}}),
+                        )?);
+                        let events = events.clone();
+                        tokio::spawn(async move {
+                            let answer = tokio::time::timeout(STEER_WAIT, request.block_task()).await;
+                            let late = |_| Steered::Unsure("it didn't answer".into());
+                            _ = events.send(FromAgent::Steered(answer.map_or_else(late, Steered::read)));
                         });
                     }
                     ToAgent::Cancel => cx.send_notification(CancelNotification::new(session.clone()))?,

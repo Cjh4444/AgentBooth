@@ -1,5 +1,6 @@
 //! A scripted ACP agent for tests. It speaks raw JSON so it can misbehave.
-//! The first word of a prompt picks what it does.
+//! The first word of a prompt picks what it does. With the argument `steering`, it takes
+//! messages while it works, and their first word picks how it answers.
 
 use std::{
     io::{BufRead, Write, stdin, stdout},
@@ -63,6 +64,7 @@ fn main() {
         let reply = |r: Value| send(json!({"jsonrpc": "2.0", "id": m["id"], "result": r}));
         match m["method"].as_str() {
             Some("initialize") => reply(json!({"protocolVersion": 1,
+                "_meta": {"steering": {"supported": std::env::args().any(|a| a == "steering")}},
                 "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}})),
             Some("session/new") => {
                 server = m["params"]["mcpServers"][0].clone();
@@ -81,6 +83,39 @@ fn main() {
                 reply(json!({"configOptions": mode(m["params"]["value"].as_str().unwrap_or("default"))}));
             }
             Some("session/cancel") => end(&mut turn, "cancelled"),
+            Some("_session/steering") => {
+                let p = &m["params"];
+                assert_eq!(p["sessionId"], session());
+                assert_eq!(p["_meta"]["steering"]["idleBehavior"], "promptRequired");
+                let text = p["prompt"][0]["text"].as_str().unwrap_or("");
+                let refuse = |code: i32| {
+                    let error = json!({"code": code, "message": "no\u{1b}]0;OWNED\u{7} thanks"});
+                    send(json!({"jsonrpc": "2.0", "id": m["id"], "error": error}));
+                };
+                match text.split_whitespace().next().unwrap_or("") {
+                    // The turn ends just before the message comes, and the client hears that first or last.
+                    "early" => {
+                        end(&mut turn, "end_turn");
+                        reply(json!({"outcome": "promptRequired"}));
+                    }
+                    "late" => {
+                        reply(json!({"outcome": "promptRequired"}));
+                        end(&mut turn, "end_turn");
+                    }
+                    "refuse" => refuse(-32602),
+                    "fail" => refuse(-32603),
+                    "odd" => reply(json!({"outcome": "odd\u{1b}]0;OWNED\u{7} words"})),
+                    "ignore" => {}
+                    "die" => std::process::exit(3),
+                    _ => {
+                        reply(json!({"outcome": "injected"}));
+                        say(&format!("read: {text}, blocks: {}\n\n", p["prompt"].as_array().map_or(0, Vec::len)));
+                        if text == "finish" {
+                            end(&mut turn, "end_turn");
+                        }
+                    }
+                }
+            }
             Some("session/prompt") => {
                 turn = Some(m["id"].clone());
                 let text = m["params"]["prompt"][0]["text"].as_str().unwrap_or("");

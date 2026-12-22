@@ -68,13 +68,14 @@ impl App {
         }
         let from = self.transcript.len();
         match self.state {
-            State::Idle => {
+            // A message the agent hasn't confirmed goes first.
+            State::Idle if self.steering.sent.is_none() => {
                 // Not the user's words, so nothing in them is looked up as a file.
                 self.start_turn(ASK.into(), vec![ASK.into()]);
                 self.handoff = Some(Handoff::Asked { to: to.into(), from });
             }
             State::Gone => self.gather(to.into(), from),
-            State::Starting | State::Working => self.say("Wait for the agent to finish, or press esc first"),
+            _ => self.say("Wait for the agent to finish, or press esc first"),
         }
     }
 

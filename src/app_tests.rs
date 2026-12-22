@@ -512,6 +512,9 @@ struct Live {
 
 impl Live {
     fn start(resume: Option<&str>) -> Self {
+        Self::with(resume, &[])
+    }
+    fn with(resume: Option<&str>, args: &[&str]) -> Self {
         let mut rig = Rig::new(60, 40);
         let (commands, rx) = unbounded_channel();
         let (tx, events) = unbounded_channel();
@@ -520,7 +523,8 @@ impl Live {
         // Cargo puts examples next to the folder holding the test binary.
         let exe = std::env::current_exe().unwrap();
         let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
-        let config = crate::config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: None };
+        let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
+        let config = crate::config::AgentConfig { command, mode: None };
         let agent = tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, rx, tx));
         Self { rig, events, agent }
     }
@@ -1985,4 +1989,317 @@ async fn exactly_the_configured_program_runs_and_dies_with_its_agent() {
         assert!(start.elapsed() < Duration::from_secs(3), "it still runs");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A rig whose agent takes messages while it works, and is working.
+fn steering(first: &str) -> Rig {
+    let mut r = Rig::new(100, 30);
+    r.app.agent_event(FromAgent::Steers(true));
+    r.run(first);
+    assert_eq!(r.prompted(), first);
+    r
+}
+
+impl Rig {
+    /// The text of the message just sent into the running turn.
+    fn steered(&mut self) -> String {
+        let Ok(ToAgent::Steer(blocks)) = self.sent.try_recv() else { panic!("nothing sent into the turn") };
+        serde_json::to_value(blocks).unwrap()[0]["text"].as_str().unwrap().to_owned()
+    }
+    fn answer(&mut self, answer: Steered) {
+        self.app.agent_event(FromAgent::Steered(answer));
+    }
+    fn end(&mut self, reason: StopReason) {
+        self.app.agent_event(FromAgent::Turn(Ok(reason)));
+    }
+    fn quiet(&mut self) {
+        assert!(self.sent.try_recv().is_err(), "something was sent");
+    }
+    /// How often the user is shown to have said something.
+    fn shown(&self, text: &str) -> usize {
+        self.app.transcript.items().filter(|i| matches!(i, Item::User(t) if t == text)).count()
+    }
+}
+
+#[test]
+fn messages_reach_a_working_agent_in_order_and_commands_wait() {
+    let mut r = steering("work");
+    r.say("so far");
+    assert!(r.draw().join("\n").contains("enter sends it now"));
+    r.image("AAAA");
+    r.run("one");
+    let Ok(ToAgent::Steer(blocks)) = r.sent.try_recv() else { panic!("not sent") };
+    let blocks = serde_json::to_value(blocks).unwrap();
+    assert_eq!((&blocks[0]["text"], &blocks[1]["data"]), (&json!("[image 1]one"), &json!("AAAA")));
+    let screen = r.draw();
+    assert!(find(&screen, "so far").1 < find(&screen, "[image 1]one").1);
+    r.run("two");
+    r.run("three");
+    r.quiet();
+    assert!(r.draw().join("\n").contains("enter queues it"), "an unanswered one goes first");
+    r.answer(Steered::Taken);
+    assert_eq!(r.steered(), "two");
+    r.quiet();
+    r.answer(Steered::Taken);
+    assert_eq!(r.steered(), "three");
+    r.answer(Steered::Taken);
+
+    r.kind("/compact");
+    assert!(r.draw().join("\n").contains("enter queues it"));
+    r.press(KeyCode::Enter);
+    r.run("after it");
+    r.quiet();
+    r.end(StopReason::EndTurn);
+    assert_eq!(r.prompted(), "/compact");
+    // That turn runs now, so what waited behind the command goes into it.
+    assert_eq!(r.steered(), "after it");
+}
+
+#[test]
+fn a_message_that_came_too_late_becomes_one_prompt_ahead_of_the_rest() {
+    for turn_first in [true, false] {
+        let mut r = steering("work");
+        r.run("one");
+        r.run("two");
+        assert_eq!(r.steered(), "one");
+        if turn_first {
+            r.end(StopReason::EndTurn);
+            r.quiet();
+            r.run("three");
+            r.quiet();
+            r.answer(Steered::Not(None));
+        } else {
+            r.answer(Steered::Not(None));
+            r.quiet();
+            r.run("three");
+            r.quiet();
+            r.end(StopReason::EndTurn);
+        }
+        assert_eq!(r.prompted(), "one");
+        assert_eq!(r.shown("one"), 1);
+        assert_eq!(r.steered(), "two");
+        r.answer(Steered::Taken);
+        assert_eq!(r.steered(), "three");
+        r.answer(Steered::Taken);
+        r.end(StopReason::EndTurn);
+        r.quiet();
+    }
+}
+
+#[test]
+fn a_message_that_may_be_lost_is_never_sent_twice_or_forgotten() {
+    let mut r = steering("work");
+    r.run("one");
+    r.run("two");
+    assert_eq!(r.steered(), "one");
+    r.kind("half");
+    r.answer(Steered::Unsure("it didn't answer".into()));
+    r.quiet();
+    assert!(r.draw().join("\n").contains("may or may not have your message \"one\""));
+    assert_eq!((r.app.composer.text.as_str(), r.shown("one")), ("half", 1));
+    r.app.composer.set(String::new());
+    r.end(StopReason::EndTurn);
+    assert_eq!(r.prompted(), "two");
+    r.end(StopReason::EndTurn);
+    r.quiet();
+    assert!(r.app.unfinished().unwrap().contains("may not have got"));
+    r.press(KeyCode::Up);
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.composer.text, "one");
+    r.press(KeyCode::Enter);
+    assert_eq!(r.prompted(), "one");
+    r.end(StopReason::EndTurn);
+    assert_eq!(r.app.unfinished(), None);
+
+    // One without an answer counts even when the agent looks idle, and when it's gone.
+    r.run("work");
+    r.prompted();
+    r.run("three");
+    r.end(StopReason::EndTurn);
+    assert!(r.app.unfinished().unwrap().contains("may not have got"));
+    r.app.agent_event(FromAgent::Exited(None));
+    assert!(r.app.unfinished().unwrap().contains("may not have got"));
+    r.answer(Steered::Not(None));
+    assert_eq!(r.app.composer.text, "", "an answer after that changes nothing");
+}
+
+#[test]
+fn stopping_gives_back_only_what_the_agent_does_not_have() {
+    for (answer, left) in [(Steered::Taken, "two\ndraft"), (Steered::Not(None), "one\ntwo\ndraft")] {
+        let mut r = steering("work");
+        r.run("zero");
+        r.steered();
+        r.answer(Steered::Taken);
+        r.run("one");
+        assert_eq!(r.steered(), "one");
+        r.run("two");
+        r.kind("draft");
+        r.press(KeyCode::Esc);
+        assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
+        assert_eq!(r.app.composer.text, "two\ndraft");
+        r.answer(answer);
+        assert_eq!(r.app.composer.text, left);
+        r.app.composer.set(String::new());
+        // The agent would drop it with the turn that is stopping.
+        r.run("next");
+        r.quiet();
+        r.end(StopReason::Cancelled);
+        assert_eq!(r.prompted(), "next");
+        r.quiet();
+    }
+}
+
+#[test]
+fn nothing_goes_to_an_agent_that_waits_for_an_answer_or_ends_with_a_refused_plan() {
+    let mut r = steering("work");
+    r.run("one");
+    r.run("two");
+    assert_eq!(r.steered(), "one");
+    let answer = r.ask("rm -rf build");
+    r.answer(Steered::Taken);
+    r.quiet();
+    assert!(answer.try_recv().is_err());
+    std::thread::sleep(Duration::from_millis(550));
+    r.press(KeyCode::Char('2'));
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("n"));
+    assert_eq!(r.steered(), "two");
+    r.answer(Steered::Taken);
+
+    let refuse: [fn(&mut Rig); 3] =
+        [|r| r.press(KeyCode::Esc), |r| r.press(KeyCode::Char('3')), |r| r.click("3. Keep planning")];
+    for refuse in refuse {
+        r.run("before");
+        r.steered();
+        r.run("comment");
+        let answer = r.ask_plan("# Plan");
+        r.answer(Steered::Taken);
+        // The plan opens over the approval, and both ignore keys at first.
+        std::thread::sleep(Duration::from_millis(550));
+        r.press(KeyCode::Esc);
+        std::thread::sleep(Duration::from_millis(550));
+        refuse(&mut r);
+        assert_eq!(answer.try_recv().unwrap().as_deref(), Some("keep"));
+        r.quiet();
+        r.end(StopReason::Cancelled);
+        assert_eq!(r.prompted(), "comment");
+    }
+    let answer = r.ask_plan("# Plan");
+    std::thread::sleep(Duration::from_millis(550));
+    r.kind("cwhy");
+    r.press(KeyCode::Enter);
+    r.kind("s");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("keep"));
+    r.quiet();
+    r.end(StopReason::Cancelled);
+    assert!(r.prompted().contains("why"));
+}
+
+#[test]
+fn prompts_wait_for_an_agent_that_starts_or_takes_none_while_it_works() {
+    let mut r = Rig::new(100, 30);
+    r.app.state = State::Starting;
+    r.app.agent_event(FromAgent::Steers(true));
+    r.run("one");
+    r.quiet();
+    assert!(r.draw().join("\n").contains("enter queues it"));
+    r.app.agent_event(FromAgent::Ready { session: "s1".into(), options: Vec::new() });
+    assert_eq!(r.prompted(), "one");
+
+    r.app.agent_event(FromAgent::Steers(false));
+    r.run("two");
+    r.quiet();
+    assert!(r.draw().join("\n").contains("enter queues it"));
+    r.end(StopReason::EndTurn);
+    assert_eq!(r.prompted(), "two");
+}
+
+#[test]
+fn mail_and_handoffs_never_go_into_a_running_turn() {
+    let (_room, mut a, mut b) = pair();
+    b.app.agent_event(FromAgent::Steers(true));
+    b.run("work");
+    b.prompted();
+    b.run("one");
+    b.steered();
+    a.app.bus.as_mut().unwrap().send("gemini", "task", "SECRET PLAN", None).unwrap();
+    b.app.tick();
+    b.quiet();
+    b.end(StopReason::EndTurn);
+    b.app.tick();
+    b.quiet();
+    b.run(":handoff claude");
+    b.quiet();
+    assert!(b.app.handoff.is_none(), "the user's message goes first");
+    b.answer(Steered::Taken);
+    b.app.tick();
+    let wake = b.prompted();
+    assert!(wake.contains("from claude") && !wake.contains("SECRET"), "{wake}");
+    // The user can still join that turn.
+    b.run("two");
+    assert_eq!(b.steered(), "two");
+    b.answer(Steered::Taken);
+    b.end(StopReason::EndTurn);
+
+    b.run(":handoff claude");
+    b.prompted();
+    b.run("three");
+    b.quiet();
+    b.say("the summary");
+    b.end(StopReason::EndTurn);
+    assert_eq!(b.prompted(), "three");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_agent_gets_messages_while_it_works() {
+    let mut l = Live::with(None, &["steering"]);
+    l.see("Auto").await;
+    l.prompt("hang");
+    l.see("working on it").await;
+    l.rig.app.agent_event(FromAgent::Found(Found::Image(Ok(("AAAA".into(), None)))));
+    l.prompt("look");
+    l.see("read: [image 1]look, blocks: 2").await;
+    for how in ["early", "late"] {
+        l.prompt(&format!("{how} news"));
+        // The scripted answer to an ordinary prompt.
+        l.see("[ Copy ]").await;
+        l.see("ready").await;
+        assert_eq!(l.rig.shown(&format!("{how} news")), 1);
+        l.rig.app.transcript = Transcript::default();
+        l.prompt("hang");
+        l.see("working on it").await;
+    }
+    l.prompt("refuse this");
+    let screen = l.see("no thanks").await;
+    assert!(screen.contains("1 queued: refuse this") && !screen.contains("OWNED"), "{screen}");
+    l.rig.press(KeyCode::Esc);
+    l.see("Stopped.").await;
+    assert_eq!(l.rig.app.composer.text, "refuse this");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_agent_that_may_have_missed_a_message_is_not_sent_it_again() {
+    // How "die" is explained depends on whether the request or the agent is seen to end first.
+    for (how, why) in [("fail", "no thanks"), ("odd", "odd words"), ("ignore", "didn't answer"), ("die", "")] {
+        let mut l = Live::with(None, &["steering"]);
+        l.rig.screen = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        l.see("Auto").await;
+        l.prompt("hang");
+        l.see("working on it").await;
+        l.prompt(how);
+        let screen = l.see(&format!("may or may not have your message \"{how}\"")).await;
+        assert!(screen.contains(why) && !screen.contains("OWNED") && !screen.contains('\u{1b}'), "{screen}");
+        assert!(l.rig.app.queue.is_empty() && l.rig.app.steering.unsure, "{how}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_agent_without_steering_gets_the_message_after_its_turn() {
+    let mut l = Live::start(None);
+    l.see("Auto").await;
+    l.prompt("hang");
+    l.see("working on it").await;
+    l.prompt("blocks later");
+    l.see("1 queued: blocks later").await;
+    l.rig.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    l.see("got text: blocks later").await;
 }

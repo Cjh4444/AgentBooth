@@ -70,6 +70,17 @@ impl Transcript {
         self.entries.push(Entry { item, open: false, rows: None });
     }
 
+    /// Put something else in the place of a message that wasn't sent after all, and of its images.
+    pub fn replace(&mut self, index: usize, item: Item) {
+        if let Some(Entry { item: Item::Images(images), rows, .. }) = self.entries.get_mut(index + 1) {
+            images.clear();
+            *rows = None;
+        }
+        if let Some(e) = self.entries.get_mut(index) {
+            (e.item, e.rows) = (item, None);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
