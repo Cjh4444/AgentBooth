@@ -67,6 +67,14 @@ fn main() {
                         "options": [{"optionId": "yes", "name": "Yes", "kind": "allow_once"},
                             {"optionId": "no", "name": "No", "kind": "reject_once"}]}}))
                     }
+                    "plan" => {
+                        send(json!({"jsonrpc": "2.0", "id": "perm", "method": "session/request_permission", "params": {
+                        "sessionId": "mock-1",
+                        "toolCall": {"toolCallId": "t2", "title": "Approve Plan", "kind": "switch_mode",
+                            "rawInput": {"plan": "# Plan\n1. first step"}},
+                        "options": [{"optionId": "go", "name": "Yes", "kind": "allow_once"},
+                            {"optionId": "keep", "name": "Keep planning", "kind": "reject_once"}]}}))
+                    }
                     "hostile" => {
                         say(
                             "\u{1b}]0;OWNED\u{7}\u{1b}[2J\u{1b}[31mstill here\u{1b}]52;c;b3duZWQ=\u{7}\n\n```sh\necho \u{1b}[8mhidden\n```\n",

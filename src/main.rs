@@ -3,17 +3,23 @@ mod app;
 mod composer;
 mod config;
 mod panel;
+mod review;
 mod text;
 mod transcript;
 
-use std::{io::stdout, time::Duration};
+use std::{
+    io::{Write, stdout},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use ratatui::crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
     },
     execute,
     terminal::{SetTitle, supports_keyboard_enhancement},
@@ -45,16 +51,46 @@ fn main() -> Result<()> {
         restore(enhanced);
         hook(info);
     }));
-    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-    if enhanced {
-        execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
-    }
-    let result = runtime.block_on(run(&mut terminal, cli, config, cwd));
+    capture(enhanced)?;
+    let result = runtime.block_on(run(&mut terminal, enhanced, cli, config, cwd));
     restore(enhanced);
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
     if let Some(command) = result? {
         println!("To pick up again: {command}");
+    }
+    Ok(())
+}
+
+/// Let the user change `text` in their editor. Returns what they saved.
+fn edit(text: &str) -> Result<String> {
+    let chosen = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()));
+    let installed = |name: &str| {
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(name).is_file()))
+    };
+    let editor = chosen.unwrap_or_else(|| if installed("zed") { "zed" } else { "vi" }.into());
+    let mut words = editor.split_whitespace();
+    let program = words.next().context("no editor is set")?;
+    let mut args: Vec<&str> = words.collect();
+    // These return at once unless told to wait for the file to be closed.
+    let name = program.rsplit('/').next().unwrap_or(program);
+    if ["zed", "code", "cursor", "subl"].contains(&name) && !args.iter().any(|a| ["--wait", "-w"].contains(a)) {
+        args.push("--wait");
+    }
+    // A folder only this user can open, removed when dropped.
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("plan.md");
+    std::fs::File::create_new(&path)?.write_all(text.as_bytes())?;
+    println!("Editing in {name}. Save and close the file to come back.");
+    let status = Command::new(program).args(args).arg(&path).status().with_context(|| format!("can't start {name}"))?;
+    anyhow::ensure!(status.success(), "{name} reported a problem, so nothing was changed");
+    std::fs::read_to_string(&path).context("can't read the edited file")
+}
+
+fn capture(enhanced: bool) -> Result<()> {
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    if enhanced {
+        execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
     }
     Ok(())
 }
@@ -68,6 +104,7 @@ fn restore(enhanced: bool) {
 
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
+    enhanced: bool,
     cli: Cli,
     config: config::AgentConfig,
     cwd: std::path::PathBuf,
@@ -76,10 +113,28 @@ async fn run(
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let (input_tx, mut input) = mpsc::unbounded_channel();
     // Reading the terminal blocks, so it gets a thread. It ends with the process.
+    // Holding the gate keeps it off the keyboard while an editor runs.
+    let gate = Arc::new(Mutex::new(()));
+    let reader = gate.clone();
     std::thread::spawn(move || {
-        while let Ok(event) = ratatui::crossterm::event::read() {
-            if input_tx.send(event).is_err() {
-                break;
+        loop {
+            let event = {
+                let Ok(_gate) = reader.lock() else { break };
+                match poll(Duration::from_millis(20)) {
+                    Ok(true) => read(),
+                    Ok(false) => Err(std::io::ErrorKind::WouldBlock.into()),
+                    Err(_) => break,
+                }
+            };
+            match event {
+                Ok(event) => {
+                    if input_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                // Let a waiting editor take the gate.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => break,
             }
         }
     });
@@ -91,6 +146,15 @@ async fn run(
         if wanted != title {
             execute!(stdout(), SetTitle(&wanted))?;
             title = wanted;
+        }
+        if let Some(text) = app.edit.take() {
+            let _gate = gate.lock();
+            restore(enhanced);
+            ratatui::restore();
+            let result = tokio::task::block_in_place(|| edit(&text)).map_err(|e| e.to_string());
+            *terminal = ratatui::init();
+            capture(enhanced)?;
+            app.edited(result);
         }
         terminal.draw(|frame| app.draw(frame))?;
         tokio::select! {

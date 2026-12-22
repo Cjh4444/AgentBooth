@@ -146,6 +146,86 @@ fn a_long_command_never_pushes_the_options_away() {
     assert!(screen.contains("lines below") && screen.contains("1. Yes") && screen.contains("2. No"), "{screen}");
 }
 
+impl Rig {
+    fn ask_plan(&mut self, plan: &str) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r: RequestPermissionRequest = serde_json::from_value(json!({"sessionId": "s1",
+            "toolCall": {"toolCallId": "p", "title": "Approve Plan", "kind": "switch_mode", "rawInput": {"plan": plan}},
+            "options": [{"optionId": "auto", "name": "Yes, auto", "kind": "allow_always"},
+                {"optionId": "ask", "name": "Yes, ask", "kind": "allow_once"},
+                {"optionId": "keep", "name": "Keep planning", "kind": "reject_once"}]}))
+        .unwrap();
+        self.app.agent_event(FromAgent::Permission(Box::new(r), Box::new(move |o| tx.send(o).unwrap())));
+        rx
+    }
+    fn working(&mut self) {
+        self.kind("plan it");
+        self.press(KeyCode::Enter);
+        assert!(matches!(self.sent.try_recv(), Ok(ToAgent::Prompt(_))));
+    }
+}
+
+#[test]
+fn a_plan_opens_for_comments_which_refuse_it_and_follow_as_one_prompt() {
+    let mut r = Rig::new(80, 24);
+    r.working();
+    let answer = r.ask_plan("# Plan\n1. delete everything\n2. rest");
+    r.click("delete everything");
+    r.click("c comment");
+    r.kind("only the cache");
+    r.press(KeyCode::Enter);
+    assert!(r.draw().join("\n").contains("└ only the cache"));
+    assert!(answer.try_recv().is_err());
+    r.click("s send");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("keep"));
+    assert!(r.sent.try_recv().is_err(), "waits for the refused turn to end");
+    r.app.agent_event(FromAgent::Turn(Ok(StopReason::Cancelled)));
+    let Ok(ToAgent::Prompt(text)) = r.sent.try_recv() else { panic!("nothing sent") };
+    assert!(text.contains("> 1. delete everything\n\nonly the cache"), "{text}");
+}
+
+#[test]
+fn approving_a_plan_still_asks_which_mode_comes_next() {
+    let mut r = Rig::new(30, 24);
+    r.working();
+    let answer = r.ask_plan("# Plan");
+    let screen = r.draw().join("\n");
+    for (key, label) in r.app.review.as_ref().unwrap().actions() {
+        assert!(screen.contains(&format!("{key} {label}")), "{label} is missing in\n{screen}");
+    }
+    r.click("a approve");
+    assert!(answer.try_recv().is_err());
+    r.click("2. Yes, ask");
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("ask"));
+}
+
+#[test]
+fn closed_comments_survive_until_the_plan_is_reopened() {
+    let mut r = Rig::new(80, 24);
+    let _answer = r.ask_plan("# Plan");
+    std::thread::sleep(Duration::from_millis(550));
+    r.kind("chm");
+    r.press(KeyCode::Enter);
+    r.press(KeyCode::Esc);
+    assert!(r.draw().join("").contains("Allow? Approve Plan"));
+    r.kind("r");
+    assert!(r.draw().join("").contains("└ hm"));
+}
+
+#[test]
+fn an_agent_cannot_point_review_at_files_outside_its_plan_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let plans = root.path().join("plans");
+    std::fs::create_dir(&plans).unwrap();
+    std::fs::write(root.path().join("secret"), "s").unwrap();
+    std::fs::write(plans.join("plan.md"), "ok\u{1b}[2J").unwrap();
+    std::os::unix::fs::symlink(root.path().join("secret"), plans.join("link.md")).unwrap();
+    assert_eq!(read_inside(&plans, &plans.join("plan.md")).unwrap(), "ok");
+    for bad in [plans.join("../secret"), plans.join("link.md"), root.path().join("secret")] {
+        assert!(read_inside(&plans, &bad).is_err(), "{}", bad.display());
+    }
+}
+
 #[test]
 fn prompts_queue_while_working_and_return_on_stop() {
     let mut r = Rig::new(80, 24);
@@ -181,6 +261,16 @@ fn every_size_draws() {
         r.say("# Hi\n\n> - quote\n>   ```\n>   code\n>   ```\n\n| a | b |\n|---|---|\n| 1 | 2 |");
         let _answer = r.ask("x\ny\nz");
         r.kind("wide 漢字 text");
+        r.draw();
+        let _plan = r.ask_plan("# Plan\n\n```\nx\n```");
+        r.app.open_review(Origin::Other, "x".into(), "# 漢字 long line here\n\ny".into());
+        r.app.input(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        r.kind("cx");
         r.draw();
     }
 }

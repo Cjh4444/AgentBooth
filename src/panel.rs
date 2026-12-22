@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
-    ElicitationContentValue as Value, PermissionOptionKind, RequestPermissionRequest,
+    ElicitationContentValue as Value, PermissionOptionKind, RequestPermissionRequest, ToolKind,
 };
 use ratatui::style::Style;
 use serde_json::Value as Json;
@@ -28,6 +28,8 @@ pub struct Panel {
     body: Body,
     kind: Kind,
     ready: Instant,
+    /// A plan waiting for approval.
+    pub plan: Option<String>,
 }
 
 enum Body {
@@ -79,14 +81,18 @@ impl Panel {
             body,
             kind,
             ready: Instant::now(),
+            plan: None,
         }
     }
 
     pub fn permission(r: RequestPermissionRequest, reply: Reply<String>) -> Self {
         let fields = r.tool_call.fields;
         let (text, diffs) = tool_body(&fields.content.unwrap_or_default());
-        let (mut command, mut extra) = (None, None);
+        let (mut command, mut extra, mut plan) = (None, None, None);
         if let Some(Json::Object(mut raw)) = fields.raw_input {
+            if fields.kind == Some(ToolKind::SwitchMode) {
+                plan = raw.get("plan").and_then(Json::as_str).map(clean);
+            }
             if let Some(Json::String(c)) = raw.get("command") {
                 command = Some(clean(c));
                 raw.remove("command");
@@ -104,7 +110,9 @@ impl Panel {
         let body = Body::Tool { command, text: text.join("\n\n"), diffs };
         let mut panel = Self::new(title, body, options, Kind::Permission { reply, reject });
         panel.ready += SETTLE;
-        panel.hint = "number or click to answer · esc to refuse".into();
+        let review = if plan.is_some() { "r to comment on it · " } else { "" };
+        panel.hint = format!("{review}number or click to answer · esc to refuse");
+        panel.plan = plan;
         panel
     }
 

@@ -9,13 +9,14 @@ S="tmux -S $dir/sock"
 trap '$S kill-server 2>/dev/null || true; rm -rf "$dir"' EXIT
 mkdir -p "$dir/bin" "$dir/home/.config/acpx"
 printf '#!/bin/sh\ncat > "%s/clip"\n' "$dir" > "$dir/bin/pbcopy"
-chmod +x "$dir/bin/pbcopy"
+printf '#!/bin/sh\necho "2. added in the editor" >> "$1"\n' > "$dir/bin/editor"
+chmod +x "$dir/bin/pbcopy" "$dir/bin/editor"
 printf '[agents.mock]\ncommand = ["%s/target/debug/examples/mock_agent"]\nmode = "auto"\n' "$root" > "$dir/home/.config/acpx/config.toml"
 
 start() {
     $S kill-server 2>/dev/null || true
     # The new tmux server passes this environment on, so PATH needs no quoting.
-    HOME="$dir/home" PATH="$dir/bin:$PATH" $S -f /dev/null new-session -d -x 44 -y 30 \
+    HOME="$dir/home" PATH="$dir/bin:$PATH" VISUAL="$dir/bin/editor" $S -f /dev/null new-session -d -x 44 -y 30 \
         "'$root/target/debug/acpx' mock $*; sleep 30"
 }
 see() {
@@ -48,6 +49,17 @@ see "rm -rf ./build"
 sleep 0.6
 $S send-keys 2
 see '"optionId":"no"'
+
+type_in plan
+see "Review your plan"
+sleep 0.6
+$S send-keys e
+see "added in the editor"
+$S send-keys c
+type_in "too short"
+see "└ too short"
+$S send-keys s
+see "Please update the plan"
 
 type_in hang
 see "working on it"

@@ -1,6 +1,9 @@
 //! The prompt editor.
 
-use ratatui::style::Style;
+use ratatui::{
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    style::Style,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -30,6 +33,41 @@ impl Composer {
             self.history.push(text.clone());
         }
         text
+    }
+
+    /// Handle an editing key. True if it typed a character.
+    pub fn key(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Enter => self.insert("\n"),
+            KeyCode::Char('j') if ctrl => self.insert("\n"),
+            KeyCode::Backspace if alt || ctrl => self.delete(Composer::word_left),
+            KeyCode::Backspace => self.delete(Composer::left),
+            KeyCode::Delete => self.delete(Composer::right),
+            KeyCode::Char('w') if ctrl => self.delete(Composer::word_left),
+            KeyCode::Char('u') if ctrl => self.delete(Composer::home),
+            KeyCode::Char('k') if ctrl => self.delete(Composer::end),
+            KeyCode::Char('d') if ctrl => self.delete(Composer::right),
+            KeyCode::Char('a') if ctrl => self.home(),
+            KeyCode::Char('e') if ctrl => self.end(),
+            KeyCode::Left if alt || ctrl => self.word_left(),
+            KeyCode::Right if alt || ctrl => self.word_right(),
+            KeyCode::Char('b') if alt => self.word_left(),
+            KeyCode::Char('f') if alt => self.word_right(),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            KeyCode::Up => self.up(),
+            KeyCode::Down => self.down(),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.insert(c.encode_utf8(&mut [0; 4]));
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     pub fn insert(&mut self, s: &str) {

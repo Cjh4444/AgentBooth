@@ -1,6 +1,12 @@
 //! Application state, input handling and drawing.
 
-use std::{collections::VecDeque, io, path::PathBuf, process::Command, time::Instant};
+use std::{
+    collections::VecDeque,
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
 
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions, SessionUpdate,
@@ -21,7 +27,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     agent::{FromAgent, ToAgent},
     composer::Composer,
+    config,
     panel::{Outcome, Panel},
+    review::{Origin, Review, Verdict},
     text::{Action, Row, clean, dim, one_line, plain},
     transcript::{Item, Point, Transcript},
 };
@@ -39,6 +47,7 @@ enum Target {
     Row(Action),
     Option(usize),
     Completion(usize),
+    Review(char),
     Bottom,
 }
 
@@ -69,6 +78,12 @@ pub struct App {
     composer: Composer,
     panels: VecDeque<Box<Panel>>,
     queue: VecDeque<String>,
+    review: Option<Review>,
+    reviewing: bool,
+    /// Plan file the agent asked for feedback on during this turn.
+    plan_file: Option<PathBuf>,
+    /// Text for the main loop to open in an editor.
+    pub edit: Option<String>,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
     completion: usize,
@@ -86,6 +101,8 @@ pub struct App {
     view: Rect,
     rows: usize,
     targets: Vec<(Rect, Target)>,
+    /// The source line drawn on each row of the review.
+    review_lines: Vec<Option<usize>>,
 }
 
 pub fn pbcopy(text: &str) -> io::Result<()> {
@@ -117,6 +134,10 @@ impl App {
             composer: Composer::default(),
             panels: VecDeque::new(),
             queue: VecDeque::new(),
+            review: None,
+            reviewing: false,
+            plan_file: None,
+            edit: None,
             options: Vec::new(),
             slash: Vec::new(),
             completion: 0,
@@ -132,6 +153,7 @@ impl App {
             view: Rect::default(),
             rows: 0,
             targets: Vec::new(),
+            review_lines: Vec::new(),
         };
         app.read_branch();
         app
@@ -153,6 +175,7 @@ impl App {
 
     pub fn needs_you(&self) -> bool {
         self.panels.front().is_some_and(|p| !p.is_setting())
+            || (self.reviewing && self.review.as_ref().is_some_and(|r| r.origin == Origin::File))
     }
 
     // ---- From the agent ----
@@ -169,6 +192,9 @@ impl App {
             FromAgent::Update(update) => self.update(*update),
             FromAgent::Permission(request, reply) => {
                 self.panels.push_back(Box::new(Panel::permission(*request, reply)));
+                if self.panels.len() == 1 {
+                    self.review_plan();
+                }
             }
             FromAgent::Question { message, schema, reply } => {
                 self.panels.extend(Panel::question(message, &schema, reply).map(Box::new));
@@ -187,6 +213,7 @@ impl App {
                     Ok(_) => {}
                     Err(e) => self.transcript.push(Item::Error(e)),
                 }
+                self.review_plan_file();
                 self.send_next();
             }
             FromAgent::Options(options) => self.options = options,
@@ -202,6 +229,18 @@ impl App {
     }
 
     fn update(&mut self, update: SessionUpdate) {
+        if self.state == State::Working {
+            let raw = match &update {
+                SessionUpdate::ToolCall(c) => c.raw_input.as_ref(),
+                SessionUpdate::ToolCallUpdate(u) => u.fields.raw_input.as_ref(),
+                _ => None,
+            };
+            // How agy marks a plan it wants reviewed.
+            if let Some(raw) = raw.filter(|r| r["ArtifactMetadata"]["RequestFeedback"] == true) {
+                self.plan_file =
+                    raw["Path"].as_str().or(raw["TargetFile"].as_str()).map(PathBuf::from).or(self.plan_file.take());
+            }
+        }
         match update {
             SessionUpdate::AvailableCommandsUpdate(u) => {
                 self.slash = u
@@ -224,6 +263,102 @@ impl App {
             }
             SessionUpdate::UsageUpdate(u) => self.usage = Some((u.used, u.size)),
             other => self.transcript.apply(other, self.state == State::Starting),
+        }
+    }
+
+    /// Open the plan the front panel asks about, keeping any comments already made on it.
+    fn review_plan(&mut self) {
+        if let Some(plan) = self.panels.front().and_then(|p| p.plan.clone()) {
+            self.open_review(Origin::Approval, "your plan".into(), plan);
+        }
+    }
+
+    fn review_plan_file(&mut self) {
+        let (Some(path), Some(session)) = (self.plan_file.take(), &self.session) else { return };
+        let text =
+            config::home().and_then(|h| read_inside(&h.join(".gemini/antigravity-cli/brain").join(session), &path));
+        match text {
+            Ok(text) => self.open_review(Origin::File, "your plan".into(), text),
+            Err(e) => self.transcript.push(Item::Notice(format!("Couldn't open the plan for review: {e}"))),
+        }
+    }
+
+    fn open_review(&mut self, origin: Origin, name: String, source: String) {
+        if !self.review.as_ref().is_some_and(|r| r.origin == origin && r.is_about(&source)) {
+            self.review = Some(Review::new(origin, name, source));
+        }
+        self.reviewing = true;
+        self.selection = None;
+    }
+
+    /// `:review`, for a file, unfinished comments or the newest message.
+    fn review_command(&mut self, path: &str) {
+        if !path.is_empty() {
+            let path = match (path.strip_prefix("~/"), config::home()) {
+                (Some(rest), Ok(home)) => home.join(rest),
+                _ => self.cwd.join(path),
+            };
+            match read_text(&path) {
+                Ok(text) => self.open_review(Origin::Other, path.display().to_string(), text),
+                Err(e) => self.say(&format!("Couldn't open that file: {e}")),
+            }
+        } else if self.review.as_ref().is_some_and(Review::unsent) {
+            self.reviewing = true;
+        } else if let Some(text) = self.transcript.last_message() {
+            self.open_review(Origin::Other, "your last message".into(), text);
+        } else {
+            self.say("Nothing to review yet");
+        }
+    }
+
+    fn verdict(&mut self, verdict: Verdict) {
+        let approval = self.review.as_ref().is_some_and(|r| r.origin == Origin::Approval);
+        let waiting = self.panels.front().is_some_and(|p| p.plan.is_some());
+        match verdict {
+            Verdict::Open => {}
+            Verdict::Close => self.reviewing = false,
+            Verdict::Say(text) => self.say(&text),
+            Verdict::Edit(text) => self.edit = Some(text),
+            Verdict::Send(_) | Verdict::Approve if self.state == State::Gone => self.say("The agent has stopped"),
+            Verdict::Send(text) => {
+                if approval
+                    && waiting
+                    && let Some(panel) = self.panels.pop_front()
+                {
+                    panel.refuse();
+                }
+                self.close_review();
+                if self.state == State::Idle {
+                    self.prompt(text);
+                } else {
+                    // The refused turn ends first; then these go ahead of other queued prompts.
+                    self.queue.push_front(text);
+                }
+            }
+            // How to approve (which mode comes next) is the panel's question.
+            Verdict::Approve if approval => {
+                self.reviewing = false;
+                if !waiting {
+                    self.say("The agent is no longer waiting on this plan");
+                }
+            }
+            Verdict::Approve => {
+                self.close_review();
+                self.prompt("I approve the plan. Go ahead.".into());
+            }
+        }
+    }
+
+    fn close_review(&mut self) {
+        self.review = None;
+        self.reviewing = false;
+    }
+
+    pub fn edited(&mut self, result: Result<String, String>) {
+        match (result, &mut self.review) {
+            (Ok(text), Some(review)) => review.edited(&text),
+            (Err(e), _) => self.say(&format!("Couldn't edit: {e}")),
+            _ => {}
         }
     }
 
@@ -275,12 +410,29 @@ impl App {
     // ---- From the user ----
 
     pub fn input(&mut self, event: Event) {
+        if self.reviewing
+            && let Some(review) = &mut self.review
+        {
+            let verdict = match event {
+                Event::Key(k) if k.kind == KeyEventKind::Release => Verdict::Open,
+                Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') => {
+                    Verdict::Close
+                }
+                Event::Key(k) => review.key(k),
+                Event::Paste(t) => {
+                    review.paste(&clean_paste(&t));
+                    Verdict::Open
+                }
+                Event::Mouse(m) => return self.review_mouse(m),
+                _ => Verdict::Open,
+            };
+            return self.verdict(verdict);
+        }
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
             Event::Mouse(m) => self.mouse(m),
             Event::Paste(t) if self.panels.front().is_none_or(|p| p.takes_text()) => {
-                // Terminals may send pasted line ends as carriage returns.
-                self.composer.insert(&clean(&t.replace("\r\n", "\n").replace('\r', "\n")));
+                self.composer.insert(&clean_paste(&t));
             }
             _ => {}
         }
@@ -318,9 +470,7 @@ impl App {
                 self.composer.set(format!("{} ", completions[self.completion.min(completions.len() - 1)].0));
             }
             KeyCode::BackTab => self.next_mode(),
-            KeyCode::Enter if shift || alt => self.composer.insert("\n"),
-            KeyCode::Char('j') if ctrl => self.composer.insert("\n"),
-            KeyCode::Enter => {
+            KeyCode::Enter if !shift && !alt => {
                 if let Some((name, _)) = completions.get(self.completion) {
                     self.composer.set(name.clone());
                 }
@@ -328,31 +478,12 @@ impl App {
             }
             KeyCode::Esc if self.state == State::Working => self.stop(),
             KeyCode::Esc => self.selection = None,
-            KeyCode::Backspace if alt || ctrl => self.composer.delete(Composer::word_left),
-            KeyCode::Backspace => self.composer.delete(Composer::left),
-            KeyCode::Delete => self.composer.delete(Composer::right),
-            KeyCode::Char('w') if ctrl => self.composer.delete(Composer::word_left),
-            KeyCode::Char('u') if ctrl => self.composer.delete(Composer::home),
-            KeyCode::Char('k') if ctrl => self.composer.delete(Composer::end),
             KeyCode::Char('d') if ctrl && self.composer.text.is_empty() => self.quit = true,
-            KeyCode::Char('d') if ctrl => self.composer.delete(Composer::right),
-            KeyCode::Char('a') if ctrl => self.composer.home(),
-            KeyCode::Char('e') if ctrl => self.composer.end(),
-            KeyCode::Left if alt || ctrl => self.composer.word_left(),
-            KeyCode::Right if alt || ctrl => self.composer.word_right(),
-            KeyCode::Char('b') if alt => self.composer.word_left(),
-            KeyCode::Char('f') if alt => self.composer.word_right(),
-            KeyCode::Left => self.composer.left(),
-            KeyCode::Right => self.composer.right(),
-            KeyCode::Home => self.composer.home(),
-            KeyCode::End => self.composer.end(),
-            KeyCode::Up => self.composer.up(),
-            KeyCode::Down => self.composer.down(),
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.composer.insert(c.encode_utf8(&mut [0; 4]));
-                self.completion = 0;
+            _ => {
+                if self.composer.key(k) {
+                    self.completion = 0;
+                }
             }
-            _ => {}
         }
     }
 
@@ -360,6 +491,10 @@ impl App {
     fn panel_key(&mut self, k: KeyEvent) -> bool {
         let typing = !self.composer.text.is_empty();
         let Some(panel) = self.panels.front_mut() else { return false };
+        if panel.plan.is_some() && k.code == KeyCode::Char('r') {
+            self.review_plan();
+            return true;
+        }
         let text_ok = panel.takes_text();
         let index = match k.code {
             KeyCode::Char(c @ '1'..='9') if !(text_ok && typing) => Some(c as usize - '1' as usize),
@@ -372,6 +507,7 @@ impl App {
                     let Some(panel) = self.panels.pop_front() else { return true };
                     if k.code == KeyCode::Esc {
                         panel.refuse();
+                        self.review_plan();
                     } else {
                         let text = if text_ok { self.composer.take() } else { String::new() };
                         let outcome = panel.confirm(&text);
@@ -400,7 +536,7 @@ impl App {
     fn outcome(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Open(panel) => self.panels.push_front(panel),
-            Outcome::Closed => {}
+            Outcome::Closed => self.review_plan(),
             Outcome::Set { id, value } => self.send(ToAgent::Set { id, value }),
         }
     }
@@ -455,6 +591,7 @@ impl App {
         let (name, value) = line.split_once(' ').map_or((line, ""), |(n, v)| (n, v.trim()));
         match name {
             "quit" | "q" => return self.quit = true,
+            "review" => return self.review_command(value),
             "help" => return self.transcript.push(Item::Notice(HELP.into())),
             _ => {}
         }
@@ -501,6 +638,7 @@ impl App {
                 .filter(|o| choices(o).is_some())
                 .map(|o| (format!(":{}", setting_name(o)), one_line(&o.name)))
                 .collect();
+            list.push((":review".into(), "Comment on the last message, or a file".into()));
             list.push((":help".into(), "Keys and commands".into()));
             list.push((":quit".into(), "Close acpx".into()));
             list
@@ -567,6 +705,28 @@ impl App {
         }
     }
 
+    fn review_mouse(&mut self, m: MouseEvent) {
+        let at = (m.column, m.row).into();
+        let target = self.targets.iter().find(|(r, _)| r.contains(at)).map(|(_, t)| t.clone());
+        let Some(review) = &mut self.review else { return };
+        let line = self.review_lines.get(usize::from(m.row.saturating_sub(self.view.y))).copied().flatten();
+        match m.kind {
+            MouseEventKind::ScrollUp => review.scroll = review.scroll.saturating_sub(WHEEL),
+            MouseEventKind::ScrollDown => review.scroll += WHEEL,
+            MouseEventKind::Down(MouseButton::Left) if target.is_some() => {
+                target.into_iter().for_each(|t| self.click(t));
+            }
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                if self.view.contains(at) =>
+            {
+                if let Some(line) = line {
+                    review.point(line, m.kind == MouseEventKind::Drag(MouseButton::Left));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn click(&mut self, target: Target) {
         match target {
             Target::Row(Action::Copy(text)) => self.copy(&text),
@@ -586,6 +746,12 @@ impl App {
                 }
             }
             Target::Bottom => self.top = None,
+            Target::Review(key) => {
+                if let Some(review) = &mut self.review {
+                    let verdict = review.act(key);
+                    self.verdict(verdict);
+                }
+            }
         }
     }
 
@@ -626,6 +792,9 @@ impl App {
         self.targets.clear();
         if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 2) {
             self.toast = None;
+        }
+        if self.reviewing && self.review.is_some() {
+            return self.draw_review(frame, area);
         }
         let inner = usize::from(area.width) - 4;
         let (input, cursor) = self.composer.layout(inner);
@@ -676,6 +845,62 @@ impl App {
             frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, composer.y + 1 + (cursor.1 - skip) as u16));
         }
         self.draw_status(frame, status);
+    }
+
+    fn draw_review(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(mut review) = self.review.take() else { return };
+        // Buttons wrap onto more rows in a narrow window, so none goes missing.
+        let mut buttons = Vec::new();
+        let (mut x, mut y) = (1, 0);
+        for (key, label) in review.actions() {
+            let width = label.len() as u16 + 2;
+            if x > 1 && x + width > area.width {
+                (x, y) = (1, y + 1);
+            }
+            buttons.push((x, y, width, key, label));
+            x += width + 3;
+        }
+        let [head, view, actions, status] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(y + 1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let title = format!(" Review {}", review.name);
+        frame.buffer_mut().set_stringn(
+            head.x,
+            head.y,
+            title,
+            head.width.into(),
+            Style::new().add_modifier(Modifier::BOLD),
+        );
+        self.view = view;
+        let (rows, caret) = review.layout(view.width.into(), view.height.into());
+        self.review_lines.clear();
+        for (i, (row, line)) in rows.iter().skip(review.scroll).take(view.height.into()).enumerate() {
+            self.review_lines.push(*line);
+            self.draw_row(frame, row, Rect::new(view.x, view.y + i as u16, view.width, 1), None);
+        }
+        if let Some((x, y)) = caret {
+            frame.set_cursor_position((view.x + x as u16, view.y + y as u16));
+        }
+        for (x, y, width, key, label) in buttons {
+            let row = Row::new(vec![
+                (key.to_string(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                (format!(" {label}"), Style::new()),
+            ]);
+            let at = Rect::new(actions.x + x, actions.y + y, width, 1).intersection(area);
+            self.draw_row(frame, &row, at, Some(Target::Review(key)));
+        }
+        let hidden = self.panels.front().is_some_and(|p| p.plan.is_none() && !p.is_setting());
+        let (text, style) = match &self.toast {
+            _ if hidden => ("The agent needs an answer · esc to see it".into(), Style::new().fg(Color::Yellow)),
+            Some((text, _)) => (text.clone(), Style::new().fg(Color::Yellow)),
+            None => (review.status(), dim()),
+        };
+        frame.buffer_mut().set_stringn(status.x + 1, status.y, text, usize::from(status.width) - 1, style);
+        self.review = Some(review);
     }
 
     fn draw_row(&mut self, frame: &mut Frame, row: &Row, at: Rect, target: Option<Target>) {
@@ -824,8 +1049,33 @@ impl App {
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll
+plans open for comments by themselves · :review comments on the last message, :review <file> on a file
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists acpx's own";
+
+/// Terminals may send pasted line ends as carriage returns.
+fn clean_paste(text: &str) -> String {
+    clean(&text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+const REVIEW_LIMIT: u64 = 1 << 20;
+
+fn read_text(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let about = file.metadata()?;
+    anyhow::ensure!(about.is_file() && about.len() <= REVIEW_LIMIT, "it isn't a text file under 1 MB");
+    let mut text = String::new();
+    file.take(REVIEW_LIMIT).read_to_string(&mut text)?;
+    Ok(clean(&text))
+}
+
+/// Read a path the agent named, only if it really is inside `folder`.
+fn read_inside(folder: &Path, path: &Path) -> anyhow::Result<String> {
+    let path = path.canonicalize()?;
+    anyhow::ensure!(path.starts_with(folder.canonicalize()?), "it's outside the agent's plan folder");
+    read_text(&path)
+}
 
 /// What a setting is called after the colon.
 fn setting_name(o: &SessionConfigOption) -> String {

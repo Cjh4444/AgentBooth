@@ -179,6 +179,14 @@ impl Transcript {
         out
     }
 
+    /// The newest message from the agent.
+    pub fn last_message(&self) -> Option<String> {
+        self.entries.iter().rev().find_map(|e| match &e.item {
+            Item::Agent(t) => Some(t.clone()),
+            _ => None,
+        })
+    }
+
     /// The source of the newest copy box.
     pub fn last_copy(&self) -> Option<String> {
         self.entries.iter().rev().filter_map(|e| e.rows.as_ref()).flat_map(|(_, r)| r.iter().rev()).find_map(|r| {
