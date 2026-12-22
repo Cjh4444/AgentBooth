@@ -1,6 +1,7 @@
 //! Which agents a window starts with, as the command line says it and as `:reload` writes it.
 
 use std::{
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -110,6 +111,30 @@ pub fn prepare_all(list: Vec<(Launch, AgentConfig)>, store: &Path, limit: Durati
         std::thread::sleep(Duration::from_millis(200));
     }
     list.into_iter().map(|(launch, config)| launch.prepare(config, store)).collect()
+}
+
+/// What the user can paste in any folder to pick up a session. `None` if its id can't be in a command.
+pub fn resume_command(agent: &str, id: &str, folder: &Path) -> Option<String> {
+    let (folder, agent) = (quote(folder.as_os_str().as_bytes()), quote(agent.as_bytes()));
+    valid_id(id).then(|| format!("cd -- {folder} && booth {agent} --resume {id}"))
+}
+
+/// One word for bash or zsh that means exactly these bytes, and looks the same on screen.
+fn quote(bytes: &[u8]) -> String {
+    match str::from_utf8(bytes) {
+        Ok(text) if !text.is_empty() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(b)) => {
+            text.to_owned()
+        }
+        // Cleaning it for the screen would change nothing.
+        Ok(text) if !text.is_empty() && one_line(text) == text => format!("'{}'", text.replace('\'', r"'\''")),
+        _ => {
+            let byte = |b: &u8| match b {
+                b'!'..=b'~' if !b"'\\!".contains(b) => char::from(*b).to_string(),
+                _ => format!("\\{b:03o}"),
+            };
+            format!("$'{}'", bytes.iter().map(byte).collect::<String>())
+        }
+    }
 }
 
 /// What the command line asks for: the agents in order, and which of them to show.
@@ -230,6 +255,54 @@ mod tests {
         }
         let odd = launch("a=b", Some("x"), None, "/here");
         assert!(write(&[odd, launch("claude", None, None, "/here")], 1).is_err());
+    }
+
+    #[test]
+    fn a_resume_command_goes_to_its_folder_and_runs_nothing_else() {
+        let room = tempfile::tempdir().unwrap();
+        let root = room.path().canonicalize().unwrap();
+        // What a shell makes of some code, run where a stray program would leave a mark.
+        let shell = |shell: &str, code: &str| {
+            let mut command = std::process::Command::new(shell);
+            let out = command.args(["-c", code]).current_dir(&root).output().unwrap();
+            assert!(out.status.success(), "{shell}: {code}\n{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout
+        };
+        let names = [
+            "plain",
+            "two words",
+            "two  spaces ",
+            "it's \"quoted\" \\ `touch ran`",
+            "$(touch ran) ${HOME} ; touch ran & * ? ~ !x #",
+            "line\ntouch ran\n",
+            "-rf",
+            "-",
+            "''",
+            "日本\u{202e}語\u{1b}]0;OWNED\u{7}",
+        ];
+        for name in names {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let command = resume_command("my agent's", "a-1", &folder).unwrap();
+            assert_eq!(one_line(&command), command, "the screen shows it as it is");
+            let mut wanted = folder.as_os_str().as_bytes().to_vec();
+            wanted.extend(b"\0my agent's\0--resume\0a-1\0");
+            for sh in ["/bin/bash", "/bin/zsh"] {
+                let ran = shell(sh, &format!("booth() {{ printf '%s\\0' \"$PWD\" \"$@\"; }}\n{command}"));
+                assert_eq!(String::from_utf8_lossy(&ran), String::from_utf8_lossy(&wanted), "{sh}: {command}");
+            }
+        }
+        for bytes in [&b"-x"[..], b"", b"\xff'\\\x01\n", b"~", b"=x"] {
+            for sh in ["/bin/bash", "/bin/zsh"] {
+                assert_eq!(shell(sh, &format!("printf %s {}", quote(bytes))), bytes, "{sh}: {}", quote(bytes));
+            }
+        }
+        assert!(!root.join("ran").exists());
+        assert_eq!(
+            resume_command("claude", "a", Path::new("/x/y-1")).unwrap(),
+            "cd -- /x/y-1 && booth claude --resume a"
+        );
+        assert_eq!(resume_command("claude", "a; rm", Path::new("/x")), None);
     }
 
     #[test]

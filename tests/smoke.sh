@@ -23,7 +23,8 @@ start() {
 }
 see() {
     for _ in $(seq 50); do
-        $S capture-pane -t $T -p | grep -qF -- "$1" && return 0
+        # -J joins what the terminal wrapped, such as the command printed on quitting.
+        $S capture-pane -t $T -p -J | grep -qF -- "$1" && return 0
         sleep 0.1
     done
     echo "FAILED: never saw \"$1\"" >&2
@@ -119,6 +120,8 @@ type_in ":new nobody"
 see "No agent called"
 type_in ":new mock"
 see "mock-2"
+# Enter does nothing just after another agent comes on screen.
+sleep 0.6
 type_in hello
 see "[ Copy ]"; see ready
 sleep 0.6
@@ -126,8 +129,9 @@ type_in ":reload"
 see "old answer"; see "mock-2"; see ready
 type_in ":close"
 see "Closed mock-2. To pick up again"
+sleep 0.6
 type_in ":quit"
-see "To pick up again: booth mock --resume mock-1"
+see "&& booth mock --resume mock-1"
 
 start --resume
 see "Find a session"; see "Type to search"

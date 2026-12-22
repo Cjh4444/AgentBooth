@@ -60,7 +60,7 @@ pub struct Agents {
     /// Whether one more is about to be added, once it's checked.
     pub opening: bool,
     /// When an agent last came on screen, or enter was last ignored because one just had.
-    switched: Option<Instant>,
+    pub switched: Option<Instant>,
     next_id: usize,
     /// Agents on their way out, and the session each had open.
     closing: Vec<(Option<Open>, JoinHandle<()>)>,
@@ -202,10 +202,11 @@ impl Agents {
         let name = gone.app.name().to_owned();
         let resume = self.end_one(gone).map(|c| format!(" To pick up again: {c}")).unwrap_or_default();
         self.show(next);
-        let closed = format!("Closed {name}.{resume}");
-        self.shown().note(&closed);
+        self.shown().note(&format!("Closed {name}.{resume}"));
         if self.grid.is_some() {
-            self.shown().say(&closed);
+            // The command is too long for one row, which couldn't be copied from either.
+            let left = if resume.is_empty() { "" } else { " How to pick it up again is in the conversation" };
+            self.shown().say(&format!("Closed {name}.{left}"));
         }
         true
     }

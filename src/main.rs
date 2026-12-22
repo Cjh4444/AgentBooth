@@ -109,6 +109,10 @@ fn main() -> Result<()> {
     for launch in launches.iter().flat_map(|(list, _)| list) {
         launch.config()?;
     }
+    // If a reload can't bring them back, only this still says which sessions they were.
+    let reloaded = launches.iter().flat_map(|(list, _)| list).filter(|_| cli.reload);
+    let back: Vec<String> =
+        reloaded.filter_map(|l| launch::resume_command(&l.agent, l.resume.as_deref()?, &l.folder)).collect();
     let runtime = tokio::runtime::Runtime::new()?;
 
     let mut terminal = ratatui::init();
@@ -124,7 +128,7 @@ fn main() -> Result<()> {
     restore(enhanced);
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
-    let resume = result?;
+    let resume = result.inspect_err(|_| back.iter().for_each(|command| println!("To pick up again: {command}")))?;
     // The new booth takes over this process, so this comes back only if it can't start.
     let failed = reload.map(|mut again| std::os::unix::process::CommandExt::exec(&mut again));
     for command in resume {
@@ -399,6 +403,8 @@ async fn session(
         agents.add(app, events, agent);
     }
     agents.show(agents.list[shown].id);
+    // Nothing was on screen before it.
+    agents.switched = None;
     let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
     agents.shown().greeting = age.and_then(new_version);
     let (opened_tx, mut opened) = mpsc::unbounded_channel();

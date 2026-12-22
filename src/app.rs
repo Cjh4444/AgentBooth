@@ -34,7 +34,7 @@ use crate::{
     config,
     grid::{Card, CardState},
     history::{Session, valid_id},
-    launch::Launch,
+    launch::{self, Launch},
     mcp,
     panel::{Outcome, Panel},
     picker::{self, Picker},
@@ -919,8 +919,8 @@ impl App {
     }
 
     pub fn resume_command(&self) -> Option<String> {
-        let (_, id) = self.open_session()?;
-        valid_id(id).then(|| format!("booth {} --resume {id}", self.agent))
+        let (agent, id) = self.open_session()?;
+        launch::resume_command(agent, id, &self.cwd)
     }
 
     // ---- From the user ----

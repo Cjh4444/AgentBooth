@@ -21,7 +21,7 @@ booth has two agents built in. Each needs its own program on your `PATH`, alread
 | `booth` or `booth claude` | Claude | `claude-agent-acp` |
 | `booth gemini` | Gemini | `agy acp` |
 
-Both start in `auto` mode if the agent offers it. When you quit, booth prints the command that picks the session up again (`booth claude --resume <session>`).
+Both start in `auto` mode if the agent offers it. When you quit, booth prints the command that picks the session up again (`cd -- <folder> && booth claude --resume <session>`).
 
 ## Find an earlier session
 

@@ -1314,7 +1314,7 @@ async fn closing_a_session_ends_its_agent_before_another_starts() {
     let running = || Command::new("kill").args(["-0", &pid]).output().unwrap().status.success();
     assert!(running() && Bus::is_open(&store, "mock", &id).unwrap());
     let resume = crate::close(l.rig.app, l.agent).await;
-    assert_eq!(resume, Some(format!("booth mock --resume {id}")));
+    assert_eq!(resume, Some(format!("cd -- / && booth mock --resume {id}")));
     assert!(!running() && !Bus::is_open(&store, "mock", &id).unwrap());
 }
 
@@ -1452,7 +1452,8 @@ async fn two_real_agents_share_a_window_and_both_end_with_it() {
     let id = agents.add(c.rig.app, c.events, c.agent);
     agents.show(id);
     assert!(agents.close_shown());
-    assert_eq!(agents.close().await, ids.iter().map(|id| format!("booth mock --resume {id}")).collect::<Vec<_>>());
+    let resume: Vec<_> = ids.iter().map(|id| format!("cd -- / && booth mock --resume {id}")).collect();
+    assert_eq!(agents.close().await, resume);
     ids.push(closed);
     for id in ids {
         let pid = id.strip_prefix("mock-").unwrap();
@@ -1614,7 +1615,8 @@ async fn closing_shows_the_next_agent_at_once_and_says_how_to_return() {
     assert!(agents.close_shown());
     assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
     let seen = screen(&mut agents, 80).join("\n");
-    assert!(seen.contains("Closed claude. To pick up again: booth mock --resume claude"), "{seen}");
+    assert!(seen.contains("Closed claude. To pick up again: cd -- /"), "{seen}");
+    assert!(seen.contains("/repo &&") && seen.contains("booth mock --resume claude"), "{seen}");
     assert_eq!((agents.list.len(), agents.shown().name()), (1, "gemini"));
     let open = |id: &str| Bus::is_open(&room.path().join("booth.db"), id, id).unwrap();
     assert!(open("claude"), "it hasn't exited");
@@ -1624,7 +1626,7 @@ async fn closing_shows_the_next_agent_at_once_and_says_how_to_return() {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(open("claude"), "still not");
     };
-    assert_eq!(tokio::join!(agents.close(), later).0, ["booth mock --resume gemini"]);
+    assert_eq!(tokio::join!(agents.close(), later).0, ["cd -- / && booth mock --resume gemini"]);
     assert!(start.elapsed() >= Duration::from_secs(2), "quitting waits for it too");
     assert!(!open("claude") && !open("gemini"));
 }
@@ -2037,11 +2039,12 @@ async fn closing_from_the_grid_neither_freezes_it_nor_hides_how_to_return() {
     delete_and_enter(&mut agents);
     assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
     assert_eq!((agents.list.len(), agents.shown_id()), (1, 1), "the one behind the grid stays there");
-    let said = "Closed claude. To pick up again: booth mock --resume claude";
+    let said = "Closed claude. How to pick it up again is in the conversation";
     assert!(screen(&mut agents, 80).last().unwrap().contains(said));
     assert!(agents.refusal("mock", "claude").unwrap().contains("still closing"));
     press(&mut agents, KeyCode::Esc);
-    assert!(window(&mut agents).contains(said), "it stays in the conversation");
+    let seen = window(&mut agents);
+    assert!(seen.contains("Closed claude. To pick up again: cd -- /") && seen.contains("booth mock --resume claude"));
 }
 
 #[tokio::test]
