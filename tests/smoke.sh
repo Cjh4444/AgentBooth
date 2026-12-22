@@ -75,7 +75,7 @@ see "echo hidden"
 type_in crash
 see "To pick up again"
 $S send-keys -t $T C-d
-see "acpx mock --resume mock-1"
+see "acpx mock --resume mock-"
 
 start --resume mock-1
 see "old question"; see "old answer"; see ready

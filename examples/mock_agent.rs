@@ -13,8 +13,13 @@ fn send(v: Value) {
     writeln!(out, "{v}").and_then(|()| out.flush()).expect("client closed the pipe");
 }
 
+/// Real agents never reuse a session id, so neither does this one.
+fn session() -> String {
+    format!("mock-{}", std::process::id())
+}
+
 fn update(u: Value) {
-    send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "mock-1", "update": u}}));
+    send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session(), "update": u}}));
 }
 
 fn say(text: &str) {
@@ -60,7 +65,7 @@ fn main() {
             Some("initialize") => reply(json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}})),
             Some("session/new") => {
                 server = m["params"]["mcpServers"][0].clone();
-                reply(json!({"sessionId": "mock-1", "configOptions": mode("default")}));
+                reply(json!({"sessionId": session(), "configOptions": mode("default")}));
                 update(json!({"sessionUpdate": "available_commands_update",
                     "availableCommands": [{"name": "review", "description": "Review changes"}]}));
             }
@@ -94,7 +99,7 @@ fn main() {
                     "crash" => std::process::exit(3),
                     "ask" => {
                         send(json!({"jsonrpc": "2.0", "id": "perm", "method": "session/request_permission", "params": {
-                        "sessionId": "mock-1",
+                        "sessionId": session(),
                         "toolCall": {"toolCallId": "t1", "title": "Run a command", "kind": "execute",
                             "rawInput": {"command": "rm -rf ./build", "timeout": 5}},
                         "options": [{"optionId": "yes", "name": "Yes", "kind": "allow_once"},
@@ -102,7 +107,7 @@ fn main() {
                     }
                     "plan" => {
                         send(json!({"jsonrpc": "2.0", "id": "perm", "method": "session/request_permission", "params": {
-                        "sessionId": "mock-1",
+                        "sessionId": session(),
                         "toolCall": {"toolCallId": "t2", "title": "Approve Plan", "kind": "switch_mode",
                             "rawInput": {"plan": "# Plan\n1. first step"}},
                         "options": [{"optionId": "go", "name": "Yes", "kind": "allow_once"},

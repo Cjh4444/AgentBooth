@@ -212,7 +212,6 @@ impl Bus {
     // ---- For the window ----
 
     pub fn ready(&self, acp: &str) -> Result<()> {
-        // A row left by an earlier window that never registered this id elsewhere can't exist: ids are the agent's own.
         self.db.execute("UPDATE sessions SET acp = ?2 WHERE id = ?1", params![self.id, acp])?;
         Ok(())
     }
