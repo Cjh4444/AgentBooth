@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::*;
+use crate::agents::{Agents, Tagged};
 
 struct Rig {
     app: App,
@@ -73,6 +74,16 @@ impl Rig {
     fn image(&mut self, data: &str) {
         self.app.agent_event(FromAgent::Images(true));
         self.app.agent_event(FromAgent::Found(Found::Image(Ok((data.into(), None)))));
+    }
+}
+
+/// What a window does for all its agents, for a window with only this one.
+impl App {
+    fn tick(&mut self) {
+        tick(&mut [self]);
+    }
+    fn while_away<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        while_away([self].into_iter(), work)
     }
 }
 
@@ -1288,4 +1299,138 @@ async fn closing_a_session_ends_its_agent_before_another_starts() {
     let resume = crate::close(l.rig.app, l.agent).await;
     assert_eq!(resume, Some(format!("booth mock --resume {id}")));
     assert!(!running() && !Bus::is_open(&store, "mock", &id).unwrap());
+}
+
+/// One window with both, `b` hidden, and where to send events as each agent.
+fn together(a: App, b: App) -> (Agents, UnboundedReceiver<Tagged>, [UnboundedSender<FromAgent>; 2]) {
+    let ((a_tx, a_rx), (b_tx, b_rx)) = (unbounded_channel(), unbounded_channel());
+    let (mut agents, events) = Agents::new(a, a_rx, tokio::spawn(async {}));
+    agents.add(b, b_rx, tokio::spawn(async {}));
+    (agents, events, [a_tx, b_tx])
+}
+
+fn draw(app: &mut App) -> String {
+    let mut screen = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    screen.draw(|f| app.draw(f)).unwrap();
+    screen.backend().buffer().content.iter().map(|c| c.symbol()).collect()
+}
+
+fn chunk(text: &str) -> FromAgent {
+    let u = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+    FromAgent::Update(Box::new(serde_json::from_value(u).unwrap()))
+}
+
+fn permission() -> (FromAgent, std::sync::mpsc::Receiver<Option<String>>) {
+    let (tx, answer) = std::sync::mpsc::channel();
+    let request = serde_json::from_value(json!({"sessionId": "s1", "toolCall": {"toolCallId": "t", "title": "Run it"},
+        "options": [{"optionId": "y", "name": "Yes", "kind": "allow_once"}]}));
+    (FromAgent::Permission(Box::new(request.unwrap()), Box::new(move |o| tx.send(o).unwrap())), answer)
+}
+
+#[tokio::test]
+async fn a_hidden_agent_changes_only_its_own_transcript_and_gets_no_input() {
+    let (a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, mut events, [a_tx, b_tx]) = together(a.app, b.app);
+    let before = draw(agents.shown());
+    b_tx.send(chunk("from the hidden one")).unwrap();
+    assert!(!agents.event(events.recv().await.unwrap()), "nothing to draw");
+    assert_eq!(draw(agents.shown()), before);
+    assert!(draw(&mut agents.list[1].app).contains("from the hidden one"));
+    a_tx.send(chunk("from the shown one")).unwrap();
+    assert!(agents.event(events.recv().await.unwrap()));
+    assert!(draw(agents.shown()).contains("from the shown one"));
+    assert!(!draw(&mut agents.list[1].app).contains("from the shown one"));
+
+    agents.input(Event::FocusLost);
+    assert_eq!(agents.window_title(), "mock");
+    let (ask, answer) = permission();
+    b_tx.send(ask).unwrap();
+    agents.event(events.recv().await.unwrap());
+    assert_eq!(agents.window_title(), "(1) mock");
+    assert_eq!(agents.list[1].app.notify, ["mock needs you"]);
+    std::thread::sleep(Duration::from_millis(550));
+    agents.input(Event::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)));
+    agents.input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    assert!(answer.try_recv().is_err(), "the keys were for the agent on screen");
+    assert!(b.sent.try_recv().is_err());
+    agents.shown = 1;
+    assert_eq!(agents.window_title(), "● mock", "it no longer counts as hidden");
+}
+
+#[tokio::test]
+async fn an_event_from_a_closed_agent_reaches_no_other() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, mut events, [a_tx, b_tx]) = together(a.app, b.app);
+    agents.list.remove(0);
+    let (_c_tx, c_rx) = unbounded_channel();
+    agents.add(Rig::new(80, 24).app, c_rx, tokio::spawn(async {}));
+    let (ask, answer) = permission();
+    a_tx.send(ask).unwrap();
+    assert!(!agents.event(events.recv().await.unwrap()));
+    assert!(agents.apps().all(|app| !app.needs_you()));
+    assert!(answer.try_recv().is_err(), "nobody allowed it");
+    b_tx.send(chunk("still mine")).unwrap();
+    assert!(agents.event(events.recv().await.unwrap()), "b has moved to the first place");
+    assert!(draw(agents.shown()).contains("still mine") && !draw(&mut agents.list[1].app).contains("still mine"));
+}
+
+#[tokio::test]
+async fn one_tick_checks_in_every_agent_and_wakes_only_the_one_with_mail() {
+    let (room, mut a, mut b) = pair();
+    a.app.bus.as_mut().unwrap().send("gemini", "task", "SECRET PLAN", None).unwrap();
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let (ask, _answer) = permission();
+    agents.shown().agent_event(ask);
+    let path = room.path().join("booth.db");
+    let open = |agent: &str| Bus::is_open(&path, agent, agent).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE sessions SET seen = 0", []).unwrap();
+    std::thread::sleep(Duration::from_millis(2050));
+    agents.tick();
+    assert!(open("claude") && open("gemini"));
+    assert!(a.sent.try_recv().is_err());
+    let Ok(ToAgent::Prompt(woken)) = b.sent.try_recv() else { panic!("gemini has mail") };
+    let woken = serde_json::to_string(&woken).unwrap();
+    assert!(woken.contains("message from claude") && !woken.contains("SECRET"), "{woken}");
+    let screen = draw(&mut agents.list[1].app);
+    assert!(screen.contains("● claude (p) needs you: Run it") && !screen.contains("● gemini"), "{screen}");
+
+    db.execute("UPDATE sessions SET seen = 0", []).unwrap();
+    while_away(agents.apps(), || {
+        let start = Instant::now();
+        while !(open("claude") && open("gemini")) {
+            assert!(start.elapsed() < Duration::from_secs(5), "an editor made an agent look closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_real_agents_share_a_window_and_both_end_with_it() {
+    let (a, b) = (Live::start(None), Live::start(None));
+    let (mut agents, mut events) = Agents::new(a.rig.app, a.events, a.agent);
+    agents.add(b.rig.app, b.events, b.agent);
+    let type_in = |agents: &mut Agents, text: &str| {
+        text.chars().for_each(|c| agents.input(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))));
+        agents.input(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    };
+    type_in(&mut agents, "hang");
+    agents.shown = 1;
+    type_in(&mut agents, "ask");
+    agents.shown = 0;
+    let both = async {
+        while !(draw(&mut agents.list[0].app).contains("working on it") && agents.list[1].app.needs_you()) {
+            let event = events.recv().await.unwrap();
+            agents.event(event);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), both).await.unwrap();
+    assert!(!agents.list[0].app.needs_you() && !draw(&mut agents.list[1].app).contains("working on it"));
+    let ids: Vec<String> = agents.apps().map(|app| app.session.clone().unwrap()).collect();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(agents.close().await, Some(format!("booth mock --resume {}", ids[0])));
+    for id in ids {
+        let pid = id.strip_prefix("mock-").unwrap();
+        assert!(!Command::new("kill").args(["-0", pid]).output().unwrap().status.success(), "{id} still runs");
+    }
 }

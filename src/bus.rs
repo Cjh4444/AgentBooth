@@ -2,6 +2,7 @@
 //! tool process opens the same SQLite file; there is no daemon.
 
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     path::{Path, PathBuf},
     process::Command,
@@ -69,6 +70,7 @@ impl Drop for KeepOpen {
     }
 }
 
+#[derive(Clone)]
 pub struct Other {
     pub name: String,
     pub folder: String,
@@ -173,6 +175,105 @@ fn claim(db: &Connection, id: i64, project: &str, name: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// The ids of some sessions, as `json_each` takes them.
+fn ids<'a>(buses: impl Iterator<Item = &'a Bus>) -> String {
+    serde_json::Value::from_iter(buses.map(|b| b.id)).to_string()
+}
+
+/// Stand in for `poll` while the window can't call it.
+pub fn keep_open(buses: &[&Bus]) -> Option<KeepOpen> {
+    let db = open(Path::new(buses.first()?.db.path()?), Duration::from_millis(250)).ok()?;
+    let ids = ids(buses.iter().copied());
+    let (stop, stopped) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        loop {
+            // The store may be busy for a moment; the next beat tries again.
+            _ = db.execute(
+                "UPDATE sessions SET seen = ?2 WHERE id IN (SELECT value FROM json_each(?1))",
+                params![ids, now()],
+            );
+            if stopped.recv_timeout(HEARTBEAT) != Err(mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+    });
+    Some(KeepOpen(Some((stop, thread))))
+}
+
+/// Say how a window's agents are doing, as (session, state, attention), and find out
+/// what's new for each. However many there are, the store is read once.
+pub fn poll(agents: &mut [(&mut Bus, &str, Option<String>)]) -> Result<Vec<News>> {
+    // They all have the same file open, so one connection speaks for all.
+    let Some((Bus { db, .. }, ..)) = agents.first() else { return Ok(Vec::new()) };
+    let changed: Vec<bool> = agents
+        .iter()
+        .map(|(bus, state, attention)| {
+            bus.written.as_ref().is_none_or(|(s, a, at)| s != state || a != attention || at.elapsed() >= HEARTBEAT)
+        })
+        .collect();
+    if changed.contains(&true) {
+        let tx = db.unchecked_transaction()?;
+        for ((bus, state, attention), _) in agents.iter().zip(&changed).filter(|(_, changed)| **changed) {
+            tx.prepare_cached("UPDATE sessions SET state = ?2, attention = ?3, seen = ?4 WHERE id = ?1")?
+                .execute(params![bus.id, state, attention, now()])?;
+        }
+        tx.commit()?;
+    }
+
+    let mut news: Vec<News> = agents.iter().map(|_| News::default()).collect();
+    let at: HashMap<i64, usize> = agents.iter().enumerate().map(|(i, (bus, ..))| (bus.id, i)).collect();
+    let mut unread = db.prepare_cached(
+        "SELECT recipient, sender_name, rung FROM messages
+            WHERE recipient IN (SELECT value FROM json_each(?1)) AND read IS NULL AND held = 0 ORDER BY id",
+    )?;
+    let rows = unread.query_map([ids(agents.iter().map(|(bus, ..)| &**bus))], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
+    })?;
+    for row in rows {
+        let (recipient, from, rung) = row?;
+        let news = &mut news[at[&recipient]];
+        news.unread += 1;
+        if !rung && !news.ring.contains(&from) {
+            news.ring.push(from);
+        }
+    }
+    let mut held = db.prepare_cached(
+        "SELECT thread, recipient FROM messages WHERE held = 1 AND read IS NULL
+            UNION SELECT thread, sender FROM messages WHERE held = 1 AND read IS NULL",
+    )?;
+    for id in held.query_map([], |r| r.get::<_, i64>(1))? {
+        if let Some(&i) = at.get(&id?) {
+            news[i].held += 1;
+        }
+    }
+    let mut open = db.prepare_cached(
+        "SELECT id, name, project, state, attention FROM sessions WHERE seen > ?1 AND name IS NOT NULL ORDER BY id",
+    )?;
+    let rows = open.query_map([now() - ALIVE], |r| {
+        let project: String = r.get(2)?;
+        let other = Other {
+            name: r.get(1)?,
+            folder: one_line(project.rsplit('/').next().unwrap_or("")),
+            working: r.get::<_, String>(3)? == "working",
+            attention: r.get(4)?,
+        };
+        Ok((r.get::<_, i64>(0)?, other))
+    })?;
+    for row in rows {
+        let (id, other) = row?;
+        for ((bus, ..), news) in agents.iter().zip(&mut news) {
+            if bus.id != id {
+                news.others.push(other.clone());
+            }
+        }
+    }
+    drop((unread, held, open));
+    for ((bus, state, attention), _) in agents.iter_mut().zip(changed).filter(|(_, changed)| *changed) {
+        bus.written = Some(((*state).to_owned(), attention.take(), Instant::now()));
+    }
+    Ok(news)
+}
+
 impl Bus {
     /// Register a window's session, or take an earlier one back up with its name and mail.
     pub fn join(path: &Path, project: String, agent: &str, name: Option<&str>, resume: Option<&str>) -> Result<Self> {
@@ -268,63 +369,6 @@ impl Bus {
         tx.commit()?;
         self.name = name.to_owned();
         Ok(())
-    }
-
-    /// Stand in for `poll` while the window can't call it.
-    pub fn keep_open(&self) -> Option<KeepOpen> {
-        let (db, id) = (open(Path::new(self.db.path()?), Duration::from_millis(250)).ok()?, self.id);
-        let (stop, stopped) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            loop {
-                // The store may be busy for a moment; the next beat tries again.
-                _ = db.execute("UPDATE sessions SET seen = ?2 WHERE id = ?1", params![id, now()]);
-                if stopped.recv_timeout(HEARTBEAT) != Err(mpsc::RecvTimeoutError::Timeout) {
-                    break;
-                }
-            }
-        });
-        Some(KeepOpen(Some((stop, thread))))
-    }
-
-    /// Say how this agent is doing and find out what's new.
-    pub fn poll(&mut self, state: &str, attention: Option<String>) -> Result<News> {
-        let stale =
-            |(s, a, at): &(String, Option<String>, Instant)| s != state || *a != attention || at.elapsed() >= HEARTBEAT;
-        if self.written.as_ref().is_none_or(stale) {
-            self.db.execute(
-                "UPDATE sessions SET state = ?2, attention = ?3, seen = ?4 WHERE id = ?1",
-                params![self.id, state, attention, now()],
-            )?;
-            self.written = Some((state.to_owned(), attention, Instant::now()));
-        }
-        let mut news = News::default();
-        let mut unread = self.db.prepare_cached(
-            "SELECT sender_name, rung FROM messages WHERE recipient = ?1 AND read IS NULL AND held = 0 ORDER BY id",
-        )?;
-        for row in unread.query_map([self.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))? {
-            let (from, rung) = row?;
-            news.unread += 1;
-            if !rung && !news.ring.contains(&from) {
-                news.ring.push(from);
-            }
-        }
-        news.held = self.db.prepare_cached(
-            "SELECT count(DISTINCT thread) FROM messages WHERE held = 1 AND read IS NULL AND (recipient = ?1 OR sender = ?1)",
-        )?.query_row([self.id], |r| r.get::<_, i64>(0))? as usize;
-        let mut others = self.db.prepare_cached(
-            "SELECT name, project, state, attention FROM sessions WHERE seen > ?1 AND id != ?2 AND name IS NOT NULL ORDER BY id",
-        )?;
-        let rows = others.query_map(params![now() - ALIVE, self.id], |r| {
-            let project: String = r.get(1)?;
-            Ok(Other {
-                name: r.get(0)?,
-                folder: one_line(project.rsplit('/').next().unwrap_or("")),
-                working: r.get::<_, String>(2)? == "working",
-                attention: r.get(3)?,
-            })
-        })?;
-        news.others = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(news)
     }
 
     /// The agent has been told about its waiting messages.
@@ -571,6 +615,12 @@ mod tests {
         }
     }
 
+    impl Bus {
+        fn poll(&mut self, state: &str, attention: Option<String>) -> Result<News> {
+            Ok(super::poll(&mut [(self, state, attention)])?.remove(0))
+        }
+    }
+
     fn error<T>(r: Result<T>) -> String {
         r.err().expect("should be refused").to_string()
     }
@@ -617,6 +667,28 @@ mod tests {
         a.user_spoke().unwrap();
         a.send("gemini", "task", "new work", None).unwrap();
         assert!(a.history("new work").unwrap().contains("thread 2"));
+    }
+
+    #[test]
+    fn one_poll_keeps_each_agents_news_apart() {
+        let room = Room::new();
+        let (mut a, mut b, mut c) = (room.join("claude", None), room.join("gemini", None), room.join("qwen", None));
+        let far = room.join("far", None);
+        c.send("claude", "note", "one", None).unwrap();
+        c.send("claude", "note", "two", None).unwrap();
+        c.send("far", "note", "not this window's", None).unwrap();
+        c.db.execute("UPDATE messages SET held = 1 WHERE body = 'two'", []).unwrap();
+        let mut agents = [(&mut a, "idle", Some("x".into())), (&mut b, "working", None), (&mut c, "idle", None)];
+        let news = super::poll(&mut agents).unwrap();
+        assert_eq!(news.iter().map(|n| (n.unread, n.held)).collect::<Vec<_>>(), [(1, 1), (0, 0), (0, 1)]);
+        assert_eq!(news[0].ring, ["qwen"]);
+        assert!(news[1].ring.is_empty() && news[2].ring.is_empty());
+        let others = |n: &News| n.others.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+        assert_eq!(others(&news[0]), ["gemini", "qwen", "far"]);
+        assert_eq!(others(&news[1]), ["claude", "qwen", "far"]);
+        assert!(news[2].others[1].working && news[2].others[0].attention.as_deref() == Some("x"));
+        assert!(super::poll(&mut []).unwrap().is_empty());
+        drop(far);
     }
 
     #[test]

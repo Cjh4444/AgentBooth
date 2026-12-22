@@ -1,4 +1,5 @@
 mod agent;
+mod agents;
 mod app;
 mod attach;
 mod bus;
@@ -25,6 +26,7 @@ use std::{
 
 use agent::FromAgent;
 use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
+use agents::Agents;
 use anyhow::{Context, Result};
 use bus::Bus;
 use clap::Parser;
@@ -302,20 +304,10 @@ async fn pick(
     }
 }
 
-/// End a session: cancel what the agent still asks, tell the other windows, and
-/// wait for the agent to exit. Returns how to pick it up again.
-async fn close(mut app: app::App, mut agent: JoinHandle<()>) -> Option<String> {
-    app.cancel_panels();
-    app.leave();
-    let resume = app.resume_command();
-    // Dropping the app closes the command channel, which ends the agent cleanly.
-    drop(app);
-    if tokio::time::timeout(Duration::from_secs(3), &mut agent).await.is_err() {
-        // This kills it, so it can't go on working behind the next session.
-        agent.abort();
-        _ = agent.await;
-    }
-    resume
+/// End one agent, as a window with only that one does.
+#[cfg(test)]
+async fn close(app: app::App, agent: JoinHandle<()>) -> Option<String> {
+    Agents::new(app, mpsc::unbounded_channel().1, agent).0.close().await
 }
 
 /// Start an agent and the app in front of it. Only a new session gets the `context`.
@@ -340,7 +332,8 @@ fn start(
     (app, events, agent)
 }
 
-/// Run one session. Returns how to pick it up again, and which one to open next, if any.
+/// Run the window's agents, beginning with one session. Returns how to pick up the one
+/// on screen again, and which session to open next, if any.
 #[allow(clippy::too_many_arguments)]
 async fn session(
     terminal: &mut ratatui::DefaultTerminal,
@@ -353,38 +346,44 @@ async fn session(
     gate: &Mutex<()>,
     reload: &mut Option<Command>,
 ) -> Result<(Option<String>, Option<Session>)> {
-    let (mut app, mut events, agent) = start(cli, config, config::context(), cwd, bus);
+    let (mut app, events, agent) = start(cli, config, config::context(), cwd, bus);
     app.status = status::Status::load().unwrap_or_default();
     app.history = history_paths().ok();
     let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
     app.greeting = age.and_then(new_version);
+    let (mut agents, mut events) = Agents::new(app, events, agent);
     let mut next = None;
     let mut title = String::new();
     let mut ticked = Instant::now();
-    while !app.quit {
+    // Whether the screen may have changed. What hidden agents do doesn't change it.
+    let mut stale = true;
+    while !agents.shown().quit {
         if ticked.elapsed() >= TICK {
-            app.tick();
+            agents.tick();
             ticked = Instant::now();
+            stale = true;
         }
-        for text in app.notify.drain(..) {
+        for text in agents.apps().flat_map(|app| app.notify.drain(..)) {
             // OSC 9, a desktop notification. The text has been through the sanitizer.
             write!(stdout(), "\x1b]9;{text}\x07")?;
             stdout().flush()?;
         }
-        let wanted = app.window_title();
+        let wanted = agents.window_title();
         if wanted != title {
             execute!(stdout(), SetTitle(&wanted))?;
             title = wanted;
         }
-        if let Some(text) = app.edit.take() {
+        if let Some(text) = agents.shown().edit.take() {
             let _gate = gate.lock();
             restore(enhanced);
             ratatui::restore();
-            let result = tokio::task::block_in_place(|| app.while_away(|| edit(&text))).map_err(|e| e.to_string());
+            let result = tokio::task::block_in_place(|| app::while_away(agents.apps(), || edit(&text)));
+            let result = result.map_err(|e| e.to_string());
             *terminal = ratatui::init();
             capture(enhanced)?;
-            app.edited(result);
+            agents.shown().edited(result);
         }
+        let app = agents.shown();
         if let Some(session) = app.switch.take() {
             // Checked before closing anything, so a refusal leaves this session running.
             let refused = can_open(&session).err().map(|e| e.to_string());
@@ -403,28 +402,34 @@ async fn session(
                 Err(e) => app.reload_refused(&format!("{e:#}")),
             }
         }
-        terminal.draw(|frame| app.draw(frame))?;
+        if std::mem::take(&mut stale) {
+            terminal.draw(|frame| app.draw(frame))?;
+        }
         if next.is_some() || reload.is_some() {
             break;
         }
         let wait = if app.animated() { TICK / 2 } else { TICK };
         tokio::select! {
             event = input.recv() => match event {
-                Some(event) => app.input(event),
+                Some(event) => {
+                    agents.input(event);
+                    stale = true;
+                }
                 None => break,
             },
-            Some(event) = events.recv() => app.agent_event(event),
-            () = app.search_results() => {}
-            () = tokio::time::sleep(wait) => {}
+            Some(event) = events.recv() => stale |= agents.event(event),
+            () = app.search_results() => stale = true,
+            () = tokio::time::sleep(wait) => stale = true,
         }
         // Handle everything that arrived meanwhile before drawing again.
         while let Ok(event) = input.try_recv() {
-            app.input(event);
+            agents.input(event);
+            stale = true;
         }
         for _ in 0..1000 {
             let Ok(event) = events.try_recv() else { break };
-            app.agent_event(event);
+            stale |= agents.event(event);
         }
     }
-    Ok((close(app, agent).await, next))
+    Ok((agents.close().await, next))
 }

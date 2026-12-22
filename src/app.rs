@@ -27,7 +27,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     agent::{FromAgent, ToAgent},
     attach::{Attach, Found},
-    bus::{Bus, News},
+    bus::{self, Bus, News},
     cache::Cache,
     composer::Composer,
     config,
@@ -163,6 +163,36 @@ pub fn pbcopy(text: &str) -> io::Result<()> {
     if child.wait()?.success() { Ok(()) } else { Err(io::Error::other("pbcopy failed")) }
 }
 
+/// Check in with the other windows, once for all the agents in this one. Called about twice a second.
+pub fn tick(apps: &mut [&mut App]) {
+    let mut agents = Vec::new();
+    for app in apps.iter_mut() {
+        if let (Some((_, home)), Some(session)) = (&app.history, &app.session) {
+            app.cache.poll(home, session);
+        }
+        let attention = app.attention();
+        let state = match app.state {
+            State::Starting => "starting",
+            State::Idle => "idle",
+            State::Working => "working",
+            State::Gone => "stopped",
+        };
+        agents.extend(app.bus.as_mut().map(|bus| (bus, state, attention)));
+    }
+    // The store may be busy for a moment; the next tick tries again.
+    let Ok(news) = bus::poll(&mut agents) else { return };
+    for (app, news) in apps.iter_mut().filter(|app| app.bus.is_some()).zip(news) {
+        app.learn(news);
+    }
+}
+
+/// Do something that blocks the window, such as an editor, without its agents looking closed to the others.
+pub fn while_away<'a, T>(apps: impl Iterator<Item = &'a mut App>, work: impl FnOnce() -> T) -> T {
+    let buses: Vec<&Bus> = apps.filter_map(|app| app.bus.as_ref()).collect();
+    let _open = bus::keep_open(&buses);
+    work()
+}
+
 impl App {
     pub fn new(
         agent: String,
@@ -260,22 +290,8 @@ impl App {
         Some(what.chars().take(80).collect())
     }
 
-    /// Check in with the other windows. Called about twice a second.
-    pub fn tick(&mut self) {
-        self.status.poll();
-        if let (Some((_, home)), Some(session)) = (&self.history, &self.session) {
-            self.cache.poll(home, session);
-        }
-        let attention = self.attention();
-        let state = match self.state {
-            State::Starting => "starting",
-            State::Idle => "idle",
-            State::Working => "working",
-            State::Gone => "stopped",
-        };
-        let Some(bus) = &mut self.bus else { return };
-        // The store may be busy for a moment; the next tick tries again.
-        let Ok(news) = bus.poll(state, attention) else { return };
+    /// Act on what the message store says, about twice a second.
+    fn learn(&mut self, news: News) {
         let done = self.news.others.iter().find(|old| {
             old.working
                 && news
@@ -587,12 +603,6 @@ impl App {
     fn close_review(&mut self) {
         self.review = None;
         self.reviewing = false;
-    }
-
-    /// Do something that blocks the window, such as an editor, without looking closed to the others.
-    pub fn while_away<T>(&self, work: impl FnOnce() -> T) -> T {
-        let _open = self.bus.as_ref().and_then(Bus::keep_open);
-        work()
     }
 
     pub fn edited(&mut self, result: Result<String, String>) {
