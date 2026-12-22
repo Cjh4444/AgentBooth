@@ -10,7 +10,11 @@ use std::{
 use ratatui::style::{Color, Style};
 use serde_json::Value;
 
-use crate::{bus::now, history::valid_id, text::dim};
+use crate::{
+    bus::now,
+    history::valid_id,
+    text::{Spans, dim},
+};
 
 /// How much of the end of a transcript is searched.
 const TAIL: u64 = 2 << 20;
@@ -48,8 +52,9 @@ impl Cache {
         }
     }
 
-    pub fn text(&self) -> Option<(String, Style)> {
-        self.kept.map(|k| shown(k, now()))
+    pub fn text(&self) -> Option<Spans> {
+        let (text, style) = shown(self.kept?, now());
+        Some(crate::status::labelled("cache", text, style))
     }
 }
 
@@ -57,10 +62,10 @@ fn shown(kept: Kept, now: i64) -> (String, Style) {
     // A clock that is off can't add time.
     let left = (kept.until - now).min(kept.ttl) / 1000;
     if left <= 0 {
-        return ("cache expired".into(), dim());
+        return ("expired".into(), dim());
     }
     let color = if left * 1000 <= kept.ttl / 10 { Color::Yellow } else { Color::Green };
-    let text = if left >= 60 { format!("cache {}m", left / 60) } else { format!("cache {left}s") };
+    let text = if left >= 60 { format!("{}m", left / 60) } else { format!("{left}s") };
     (text, Style::new().fg(color))
 }
 
@@ -149,11 +154,11 @@ mod tests {
     fn counts_down_and_says_when_it_is_over() {
         let kept = Kept { until: 3_600_000, ttl: 3_600_000 };
         let at = |now| shown(kept, now);
-        assert_eq!(at(0), ("cache 60m".into(), Style::new().fg(Color::Green)));
-        assert_eq!(at(-9_999_999).0, "cache 60m", "the clock was wrong");
-        assert_eq!(at(3_300_000), ("cache 5m".into(), Style::new().fg(Color::Yellow)));
-        assert_eq!(at(3_559_000).0, "cache 41s");
-        assert_eq!(at(3_600_000).0, "cache expired");
+        assert_eq!(at(0), ("60m".into(), Style::new().fg(Color::Green)));
+        assert_eq!(at(-9_999_999).0, "60m", "the clock was wrong");
+        assert_eq!(at(3_300_000), ("5m".into(), Style::new().fg(Color::Yellow)));
+        assert_eq!(at(3_559_000).0, "41s");
+        assert_eq!(at(3_600_000).0, "expired");
     }
 
     #[test]

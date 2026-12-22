@@ -36,8 +36,8 @@ use crate::{
     panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
-    status::{self, Part, Status, compact, level},
-    text::{Action, Row, clean, dim, one_line, plain},
+    status::{Status, compact, labelled, level},
+    text::{Action, Row, Spans, clean, dim, one_line, plain},
     thumb::strip,
     transcript::{Item, Point, Transcript},
 };
@@ -101,6 +101,8 @@ pub struct App {
     pub context: Option<String>,
     handoff: Option<handoff::Handoff>,
     focused: bool,
+    /// Where the pointer is, to light up the button under it.
+    pointer: Option<ratatui::layout::Position>,
     /// Desktop notifications for the main loop to show.
     pub notify: Vec<String>,
     /// The unsent prompt, set aside while a question uses the editor.
@@ -182,6 +184,7 @@ impl App {
             context: None,
             handoff: None,
             focused: true,
+            pointer: None,
             notify: Vec::new(),
             draft: None,
             find: String::new(),
@@ -727,7 +730,8 @@ impl App {
         let (covered, waiting) = (self.covered(), self.panels.len());
         match event {
             Event::FocusGained => self.focused = true,
-            Event::FocusLost => self.focused = false,
+            Event::FocusLost => (self.focused, self.pointer) = (false, None),
+            Event::Mouse(m) if m.kind == MouseEventKind::Moved => self.pointer = Some((m.column, m.row).into()),
             event => self.user_event(event),
         }
         // A panel that was behind something shows only now, however long ago it came.
@@ -1428,6 +1432,15 @@ impl App {
     fn draw_row(&mut self, frame: &mut Frame, row: &Row, at: Rect, target: Option<Target>) {
         let line = Line::from_iter(row.spans.iter().map(|(s, style)| Span::styled(s.as_str(), *style)));
         frame.buffer_mut().set_line(at.x, at.y, &line, at.width);
+        let pointer = self.pointer;
+        let mut light_up = |r: Rect| {
+            if pointer.is_some_and(|p| r.contains(p)) {
+                frame.buffer_mut().set_style(r, Style::new().add_modifier(Modifier::REVERSED));
+            }
+        };
+        if matches!(target, Some(Target::Review(_))) {
+            light_up(at);
+        }
         if let Some(t) = target {
             self.targets.push((at, t));
         }
@@ -1435,6 +1448,7 @@ impl App {
             if cols.start < usize::from(at.width) {
                 let width = cols.len().min(usize::from(at.width) - cols.start);
                 let r = Rect::new(at.x + cols.start as u16, at.y, width as u16, 1);
+                light_up(r);
                 self.targets.push((r, Target::Row(action.clone())));
             }
         }
@@ -1557,7 +1571,7 @@ impl App {
     }
 
     /// One named part of the status line, if there's something to show.
-    fn segment(&self, name: &str) -> Option<Part> {
+    fn segment(&self, name: &str) -> Option<Spans> {
         let setting = |category| {
             let option = self.options.iter().find(|o| o.category.as_ref() == Some(&category));
             let (_, choices, current) = option.and_then(choices)?;
@@ -1566,8 +1580,8 @@ impl App {
         };
         let color = |c| Style::new().fg(c);
         match name {
-            "agent" => Some((self.name().to_owned(), color(Color::Cyan).add_modifier(Modifier::BOLD))),
-            "unread" => (self.news.unread > 0).then(|| (format!("✉ {}", self.news.unread), color(Color::Yellow))),
+            "agent" => Some(vec![(self.name().to_owned(), color(Color::Green).add_modifier(Modifier::BOLD))]),
+            "unread" => (self.news.unread > 0).then(|| vec![(format!("✉ {}", self.news.unread), color(Color::Yellow))]),
             "model" => {
                 let chosen = setting(SessionConfigOptionCategory::Model)?;
                 // "Default" doesn't say which model that is, but the replies do.
@@ -1576,20 +1590,33 @@ impl App {
                     None if chosen.starts_with("Default") => "default model".into(),
                     _ => chosen,
                 };
-                Some((name, color(Color::Magenta)))
+                Some(vec![(name, color(Color::Magenta))])
             }
-            "mode" => Some((setting(SessionConfigOptionCategory::Mode)?, Style::new())),
+            "mode" => {
+                let mode = setting(SessionConfigOptionCategory::Mode)?;
+                let style = match mode.to_lowercase() {
+                    m if m.contains("auto") => color(Color::Yellow),
+                    m if m.contains("plan") => color(Color::Cyan),
+                    _ => color(Color::Magenta),
+                };
+                Some(vec![(format!("▸▸ {mode}"), style), (" (shift+tab to cycle)".into(), color(Color::Gray))])
+            }
             // While the agent works, each request renews it.
             "cache" => self.cache.text().filter(|_| self.state != State::Working),
             "context" => {
                 let (used, size) = self.usage.filter(|(_, size)| *size > 0)?;
                 let percent = used.saturating_mul(100).div_ceil(size);
-                Some((format!("{percent}% context ({}/{})", compact(used), compact(size)), level(percent)))
+                let mut part = labelled("ctx", compact(used), level(percent));
+                part.push((format!("/{}", compact(size)), dim()));
+                Some(part)
             }
             "folder" => {
                 let folder = self.cwd.file_name().map(|n| one_line(&n.to_string_lossy())).unwrap_or_default();
-                let text = if self.branch.is_empty() { folder } else { format!("{folder} ({})", self.branch) };
-                Some((text, color(Color::LightBlue)))
+                let mut part = vec![(folder, color(Color::Cyan))];
+                if !self.branch.is_empty() {
+                    part.push((format!(" ({})", self.branch), color(Color::LightBlue)));
+                }
+                Some(part)
             }
             _ => None,
         }
@@ -1608,7 +1635,7 @@ impl App {
         let right = Line::styled(format!("{state} "), Style::new().fg(color)).right_aligned();
         // Always the same room for the state, so the prompt box doesn't move when it changes.
         let first = width.saturating_sub(STATE_ROOM + 2);
-        (status::rows(self.status.parts(|name| self.segment(name)), first, width - 2), right)
+        (self.status.rows(|name| self.segment(name), first, width - 2), right)
     }
 }
 

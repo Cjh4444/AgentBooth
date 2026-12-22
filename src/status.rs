@@ -21,8 +21,8 @@ use crate::text::{Row, Spans, dim, one_line, spans_width, wrap};
 const TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_BYTES: u64 = 4096;
 const OUTPUT_CHARS: usize = 40;
-const NAMES: [&str; 8] = ["agent", "unread", "model", "mode", "context", "cache", "usage", "folder"];
-const BETWEEN: &str = " · ";
+const NAMES: [&str; 8] = ["agent", "unread", "folder", "model", "context", "cache", "usage", "mode"];
+const BETWEEN: &str = "  ";
 /// The plan windows Claude Code names, and what to call them.
 const WINDOWS: [(&str, &str); 4] =
     [("five_hour", "5h"), ("seven_day", "7d"), ("seven_day_opus", "Opus 7d"), ("seven_day_sonnet", "Sonnet 7d")];
@@ -85,31 +85,44 @@ impl Status {
         }
     }
 
-    /// The parts to show, in order. `named` gives the ones the app knows.
-    pub fn parts(&self, named: impl Fn(&str) -> Option<Part>) -> Vec<Part> {
-        let parts = self.items.iter().flat_map(|item| match item {
-            Item::Name("usage") => self.reported.parts(),
-            Item::Name(name) => named(name).into_iter().collect(),
-            Item::Command(r) => vec![(r.shown.clone(), dim())],
-        });
-        parts.filter(|(text, _)| !text.is_empty()).collect()
+    /// The rows to show. The first has only `first` columns. `named` gives the parts
+    /// the app knows. The mode gets a row of its own when it comes last.
+    pub fn rows(&self, named: impl Fn(&str) -> Option<Spans>, first: usize, width: usize) -> Vec<Row> {
+        let part = |item: &Item| match item {
+            Item::Name("usage") => self.reported.part(),
+            Item::Name(name) => named(name),
+            Item::Command(r) => Some(vec![(r.shown.clone(), dim())]),
+        };
+        let parts = |items: &[Item]| items.iter().filter_map(part).filter(|p| spans_width(p) > 0).collect();
+        match self.items.split_last() {
+            Some((mode @ Item::Name("mode"), rest)) if !rest.is_empty() => {
+                let mut rows = fill(parts(rest), first, width);
+                if let Some(mode) = part(mode) {
+                    rows.extend(fill(vec![mode], width, width));
+                }
+                rows
+            }
+            _ => fill(parts(&self.items), first, width),
+        }
     }
 }
 
-/// One piece of the line and its color.
-pub type Part = (String, Style);
+/// A dim name and its value.
+pub fn labelled(name: &str, value: String, style: Style) -> Spans {
+    vec![(format!("{name}:"), Style::new().fg(Color::Gray)), (value, style)]
+}
 
-/// Put the parts on as many rows as they need. The first has only `first` columns.
-pub fn rows(parts: Vec<Part>, first: usize, width: usize) -> Vec<Row> {
+/// Put parts on as many rows as they need.
+fn fill(parts: Vec<Spans>, first: usize, width: usize) -> Vec<Row> {
     let (mut rows, mut line, mut room) = (Vec::new(), Spans::new(), first);
     for part in parts {
-        let size = spans_width(&vec![part.clone()]);
+        let size = spans_width(&part);
         let gap = if line.is_empty() { 0 } else { BETWEEN.chars().count() };
         if spans_width(&line) + gap + size > room {
             rows.push(Row::new(std::mem::take(&mut line)));
             room = width;
             if size > width {
-                let mut pieces = wrap(&vec![part], width, true);
+                let mut pieces = wrap(&part, width, true);
                 line = pieces.pop().unwrap_or_default().spans;
                 rows.extend(pieces);
                 continue;
@@ -117,17 +130,17 @@ pub fn rows(parts: Vec<Part>, first: usize, width: usize) -> Vec<Row> {
         } else if gap > 0 {
             line.push((BETWEEN.into(), dim()));
         }
-        line.push(part);
+        line.extend(part);
     }
     rows.push(Row::new(line));
     rows
 }
 
-/// Green, then yellow, then red as something fills up.
+/// Cyan, then yellow, then red as something fills up.
 pub fn level(percent: u64) -> Style {
     Style::new().fg(match percent {
-        0..60 => Color::Green,
-        60..85 => Color::Yellow,
+        0..60 => Color::Cyan,
+        60..90 => Color::Yellow,
         _ => Color::Red,
     })
 }
@@ -141,8 +154,15 @@ pub struct Reported {
     /// Whether the agent says how full its context is, which tells more than a turn's tokens.
     context: bool,
     tokens: Option<u64>,
-    /// Percent used and when that starts over, in Unix seconds if known, in the order of `WINDOWS`.
-    plan: [Option<(u64, Option<i64>)>; WINDOWS.len()],
+    /// In the order of `WINDOWS`.
+    plan: [Option<Limit>; WINDOWS.len()],
+}
+
+struct Limit {
+    /// Percent.
+    used: u64,
+    /// When it starts over, in Unix seconds and as the day and time on the user's clock.
+    resets: Option<(i64, String, String)>,
 }
 
 impl Reported {
@@ -161,8 +181,11 @@ impl Reported {
                 named.and_then(|l| l[field].as_f64()).or_else(|| limit["unifiedWindows"][window][field].as_f64())
             };
             if let Some(used) = number("utilization").filter(|n| n.is_finite() && *n >= 0.0) {
-                let resets = number("resetsAt").map(|n| n as i64);
-                *slot = Some(((used * 100.0).round().min(999.0) as u64, resets));
+                let resets = number("resetsAt").and_then(|n| {
+                    let (day, time) = local(n as i64)?;
+                    Some((n as i64, day, time))
+                });
+                *slot = Some(Limit { used: (used * 100.0).round().min(999.0) as u64, resets });
             }
         }
     }
@@ -178,19 +201,61 @@ impl Reported {
         }
     }
 
-    fn parts(&self) -> Vec<Part> {
-        self.parts_at(crate::bus::now() / 1000)
+    fn part(&self) -> Option<Spans> {
+        self.part_at(crate::bus::now() / 1000)
     }
 
     /// Without plan windows that have started over by `now`: their numbers are out of date.
-    fn parts_at(&self, now: i64) -> Vec<Part> {
-        let tokens = self.tokens.filter(|_| !self.context).map(|n| (format!("{} tokens", compact(n)), Style::new()));
-        let plan = self.plan.iter().zip(WINDOWS).filter_map(|(plan, (_, label))| {
-            let (used, _) = plan.filter(|(_, resets)| resets.is_none_or(|at| at > now))?;
-            Some((format!("{label} limit {used}%"), level(used)))
-        });
-        tokens.into_iter().chain(plan).collect()
+    fn part_at(&self, now: i64) -> Option<Spans> {
+        let mut out = Spans::new();
+        if let Some(n) = self.tokens.filter(|_| !self.context) {
+            out = labelled("tokens", compact(n), Style::new().fg(Color::Cyan));
+        }
+        let current = self.plan.iter().zip(WINDOWS).filter_map(|(limit, (_, label))| Some((limit.as_ref()?, label)));
+        let mut open = false;
+        for (limit, label) in current.filter(|(l, _)| l.resets.as_ref().is_none_or(|(at, ..)| *at > now)) {
+            let before = if open { " " } else { if out.is_empty() { "[" } else { "  [" } };
+            open = true;
+            let style = level(limit.used);
+            out.push((before.into(), dim()));
+            out.push((format!("{label}:"), Style::new().fg(Color::Yellow)));
+            out.push((format!("{}%", limit.used), style));
+            if let Some((at, day, time)) = &limit.resets {
+                // A time alone would be unclear once it's a day away.
+                let day = if at - now >= 20 * 3600 { format!("{day} ") } else { String::new() };
+                let text = format!("({}→{day}{time})", span(at - now));
+                out.push((text, if limit.used < 60 { dim() } else { style }));
+            }
+        }
+        if open {
+            out.push(("]".into(), dim()));
+        }
+        (!out.is_empty()).then_some(out)
     }
+}
+
+/// "2d1h", "2h22m" or "5m".
+fn span(seconds: i64) -> String {
+    let minutes = seconds.max(0) / 60;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h{m}m"),
+        (d, h, _) => format!("{d}d{h}h"),
+    }
+}
+
+/// The day and time on the user's clock, such as "Wed" and "10pm". SQLite knows the time zone.
+fn local(at: i64) -> Option<(String, String)> {
+    let clock: String = rusqlite::Connection::open_in_memory()
+        .ok()?
+        .query_row("SELECT strftime('%w %H %M', ?1, 'unixepoch', 'localtime')", [at.checked_add(30)?], |r| r.get(0))
+        .ok()?;
+    let mut numbers = clock.split(' ').filter_map(|n| n.parse::<usize>().ok());
+    let (day, hour, minute) = (numbers.next()?, numbers.next()?, numbers.next()?);
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].get(day)?;
+    let half = if hour < 12 { "am" } else { "pm" };
+    let hour = (hour + 11) % 12 + 1;
+    Some(((*day).into(), if minute == 0 { format!("{hour}{half}") } else { format!("{hour}:{minute:02}{half}") }))
 }
 
 /// "Opus 5.6" from `claude-opus-5-6`. `None` for anything of another form.
@@ -296,13 +361,13 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn joined(parts: Vec<Part>) -> String {
-        parts.into_iter().map(|(text, _)| text).collect::<Vec<_>>().join(BETWEEN)
+    fn joined(part: Option<Spans>) -> String {
+        part.into_iter().flatten().map(|(text, _)| text).collect()
     }
 
     impl Reported {
         fn text_at(&self, now: i64) -> String {
-            joined(self.parts_at(now))
+            joined(self.part_at(now))
         }
         fn text(&self) -> String {
             self.text_at(0)
@@ -350,9 +415,9 @@ mod tests {
         let config: crate::config::Config =
             toml::from_str("status = [\"folder\", { command = [\"echo\", \"hi\"], every = 60 }, \"agent\"]").unwrap();
         let mut status = Status::new(&config.status.unwrap()).unwrap();
-        let line = |s: &Status| joined(s.parts(|n| Some((n.to_owned(), Style::new()))));
+        let line = |s: &Status| s.rows(|n| Some(vec![(n.to_owned(), Style::new())]), 99, 99)[0].slice(0..99);
         status.poll();
-        assert_eq!(line(&status), "folder · agent", "nothing is waited for");
+        assert_eq!(line(&status), "folder  agent", "nothing is waited for");
         for _ in 0..500 {
             tokio::time::sleep(Duration::from_millis(10)).await;
             status.poll();
@@ -360,7 +425,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(line(&status), "folder · hi · agent");
+        assert_eq!(line(&status), "folder  hi  agent");
     }
 
     #[test]
@@ -384,7 +449,7 @@ mod tests {
         r.take_response(&response);
         r.take_update(&update(json!({"rateLimitType": "five_hour", "utilization": 0.25, "email": "me@example.com",
             "unifiedWindows": {"seven_day": {"utilization": 0.5}, "me@example.com": {"utilization": 1}}})));
-        let text = "12.3k tokens · 5h limit 25% · 7d limit 50%";
+        let text = "tokens:12.3k  [5h:25% 7d:50%]";
         assert_eq!(r.text(), text);
         for junk in [
             json!("me@example.com"),
@@ -405,9 +470,13 @@ mod tests {
             "seven_day_opus": {"utilization": 0.1, "resetsAt": "soon"}}});
         let update = json!({"used": 1, "size": 2, "_meta": {"_claude/rateLimit": limit}});
         r.take_update(&serde_json::from_value(update).unwrap());
-        assert_eq!(r.text_at(999), "5h limit 90% · 7d limit 50% · Opus 7d limit 10%");
-        assert_eq!(r.text_at(1000), "7d limit 50% · Opus 7d limit 10%");
-        assert_eq!(r.text_at(2000), "Opus 7d limit 10%", "no usable reset time was given");
+        let (_, soon) = local(1000).unwrap();
+        let (day, later) = local(2000).unwrap();
+        assert_eq!(r.text_at(400), format!("[5h:90%(10m→{soon}) 7d:50%(26m→{later}) Opus 7d:10%]"));
+        assert!(r.text_at(-200_000).contains(&format!("7d:50%(2d8h→{day} {later})")));
+        assert_eq!(r.text_at(1000), format!("[7d:50%(16m→{later}) Opus 7d:10%]"));
+        assert_eq!(r.text_at(2000), "[Opus 7d:10%]", "no usable reset time was given");
+        assert_eq!([59, 8520, 176_400].map(span), ["0m", "2h22m", "2d1h"]);
     }
 
     #[test]
@@ -418,13 +487,13 @@ mod tests {
         )
         .unwrap();
         r.take_response(&response);
-        assert_eq!(r.text(), "900 tokens");
+        assert_eq!(r.text(), "tokens:900");
         r.take_response(
             &serde_json::from_value(json!({"stopReason": "end_turn", "usage":
             {"totalTokens": 0, "inputTokens": 0, "outputTokens": 0}}))
             .unwrap(),
         );
-        assert_eq!(r.text(), "900 tokens", "0 says nothing");
+        assert_eq!(r.text(), "tokens:900", "0 says nothing");
         r.take_update(&serde_json::from_value(json!({"used": 1, "size": 2})).unwrap());
         assert_eq!(r.text(), "", "the context says more");
     }
@@ -447,11 +516,11 @@ mod tests {
     #[test]
     fn parts_that_do_not_fit_go_on_another_row() {
         let lines = |first, width| -> Vec<String> {
-            let parts = ["agent", "Opus 5.6", "a very long folder"].map(|p| (p.to_owned(), Style::new())).to_vec();
-            rows(parts, first, width).iter().map(|r| r.slice(0..99)).collect()
+            let parts = ["agent", "Opus 5.6", "a very long folder"].map(|p| vec![(p.to_owned(), Style::new())]);
+            fill(parts.to_vec(), first, width).iter().map(|r| r.slice(0..99)).collect()
         };
-        assert_eq!(lines(40, 40), ["agent · Opus 5.6 · a very long folder"]);
-        assert_eq!(lines(10, 30), ["agent", "Opus 5.6 · a very long folder"]);
+        assert_eq!(lines(40, 40), ["agent  Opus 5.6  a very long folder"]);
+        assert_eq!(lines(10, 30), ["agent", "Opus 5.6  a very long folder"]);
         assert_eq!(lines(3, 11), ["", "agent", "Opus 5.6", "a very long", "folder"]);
     }
 }

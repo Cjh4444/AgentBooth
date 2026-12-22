@@ -836,7 +836,7 @@ async fn usage_from_the_wire_shows_on_the_status_line() {
     l.rig.screen = Terminal::new(TestBackend::new(100, 20)).unwrap();
     l.see("Auto").await;
     l.prompt("usage");
-    l.see("50% context (50/100) · 5h limit 40%").await;
+    l.see("ctx:50/100  [5h:40%]").await;
 }
 
 #[test]
@@ -844,11 +844,11 @@ fn status_line_follows_config_and_survives_absurd_numbers() {
     let mut r = Rig::new(80, 10);
     let update = json!({"sessionUpdate": "usage_update", "used": u64::MAX, "size": 100});
     r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(update).unwrap())));
-    assert!(r.draw().join("\n").contains("% context"));
+    assert!(r.draw().join("\n").contains("ctx:"));
     let order: Vec<crate::status::Segment> = serde_json::from_value(json!(["folder", "agent"])).unwrap();
     r.app.status = Status::new(&order).unwrap();
     let screen = r.draw().join("\n");
-    assert!(screen.contains("mock") && !screen.contains("context"), "{screen}");
+    assert!(screen.contains("mock") && !screen.contains("ctx:"), "{screen}");
 }
 
 #[test]
@@ -856,7 +856,9 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
     let mut r = Rig::new(44, 20);
     let options = json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
         "currentValue": "default", "options": [
-            {"value": "default", "name": "Default (recommended)"}, {"value": "opus", "name": "Opus"}]}]);
+            {"value": "default", "name": "Default (recommended)"}, {"value": "opus", "name": "Opus"}]},
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "auto",
+            "options": [{"value": "auto", "name": "Auto"}]}]);
     let options: Vec<SessionConfigOption> = serde_json::from_value(options).unwrap();
     r.app.agent_event(FromAgent::Ready { session: "s1".into(), options: options.clone() });
     assert!(r.draw().join("\n").contains("default model"));
@@ -866,13 +868,34 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
     r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(update).unwrap())));
     let screen = r.draw();
     let all = screen.join("\n");
-    for part in ["mock · Opus 5.6", "8% context (79.3k/1M)", "5h limit 25%", "7d limit 90%", "ready"] {
+    for part in ["Opus 5.6", "ctx:79.3k/1M", "[5h:25% 7d:90%]", "ready"] {
         assert!(all.contains(part), "{part} is missing:\n{all}");
     }
+    assert!(screen[19].starts_with(" ▸▸ Auto (shift+tab to cycle)"), "{all}");
     let color = |r: &Rig, text| r.screen.backend().buffer()[find(&screen, text)].fg;
-    assert_eq!((color(&r, "8% context"), color(&r, "7d limit")), (Color::Green, Color::Red));
+    assert_eq!((color(&r, "79.3k"), color(&r, "90%")), (Color::Cyan, Color::Red));
     r.app.agent_event(FromAgent::Options(options));
     assert!(!r.draw().join("\n").contains("Opus 5.6"), "the model may have changed");
+}
+
+#[test]
+fn the_button_under_the_pointer_lights_up() {
+    let mut r = Rig::new(60, 20);
+    r.say("```sh\nls\n```");
+    let (x, y) = find(&r.draw(), "[ Copy ]");
+    let lit = |r: &mut Rig| {
+        r.draw();
+        let cells = r.screen.backend().buffer().content().iter();
+        cells.filter(|c| c.modifier.contains(Modifier::REVERSED)).map(|c| c.symbol()).collect::<String>()
+    };
+    assert_eq!(lit(&mut r), "");
+    r.mouse(MouseEventKind::Moved, x + 3, y);
+    assert_eq!(lit(&mut r), "[ Copy ]");
+    r.mouse(MouseEventKind::Moved, x, y + 1);
+    assert_eq!(lit(&mut r), "");
+    r.mouse(MouseEventKind::Moved, x, y);
+    r.app.input(Event::FocusLost);
+    assert_eq!(lit(&mut r), "", "the pointer may have left the window");
 }
 
 #[test]

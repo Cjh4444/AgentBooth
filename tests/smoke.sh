@@ -109,7 +109,7 @@ see ready
 # The server already has the test environment, so a second window gets it too.
 $S new-session -d -s other -x 60 -y 30 "'$root/target/debug/acpx' mock --name helper; sleep 30"
 T=other
-see "helper ·"; see ready
+see "helper  "; see ready
 T=main
 type_in "tell helper greetings-from-mock"
 see "Sent #1"
