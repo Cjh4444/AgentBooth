@@ -316,7 +316,7 @@ impl Grid {
 }
 
 /// `text` in at most `width` columns, ending in … if it was cut.
-fn cut(text: &str, width: usize) -> String {
+pub fn cut(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }

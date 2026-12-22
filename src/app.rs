@@ -41,7 +41,7 @@ use crate::{
     review::{Origin, Review, Verdict},
     run,
     status::{Status, compact, labelled, level},
-    text::{Action, Row, Spans, clean, dim, one_line, plain},
+    text::{Action, Row, Spans, clean, dim, lines, one_line, plain},
     thumb::strip,
     transcript::{Item, Point, Transcript},
 };
@@ -488,7 +488,8 @@ impl App {
                 if let Some(once) = self.own_tool(&request) {
                     return reply(Some(once));
                 }
-                self.panels.push_back(Box::new(Panel::permission(*request, reply)));
+                let known = self.transcript.tool_title(&request.tool_call.tool_call_id.to_string());
+                self.panels.push_back(Box::new(Panel::permission(*request, known, reply)));
                 if self.panels.len() == 1 {
                     self.review_plan();
                 }
@@ -970,6 +971,7 @@ impl App {
         match k.code {
             KeyCode::PageUp => return self.scroll(-(self.view.height as isize - 2)),
             KeyCode::PageDown => return self.scroll(self.view.height as isize - 2),
+            KeyCode::Char('o') if ctrl => return self.transcript.toggle_all(),
             KeyCode::Char('y') if ctrl => {
                 return match self.transcript.last_copy() {
                     Some(text) => self.copy(&text),
@@ -1198,13 +1200,15 @@ impl App {
             return;
         }
         // Text streamed since the last draw has no rows yet.
-        self.rows = self.transcript.layout(width);
+        self.lay_out(width);
         let above = if value.is_empty() { self.selection.as_ref().filter(|s| s.moved).map(|s| s.from.0) } else { None };
         let hit = self
             .transcript
             .find(&self.find, above.unwrap_or(self.rows))
             .or_else(|| above.and_then(|_| self.transcript.find(&self.find, self.rows)));
         let Some((first, last)) = hit else { return self.say(&format!("No match for {}", self.find)) };
+        // It may have opened a call.
+        self.rows = self.transcript.layout(width);
         self.selection = Some(Selection { from: (first, 0), to: (last, width), target: None, moved: true });
         self.top = Some(first.saturating_sub(2));
         self.scroll(0);
@@ -1445,6 +1449,10 @@ impl App {
             Target::Row(Action::Toggle(i)) => {
                 self.top = Some(self.first_row());
                 self.transcript.toggle(i);
+            }
+            Target::Row(Action::Group(i)) => {
+                self.top = Some(self.first_row());
+                self.transcript.toggle_group(i);
             }
             Target::Option(i) => {
                 // As with keys, a click just after it shows was meant for something else.
@@ -1689,12 +1697,29 @@ impl App {
         }
     }
 
+    /// Lay out the conversation, keeping what the user is looking at and has selected in place.
+    fn lay_out(&mut self, width: usize) {
+        let top = self.top.map(|row| self.transcript.hold(row));
+        let ends = self.selection.as_ref().map(|s| [s.from.0, s.to.0].map(|row| self.transcript.hold(row)));
+        self.rows = self.transcript.layout(width);
+        if let Some(top) = top {
+            self.top = Some(self.transcript.view_of(&top));
+            self.scroll(0);
+        }
+        if let (Some(ends), Some(s)) = (ends, &mut self.selection) {
+            match ends.map(|end| self.transcript.row_of(&end)) {
+                [Some(from), Some(to)] => (s.from.0, s.to.0) = (from, to),
+                _ => self.selection = None,
+            }
+        }
+    }
+
     fn draw_transcript(&mut self, frame: &mut Frame, view: Rect) {
         if self.view.width != view.width {
             self.selection = None;
         }
         self.view = view;
-        self.rows = self.transcript.layout(view.width.into());
+        self.lay_out(view.width.into());
         let first = self.first_row();
         let visible: Vec<(usize, Row)> =
             self.transcript.rows(first..first + usize::from(view.height)).map(|(n, r)| (n, r.clone())).collect();
@@ -1755,7 +1780,7 @@ impl App {
         let mut rows: Vec<(Row, Option<Target>)> =
             body.into_iter().skip(p.scroll).take(space).map(|r| (r, None)).collect();
         if below > 0 || p.scroll > 0 {
-            let note = format!("↕ scroll here for the rest ({below} lines below)");
+            let note = format!("↕ scroll here for the rest ({} below)", lines(below));
             rows.push((Row::new(vec![(note, Style::new().fg(Color::Yellow))]), None));
         } else if !rows.is_empty() && !options.is_empty() {
             rows.push((Row::default(), None));
@@ -1898,6 +1923,7 @@ ctrl+f or :find <words> searches this conversation, :find again goes older
 :new <agent> starts another agent in this window, and the others go on · :close stops the one you see
 :reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
+click a tool call to open or fold it · ctrl+o opens or folds them all, and new ones follow
 drag to select and copy · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists booth's own";
 

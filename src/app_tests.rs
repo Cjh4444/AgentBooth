@@ -2433,3 +2433,123 @@ fn the_queue_never_offers_text_the_user_did_not_write_and_fits_a_narrow_window()
     let (_, y) = find(&screen, "1 queued · ↑ to edit");
     assert!(screen[usize::from(y)].ends_with('│'), "{screen:?}");
 }
+
+impl Rig {
+    fn call(&mut self, id: usize, title: &str, status: &str, output: &str) {
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": format!("c{id}"), "title": title, "status": status,
+            "content": [{"type": "content", "content": {"type": "text", "text": output}}]});
+        self.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(call).unwrap())));
+    }
+}
+
+#[test]
+fn an_approval_shows_the_whole_command_however_long_and_folded() {
+    let long = format!("echo {} && rm -rf ~/DANGER-AT-THE-END", "harmless words ".repeat(20));
+    let whole = |r: &mut Rig| {
+        let screen = r.draw().concat().replace([' ', '│'], "");
+        assert!(screen.contains("rm-rf~/DANGER-AT-THE-END"), "{}", r.draw().join("\n"));
+    };
+    let options = json!([{"optionId": "y", "name": "Yes", "kind": "allow_once"}]);
+    // The command may come as input, as the request's title, or only in the call made before.
+    for call in [
+        json!({"toolCallId": "c0", "title": "Run", "rawInput": {"command": long}}),
+        json!({"toolCallId": "c0", "title": long}),
+        json!({"toolCallId": "c0"}),
+        json!({"toolCallId": "c0", "title": "Run a command?"}),
+    ] {
+        let mut r = Rig::new(80, 40);
+        r.call(0, &long, "pending", "");
+        assert!(!r.draw().concat().contains("DANGER"), "the call itself is folded");
+        let request = json!({"sessionId": "s1", "toolCall": call, "options": options});
+        r.app.agent_event(FromAgent::Permission(Box::new(serde_json::from_value(request).unwrap()), Box::new(|_| ())));
+        whole(&mut r);
+        r.ctrl('o');
+        r.ctrl('o');
+        whole(&mut r);
+    }
+}
+
+#[test]
+fn clicking_a_call_or_a_group_opens_it_and_clicking_again_folds_it() {
+    let mut r = Rig::new(50, 24);
+    let command = format!("cargo test {} | tail", "--quiet ".repeat(12));
+    for i in 0..3 {
+        r.call(i, &command, "completed", &format!("output {i}"));
+    }
+    let folded = r.draw();
+    r.click("3 steps");
+    assert_eq!(r.draw().iter().filter(|l| l.contains("● cargo test") && l.contains("… ▸ 1 line")).count(), 3);
+    r.click("cargo test");
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("| tail") && screen.contains("output 0") && !screen.contains("output 1"), "{screen}");
+    r.click("cargo test");
+    r.click("▾ 3 steps");
+    assert_eq!(r.draw(), folded);
+    r.ctrl('o');
+    assert!(r.draw().join("").contains("output 1"));
+    r.ctrl('o');
+    assert_eq!(r.draw(), folded);
+}
+
+#[test]
+fn copying_a_folded_call_copies_the_whole_command() {
+    let mut r = Rig::new(40, 24);
+    let command = format!("echo {}done", "word ".repeat(20));
+    r.call(0, &command, "completed", "x");
+    let (x, y) = find(&r.draw(), "echo");
+    r.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    r.mouse(MouseEventKind::Drag(MouseButton::Left), 38, y);
+    r.mouse(MouseEventKind::Up(MouseButton::Left), 38, y);
+    assert_eq!(*r.copied.borrow(), [command]);
+}
+
+#[test]
+fn folding_does_not_move_what_is_being_read_and_the_end_is_still_followed() {
+    let mut r = Rig::new(60, 20);
+    r.call(0, "zero", "completed", "x");
+    r.call(1, "one", "in_progress", "x");
+    r.call(2, "two", "completed", "x");
+    let text: Vec<String> = (0..60).map(|i| format!("reading line {i}\n\n")).collect();
+    r.say(&text.concat());
+    assert!(r.draw().join("").contains("reading line 59"));
+    // Read from the middle, then have the calls above become one group.
+    (0..20).for_each(|_| r.mouse(MouseEventKind::ScrollUp, 5, 3));
+    let before = r.draw();
+    r.call(1, "one", "completed", "x");
+    assert_eq!(r.draw(), before);
+    // Calls that are themselves at the top of the view fold, and the text below them stays.
+    (3..6).for_each(|i| r.call(i, "later", if i == 4 { "in_progress" } else { "completed" }, "x"));
+    r.say(&text.concat().replace("reading", "second"));
+    r.click("↓ newest");
+    while !r.draw()[1].contains("○ later") {
+        r.app.scroll(-1);
+    }
+    let line = find(&r.draw(), "second line 0").1;
+    r.call(4, "later", "completed", "x");
+    let screen = r.draw();
+    assert!(screen.join("").contains("▸ 3 steps"));
+    assert_eq!(find(&screen, "second line 0").1, line);
+    r.click("↓ newest");
+    r.ctrl('o');
+    assert!(r.draw().join("").contains("second line 59"));
+    r.say(&"more\n\n".repeat(9));
+    r.say("the newest");
+    assert!(r.draw().join("").contains("the newest"));
+}
+
+#[test]
+fn find_opens_a_folded_call_and_brings_it_into_view() {
+    let mut r = Rig::new(60, 20);
+    for i in 0..4 {
+        r.call(i, &format!("run {i}"), "completed", if i == 1 { "hidden treasure" } else { "x" });
+    }
+    r.say(&"later text\n\n".repeat(60));
+    assert!(!r.draw().join("").contains("run"));
+    r.kind(":find treasure");
+    r.press(KeyCode::Enter);
+    let screen = r.draw().join("\n");
+    assert!(!screen.contains("● run 2") && screen.contains("hidden treasure"), "{screen}");
+    let (x, y) = find(&r.draw(), "hidden");
+    let lit = r.screen.backend().buffer()[(x, y)].modifier;
+    assert!(lit.contains(Modifier::REVERSED), "the match is selected");
+}

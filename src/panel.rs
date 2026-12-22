@@ -7,6 +7,7 @@ use agent_client_protocol::v1::schema::{
 };
 use ratatui::style::Style;
 use serde_json::Value as Json;
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     agent::{Answers, Reply},
@@ -16,6 +17,8 @@ use crate::{
 
 /// Keys typed as an approval appears were meant for the prompt, so they don't count.
 const SETTLE: Duration = Duration::from_millis(500);
+/// Columns the border needs beside the title, for "Allow?" and "(+10 waiting)".
+const BORDER: usize = 24;
 
 pub struct Panel {
     pub title: String,
@@ -35,7 +38,7 @@ pub struct Panel {
 enum Body {
     None,
     Text(String),
-    Tool { command: Option<String>, text: String, diffs: Vec<(String, String, String)> },
+    Tool { titles: Vec<String>, command: Option<String>, text: String, diffs: Vec<(String, String, String)> },
 }
 
 enum Kind {
@@ -90,7 +93,8 @@ impl Panel {
         }
     }
 
-    pub fn permission(r: RequestPermissionRequest, reply: Reply<String>) -> Self {
+    /// `known` is what the conversation calls the tool call, where it may be cut or folded away.
+    pub fn permission(r: RequestPermissionRequest, known: Option<&str>, reply: Reply<String>) -> Self {
         let fields = r.tool_call.fields;
         let (text, diffs) = tool_body(&fields.content.unwrap_or_default());
         let (mut command, mut extra, mut plan) = (None, None, None);
@@ -111,8 +115,13 @@ impl Panel {
         let reject = r.options.iter().find(|o| o.kind == PermissionOptionKind::RejectOnce);
         let reject = reject.map(|o| o.option_id.to_string());
         let options = r.options.iter().map(|o| (one_line(&o.name), o.option_id.to_string())).collect();
-        let title = one_line(fields.title.as_deref().unwrap_or("Use a tool"));
-        let body = Body::Tool { command, text: text.join("\n\n"), diffs };
+        let title = one_line(fields.title.as_deref().or(known).unwrap_or("Use a tool"));
+        let mut titles = vec![title.clone()];
+        titles.extend(known.filter(|k| *k != title).map(str::to_owned));
+        // The command box shows it already.
+        let boxed = command.as_deref().map(one_line);
+        titles.retain(|t| boxed.as_deref() != Some(t.trim_matches('`')));
+        let body = Body::Tool { titles, command, text: text.join("\n\n"), diffs };
         let mut panel = Self::new(title, body, options, Kind::Permission { reply, reject });
         panel.ready += SETTLE;
         let review = if plan.is_some() { "r to comment on it · " } else { "" };
@@ -192,8 +201,11 @@ impl Panel {
         match &self.body {
             Body::None => Vec::new(),
             Body::Text(t) => plain(t, Style::new(), width),
-            Body::Tool { command, text, diffs } => {
-                let mut rows: Vec<Row> = command.iter().flat_map(|c| copy_box("command", c, width)).collect();
+            Body::Tool { titles, command, text, diffs } => {
+                // The border has room for one short title. Whatever is being allowed must show in full.
+                let hidden = titles.iter().filter(|t| **t != self.title || t.width() + BORDER > width);
+                let mut rows: Vec<Row> = hidden.flat_map(|t| plain(t, Style::new(), width)).collect();
+                rows.extend(command.iter().flat_map(|c| copy_box("command", c, width)));
                 rows.extend(diffs.iter().flat_map(|d| diff_rows(d, width)));
                 rows.extend(markdown(text, width));
                 rows

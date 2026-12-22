@@ -12,7 +12,9 @@ pub type Spans = Vec<(String, Style)>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Copy(Arc<str>),
+    /// Open or fold one entry, or the group of calls it is in.
     Toggle(usize),
+    Group(usize),
 }
 
 /// One terminal row. `content` is the column range holding real text, so a
@@ -23,6 +25,8 @@ pub struct Row {
     pub spans: Spans,
     pub content: Range<usize>,
     pub join: Option<&'static str>,
+    /// What a row that was cut leaves out after its content.
+    pub rest: String,
     pub hits: Vec<(Range<usize>, Action)>,
 }
 
@@ -44,6 +48,7 @@ impl Row {
 
     /// The content between two columns.
     pub fn slice(&self, cols: Range<usize>) -> String {
+        let all = cols.clone();
         let cols = cols.start.max(self.content.start)..cols.end.min(self.content.end);
         let (mut out, mut at) = (String::new(), 0);
         for g in self.spans.iter().flat_map(|(s, _)| s.graphemes(true)) {
@@ -51,6 +56,10 @@ impl Row {
                 out.push_str(g);
             }
             at += g.width();
+        }
+        // The … stands for the rest, so selecting it copies that.
+        if all.contains(&self.content.end) {
+            out.push_str(&self.rest);
         }
         out
     }
@@ -144,6 +153,10 @@ pub fn wrap(spans: &Spans, width: usize, words: bool) -> Vec<Row> {
 
 pub fn plain(text: &str, style: Style, width: usize) -> Vec<Row> {
     text.split('\n').flat_map(|l| wrap(&vec![(l.replace('\t', "    "), style)], width, true)).collect()
+}
+
+pub fn lines(count: usize) -> String {
+    format!("{count} line{}", if count == 1 { "" } else { "s" })
 }
 
 pub fn dim() -> Style {
