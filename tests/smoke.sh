@@ -69,7 +69,8 @@ $S send-keys -t $T Enter
 $S send-keys -t $T C-v
 see "[image 1]"
 $S send-keys -t $T C-g
-see "added in the editor"
+# The plan above also says "added in the editor", and a key pressed before the editor closes is lost.
+see "[image 1]2. added"
 $S send-keys -t $T Enter
 see "got text resource_link image"
 
