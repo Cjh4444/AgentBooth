@@ -769,7 +769,7 @@ impl App {
             Event::Mouse(m) => self.mouse(m),
             // Some terminals paste an image as nothing at all.
             Event::Paste(t) if t.is_empty() && self.panels.is_empty() => self.paste_image(),
-            Event::Paste(t) if self.takes_image() && self.attach.paste_file(&t) => {}
+            Event::Paste(t) if self.takes_image() && self.attach.paste_file(&t) => self.say("Reading the image..."),
             Event::Paste(t) if self.panels.front().is_none_or(|p| p.takes_text()) => {
                 self.composer.insert(&clean_paste(&t));
             }

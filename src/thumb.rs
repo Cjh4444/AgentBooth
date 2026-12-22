@@ -37,6 +37,27 @@ impl Shrink {
         }
     }
 
+    /// Read a PNG a row at a time, so a small file can't unpack into a lot of memory.
+    fn read(png: &[u8], side: usize) -> Option<Self> {
+        let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png), png::Limits { bytes: 16 << 20 });
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info().ok()?;
+        let size = (reader.info().width as usize, reader.info().height as usize);
+        if reader.info().interlaced || size.0.checked_mul(size.1).is_none_or(|n| n == 0 || n > PIXELS) {
+            return None;
+        }
+        let samples = reader.output_color_type().0.samples();
+        let mut small = Self::new(size, fit(size, (side, side)));
+        let mut y = 0;
+        while let Some(row) = reader.next_row().ok()? {
+            for (x, p) in row.data().chunks_exact(samples).take(size.0).enumerate() {
+                small.add(x, y.min(size.1 - 1), if samples < 3 { [p[0]; 3] } else { [p[0], p[1], p[2]] });
+            }
+            y += 1;
+        }
+        Some(small)
+    }
+
     fn done(self) -> Thumb {
         let mean = |[r, g, b, n]: [u32; 4]| [r, g, b].map(|c| (c / n.max(1)) as u8);
         Thumb { width: self.to.0, pixels: self.sums.into_iter().map(mean).collect() }
@@ -54,27 +75,23 @@ fn fit((w, h): (usize, usize), (max_w, max_h): (usize, usize)) -> (usize, usize)
     }
 }
 
+/// The same picture as a PNG of at most `limit` bytes, no smaller than it needs to be.
+pub fn smaller(png: &[u8], limit: usize) -> Option<Vec<u8>> {
+    [2400, 1600, 1000].into_iter().find_map(|side| {
+        let image = Shrink::read(png, side)?.done();
+        let mut out = Vec::new();
+        let height = image.pixels.len() / image.width;
+        let mut encoder = png::Encoder::new(&mut out, image.width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().ok()?.write_image_data(image.pixels.as_flattened()).ok()?;
+        (out.len() <= limit).then_some(out)
+    })
+}
+
 impl Thumb {
-    /// Read a PNG a row at a time, so a small file can't unpack into a lot of memory.
     /// `None` if it can't be shown; the image itself can still be sent.
     pub fn new(png: &[u8]) -> Option<Self> {
-        let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png), png::Limits { bytes: 16 << 20 });
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info().ok()?;
-        let size = (reader.info().width as usize, reader.info().height as usize);
-        if reader.info().interlaced || size.0.checked_mul(size.1).is_none_or(|n| n == 0 || n > PIXELS) {
-            return None;
-        }
-        let samples = reader.output_color_type().0.samples();
-        let mut small = Shrink::new(size, fit(size, (SIDE, SIDE)));
-        let mut y = 0;
-        while let Some(row) = reader.next_row().ok()? {
-            for (x, p) in row.data().chunks_exact(samples).take(size.0).enumerate() {
-                small.add(x, y.min(size.1 - 1), if samples < 3 { [p[0]; 3] } else { [p[0], p[1], p[2]] });
-            }
-            y += 1;
-        }
-        Some(small.done())
+        Some(Shrink::read(png, SIDE)?.done())
     }
 
     /// Rows of at most `cols` columns, two pixels to a character.
@@ -149,6 +166,27 @@ pub mod tests {
         // Two that fit, and one that doesn't.
         let row = &strip(&[thumb.clone(), thumb.clone(), thumb], 34, 4)[0];
         assert_eq!(crate::text::spans_width(&row.spans), 33);
+    }
+
+    #[test]
+    fn a_large_image_is_shrunk_until_it_is_small_enough() {
+        // Noise, which hardly compresses.
+        let mut n = 1u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (n >> 24) as u8
+        })
+        .take(1800 * 1200 * 3)
+        .collect();
+        let mut big = Vec::new();
+        let mut encoder = png::Encoder::new(&mut big, 1800, 1200);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&noise).unwrap();
+        let small = smaller(&big, 3_750_000).unwrap();
+        assert!(big.len() > 3_750_000 && small.len() <= 3_750_000);
+        let info = png::Decoder::new(std::io::Cursor::new(&small)).read_info().unwrap().info().size();
+        assert_eq!(info, (1000, 666));
+        assert!(smaller(&big, 100).is_none() && smaller(b"junk", 100).is_none());
     }
 
     #[test]

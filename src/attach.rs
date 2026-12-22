@@ -15,10 +15,16 @@ use std::{
 use agent_client_protocol::v1::schema::{ContentBlock, ImageContent, ResourceLink};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{agent::FromAgent, text::one_line, thumb::Thumb};
+use crate::{
+    agent::FromAgent,
+    text::one_line,
+    thumb::{Thumb, smaller},
+};
 
 /// 5 MB once encoded, the most Claude takes.
 const IMAGE_LIMIT: usize = 3_750_000;
+/// The largest that is read. Anything over `IMAGE_LIMIT` is shrunk to fit.
+const SOURCE_LIMIT: usize = 40_000_000;
 /// Encoded bytes in one prompt.
 const PROMPT_LIMIT: usize = 20_000_000;
 const IMAGES: usize = 20;
@@ -316,7 +322,7 @@ fn clipboard_image() -> Result<(String, Option<Arc<Thumb>>), String> {
             .spawn()?;
         let mut out = Vec::new();
         // Two digits a byte, and room to notice one that is too large.
-        let limit = IMAGE_LIMIT as u64 * 2 + 100;
+        let limit = SOURCE_LIMIT as u64 * 2 + 100;
         if let Some(stdout) = child.stdout.take() {
             stdout.take(limit).read_to_end(&mut out)?;
         }
@@ -327,11 +333,14 @@ fn clipboard_image() -> Result<(String, Option<Arc<Thumb>>), String> {
         Ok(out)
     };
     let out = run().map_err(|e: std::io::Error| format!("Couldn't read the clipboard: {e}"))?;
-    png(&out).map(|bytes| loaded(&bytes))
+    loaded(png(&out)?)
 }
 
-fn loaded(png: &[u8]) -> (String, Option<Arc<Thumb>>) {
-    (base64(png), Thumb::new(png).map(Arc::new))
+fn loaded(mut png: Vec<u8>) -> Result<(String, Option<Arc<Thumb>>), String> {
+    if png.len() > IMAGE_LIMIT {
+        png = smaller(&png, IMAGE_LIMIT).ok_or_else(too_large)?;
+    }
+    Ok((base64(&png), Thumb::new(&png).map(Arc::new)))
 }
 
 /// The path in a paste that is nothing but the full path of a PNG, quoted or escaped as for a shell.
@@ -350,28 +359,29 @@ fn image_file(path: &Path) -> Result<(String, Option<Arc<Thumb>>), String> {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        std::fs::File::open(path)?.take(SOURCE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     };
     let bytes = read().map_err(|e: std::io::Error| format!("Couldn't read that image: {e}"))?;
-    if bytes.len() > IMAGE_LIMIT {
+    if bytes.len() > SOURCE_LIMIT {
         return Err(too_large());
     }
-    if bytes.starts_with(PNG) { Ok(loaded(&bytes)) } else { Err("That file isn't a PNG image".into()) }
+    if bytes.starts_with(PNG) { loaded(bytes) } else { Err("That file isn't a PNG image".into()) }
 }
 
 fn too_large() -> String {
-    format!("That image is over {:.1} MB", IMAGE_LIMIT as f64 / 1e6)
+    format!("That image is over {} MB, or too large to shrink", SOURCE_LIMIT / 1_000_000)
 }
 
 /// The image in what osascript prints: `«data PNGf` and hex digits.
 fn png(out: &[u8]) -> Result<Vec<u8>, String> {
     let none = "There's no image on the clipboard";
     let start = out.windows(4).position(|w| w == b"PNGf").ok_or(none)? + 4;
-    let digits: Vec<u8> = out[start..].iter().map_while(|b| Some((*b as char).to_digit(16)? as u8)).collect();
-    if digits.len() / 2 > IMAGE_LIMIT {
+    // Two digits a byte, and what osascript puts after them.
+    if out.len() - start > SOURCE_LIMIT * 2 + 8 {
         return Err(too_large());
     }
+    let digits: Vec<u8> = out[start..].iter().map_while(|b| Some((*b as char).to_digit(16)? as u8)).collect();
     let bytes: Vec<u8> = digits.as_chunks::<2>().0.iter().map(|[a, b]| a << 4 | b).collect();
     if bytes.starts_with(PNG) { Ok(bytes) } else { Err(none.into()) }
 }
@@ -463,7 +473,7 @@ mod tests {
         for bad in [hex(b"<svg>"), String::new(), "PNGf".into()] {
             assert!(png(bad.as_bytes()).unwrap_err().contains("no image"));
         }
-        let huge = format!("«data PNGf{}", "0".repeat(IMAGE_LIMIT * 2 + 2));
+        let huge = format!("«data PNGf{}", "0".repeat(SOURCE_LIMIT * 2 + 9));
         assert!(png(huge.as_bytes()).unwrap_err().contains("over"));
         assert_eq!(
             ["", "a", "ab", "abc", "\u{ff}~?"].map(|s| base64(s.as_bytes())),
