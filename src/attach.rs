@@ -22,6 +22,7 @@ const IMAGE_LIMIT: usize = 3_750_000;
 /// Encoded bytes in one prompt.
 const PROMPT_LIMIT: usize = 20_000_000;
 const IMAGES: usize = 20;
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Files the picker looks through, and folder entries it reads to find them.
 const FILES: usize = 20_000;
 const SHOWN: usize = 50;
@@ -33,6 +34,8 @@ pub enum Found {
     Files(Vec<String>),
     /// A PNG in base64, and a preview if there can be one.
     Image(Result<(String, Option<Arc<Thumb>>), String>),
+    /// The same for a pasted path, with what was pasted in case it can't be used.
+    ImageFile(String, Result<(String, Option<Arc<Thumb>>), String>),
 }
 
 #[derive(Default)]
@@ -116,9 +119,27 @@ impl Attach {
         Ok(())
     }
 
+    /// Terminals such as iTerm save a pasted image and paste its path. Start reading
+    /// it if that's what this is. False if it's ordinary text.
+    pub fn paste_file(&mut self, pasted: &str) -> bool {
+        let Some(path) = image_path(pasted).filter(|_| self.images_ok == Some(true) && !self.busy()) else {
+            return false;
+        };
+        let pasted = pasted.to_owned();
+        let started = self.work(move || Found::ImageFile(pasted, image_file(&path)));
+        if started {
+            self.pasting = Some(Instant::now());
+        }
+        started
+    }
+
     /// Whether an image is on its way. A stuck clipboard stops counting after a while.
     fn busy(&self) -> bool {
         self.pasting.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+
+    pub fn failed(&mut self) {
+        self.pasting = None;
     }
 
     /// Keep an image and return its marker. `in_use` is every unsent prompt.
@@ -306,7 +327,41 @@ fn clipboard_image() -> Result<(String, Option<Arc<Thumb>>), String> {
         Ok(out)
     };
     let out = run().map_err(|e: std::io::Error| format!("Couldn't read the clipboard: {e}"))?;
-    png(&out).map(|bytes| (base64(&bytes), Thumb::new(&bytes).map(Arc::new)))
+    png(&out).map(|bytes| loaded(&bytes))
+}
+
+fn loaded(png: &[u8]) -> (String, Option<Arc<Thumb>>) {
+    (base64(png), Thumb::new(png).map(Arc::new))
+}
+
+/// The path in a paste that is nothing but the full path of a PNG, quoted or escaped as for a shell.
+fn image_path(pasted: &str) -> Option<PathBuf> {
+    let text = pasted.trim();
+    let quoted = ['\'', '"'].iter().find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q));
+    let path = quoted.map_or_else(|| text.replace('\\', ""), str::to_owned);
+    let image = path.starts_with('/') && path.to_lowercase().ends_with(".png") && !path.contains(['\n', '\r']);
+    image.then(|| path.into())
+}
+
+fn image_file(path: &Path) -> Result<(String, Option<Arc<Thumb>>), String> {
+    let read = || {
+        // Opening something else, such as a pipe, could wait forever.
+        if !path.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(IMAGE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read().map_err(|e: std::io::Error| format!("Couldn't read that image: {e}"))?;
+    if bytes.len() > IMAGE_LIMIT {
+        return Err(too_large());
+    }
+    if bytes.starts_with(PNG) { Ok(loaded(&bytes)) } else { Err("That file isn't a PNG image".into()) }
+}
+
+fn too_large() -> String {
+    format!("That image is over {:.1} MB", IMAGE_LIMIT as f64 / 1e6)
 }
 
 /// The image in what osascript prints: `«data PNGf` and hex digits.
@@ -315,10 +370,10 @@ fn png(out: &[u8]) -> Result<Vec<u8>, String> {
     let start = out.windows(4).position(|w| w == b"PNGf").ok_or(none)? + 4;
     let digits: Vec<u8> = out[start..].iter().map_while(|b| Some((*b as char).to_digit(16)? as u8)).collect();
     if digits.len() / 2 > IMAGE_LIMIT {
-        return Err(format!("That image is over {:.1} MB", IMAGE_LIMIT as f64 / 1e6));
+        return Err(too_large());
     }
     let bytes: Vec<u8> = digits.as_chunks::<2>().0.iter().map(|[a, b]| a << 4 | b).collect();
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Ok(bytes) } else { Err(none.into()) }
+    if bytes.starts_with(PNG) { Ok(bytes) } else { Err(none.into()) }
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -414,6 +469,29 @@ mod tests {
             ["", "a", "ab", "abc", "\u{ff}~?"].map(|s| base64(s.as_bytes())),
             ["", "YQ==", "YWI=", "YWJj", "w79+Pw=="]
         );
+    }
+
+    #[test]
+    fn only_a_paste_that_is_just_the_path_of_an_image_is_read() {
+        for (pasted, path) in
+            [("/a/b.png ", "/a/b.png"), ("/a/b\\ c.PNG", "/a/b c.PNG"), ("'/a/b c.png'", "/a/b c.png")]
+        {
+            assert_eq!(image_path(pasted), Some(path.into()));
+        }
+        for text in ["", "b.png", "see /a/b.png", "/a/b.txt", "/a\n/b.png", "/a.png\n/b.png", "~/b.png", "'"] {
+            assert_eq!(image_path(text), None, "{text}");
+        }
+        let room = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            fs::write(room.path().join(name), bytes).unwrap();
+            image_file(&room.path().join(name))
+        };
+        assert!(file("good.png", &crate::thumb::tests::sample(8, 8)).unwrap().1.is_some());
+        assert!(file("secret.png", b"password").is_err());
+        assert!(file("big.png", &[PNG, &vec![0; IMAGE_LIMIT]].concat()).unwrap_err().contains("over"));
+        assert!(image_file(room.path()).is_err() && image_file(Path::new("/no/such.png")).is_err());
+        assert!(Command::new("mkfifo").arg(room.path().join("pipe.png")).status().unwrap().success());
+        assert!(image_file(&room.path().join("pipe.png")).is_err());
     }
 
     #[test]

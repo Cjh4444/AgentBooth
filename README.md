@@ -40,7 +40,7 @@ Both start in `auto` mode if the agent offers it. When you quit, acpx prints the
 
 ## Files, images and the editor
 
-Type `@` and part of a name to link a project file. The agent gets a link and reads the file itself, so `@.env` works even if git ignores it. ctrl+v adds an image from the clipboard, if the agent takes images. It appears as `[image 1]` with a small preview; delete the marker to leave the image out. ctrl+g opens the prompt in your editor.
+Type `@` and part of a name to link a project file. The agent gets a link and reads the file itself, so `@.env` works even if git ignores it. ctrl+v adds an image from the clipboard, if the agent takes images. cmd+v works too in a terminal that pastes the path of a saved PNG, such as iTerm. It appears as `[image 1]` with a small preview; delete the marker to leave the image out. ctrl+g opens the prompt in your editor.
 
 ## Name and message agents
 

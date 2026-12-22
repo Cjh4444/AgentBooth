@@ -769,6 +769,7 @@ impl App {
             Event::Mouse(m) => self.mouse(m),
             // Some terminals paste an image as nothing at all.
             Event::Paste(t) if t.is_empty() && self.panels.is_empty() => self.paste_image(),
+            Event::Paste(t) if self.takes_image() && self.attach.paste_file(&t) => {}
             Event::Paste(t) if self.panels.front().is_none_or(|p| p.takes_text()) => {
                 self.composer.insert(&clean_paste(&t));
             }
@@ -923,6 +924,11 @@ impl App {
         self.say("Stopping...");
     }
 
+    /// Whether what is typed now goes into a prompt.
+    fn takes_image(&self) -> bool {
+        self.panels.is_empty() && self.draft.is_none() && self.searching.is_none()
+    }
+
     fn paste_image(&mut self) {
         if self.draft.is_some() {
             self.say("An answer can't hold an image");
@@ -937,6 +943,17 @@ impl App {
         let image = match found {
             Found::Files(files) => return self.attach.listed(files),
             Found::Image(image) => image,
+            Found::ImageFile(_, Ok(image)) => Ok(image),
+            // Leave the path as it was pasted. The agent may still be able to use it.
+            Found::ImageFile(pasted, Err(e)) => {
+                self.attach.failed();
+                self.say(&e);
+                let text = clean_paste(&pasted);
+                return match self.draft.as_mut().or(self.searching.as_mut()) {
+                    Some(draft) => draft.push_str(&text),
+                    None => self.composer.insert(&text),
+                };
+            }
         };
         // On lines of their own, so a quoted line can't hide the start of the next prompt.
         let unsent = self.queue.iter().chain(&self.draft).chain(&self.searching).chain([&self.composer.text]);

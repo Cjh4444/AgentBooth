@@ -895,6 +895,27 @@ fn a_pasted_image_is_shown_in_the_prompt_and_then_in_the_conversation() {
     r.draw();
 }
 
+#[test]
+fn a_pasted_path_becomes_the_image_or_stays_as_text() {
+    let mut r = Rig::new(100, 30);
+    let (tx, mut events) = unbounded_channel();
+    r.app.attach.events = Some(tx);
+    r.app.agent_event(FromAgent::Images(true));
+    let room = tempfile::tempdir().unwrap();
+    let path = |name: &str| room.path().join(name).display().to_string();
+    std::fs::write(path("shot.png"), crate::thumb::tests::sample(80, 40)).unwrap();
+    let mut paste = |r: &mut Rig, name: &str| {
+        r.app.input(Event::Paste(format!("{} ", path(name))));
+        r.app.agent_event(events.blocking_recv().unwrap());
+        r.app.composer.take()
+    };
+    assert_eq!(paste(&mut r, "shot.png"), "[image 1]");
+    assert_eq!(paste(&mut r, "gone.png"), format!("{} ", path("gone.png")));
+    r.app.agent_event(FromAgent::Images(false));
+    r.app.input(Event::Paste(path("shot.png")));
+    assert_eq!(r.app.composer.text, path("shot.png"), "this agent takes no images");
+}
+
 fn long_talk(r: &mut Rig) {
     let filler = |n: usize| (0..n).map(|i| format!("filler {i}")).collect::<Vec<_>>().join("\n\n");
     r.say(&format!("{}\n\nthe Old Marker\n\n{}\n\nanother old marker here\n\n{}", filler(30), filler(30), filler(30)));
