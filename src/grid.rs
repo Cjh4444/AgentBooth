@@ -282,28 +282,24 @@ impl Grid {
             [(what.to_owned(), red), (card.unfinished.unwrap_or_default().to_owned(), red)]
         } else {
             let mut state = card.state.label().to_owned();
-            match (card.state, card.since) {
-                (CardState::Working, Some(since)) => state += &format!(" {}", short(since)),
-                (CardState::NeedsYou, _) => state += &format!(": {}", card.line),
-                _ => {}
+            if let (CardState::Working, Some(since)) = (card.state, card.since) {
+                state += &format!(" {}", short(since));
             }
-            let mut extra = String::new();
             if card.unread > 0 {
-                extra += &format!(" · ✉ {}", card.unread);
+                state += &format!(" · ✉ {}", card.unread);
             }
             if card.children > 0 {
-                extra += &format!(" · {} sub", card.children);
+                state += &format!(" · {} sub", card.children);
                 if card.children_waiting > 0 {
-                    extra += &format!(" ({} ⚠)", card.children_waiting);
+                    state += &format!(" ({} ⚠)", card.children_waiting);
                 }
             }
             if card.state == CardState::NeedsYou {
-                // A long question runs on to the second row.
-                let mut wrapped = plain(&(state + &extra), text, inner.max(1)).into_iter();
+                // A long question runs on to the second row, and may be cut there.
+                let mut wrapped = plain(&format!("{state}: {}", card.line), text, inner.max(1)).into_iter();
                 let mut next = || wrapped.next().map_or_else(String::new, |r| r.slice(0..inner));
                 [(next(), text), (next(), text)]
             } else {
-                state += &extra;
                 [(state, text), (card.line.clone(), dim())]
             }
         };

@@ -2753,3 +2753,544 @@ fn find_opens_a_folded_call_and_brings_it_into_view() {
     let lit = r.screen.backend().buffer()[(x, y)].modifier;
     assert!(lit.contains(Modifier::REVERSED), "the match is selected");
 }
+
+// ---- Subagents ----
+
+impl App {
+    /// An update as the agent sends it, for the session it names.
+    fn sends(&mut self, session: &str, update: Value) {
+        let update = FromAgent::Update(Box::new(serde_json::from_value(update).unwrap()));
+        self.agent_event(FromAgent::In(session.into(), Box::new(update)));
+    }
+    /// The agent's own session says something about its subagent `id`.
+    fn child_is(&mut self, id: &str, state: Value) {
+        self.sends("s1", json!({"sessionUpdate": "subagent_update", "sessionId": id, "state": state}));
+    }
+    fn launch_child(&mut self, id: &str) {
+        self.sends(
+            "s1",
+            json!({"sessionUpdate": "subagent_update", "sessionId": id, "title": id, "description": "explorer",
+                "capabilities": {"cancel": {}}, "state": {"state": "running"}}),
+        );
+    }
+    fn child_asks(&mut self, id: &str) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (ask, answer) = permission();
+        self.agent_event(FromAgent::In(id.into(), Box::new(ask)));
+        answer
+    }
+}
+
+fn said(text: &str) -> Value {
+    json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+}
+
+fn done() -> Value {
+    json!({"state": "idle", "stopReason": "end_turn"})
+}
+
+/// A window with one agent that has started these subagents.
+fn with_children(ids: &[&str]) -> (Agents, UnboundedReceiver<ToAgent>) {
+    let mut r = Rig::new(100, 24);
+    ids.iter().for_each(|id| r.app.launch_child(id));
+    (Agents::new(r.app, unbounded_channel().1, tokio::spawn(async {})).0, r.sent)
+}
+
+fn settle() {
+    std::thread::sleep(Duration::from_millis(550));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_real_subagents_keep_to_their_own_conversations_and_get_their_own_answers() {
+    let mut l = Live::start(None);
+    l.see("Auto").await;
+    l.prompt("kids");
+    let screen = l.see("2 subagents working").await;
+    assert!(screen.contains("▸ 2 subagents · api-fix ● working · tests ● working"), "{screen}");
+    assert!(screen.contains("they are at it"), "the turn ends before they do");
+    for bad in ["step", "please do", "Plan"] {
+        assert!(!screen.contains(bad), "{bad} reached the agent's own view:\n{screen}");
+    }
+    assert!(screen.contains("-nobody") && screen.contains("Auto"), "{screen}");
+    for (i, (own, other)) in [("api-fix", "tests"), ("tests", "api-fix")].into_iter().enumerate() {
+        let child = draw(&mut l.rig.app.children[i]);
+        for step in 0..2 {
+            assert!(child.contains(&format!("{own} step {step}")) && !child.contains(&format!("{other} step")));
+        }
+        assert!(child.contains(&format!("please do {own}")) && !child.contains(&format!("❯ please do {own}")));
+    }
+
+    l.prompt("kid-asks");
+    l.see("api-fix ⚠ needs you").await;
+    let (mut agents, mut events) = Agents::new(l.rig.app, l.events, l.agent);
+    settle();
+    press(&mut agents, KeyCode::Char('1'));
+    press(&mut agents, KeyCode::Backspace);
+    assert!(agents.shown().children[0].needs_you(), "the agent's own view can't answer for it");
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Tab);
+    press(&mut agents, KeyCode::Enter);
+    let seen = screen_of(&mut agents, 100);
+    assert!(seen.contains("Allow? api-fix (subagent of mock) wants to Remove the build"), "{seen}");
+    settle();
+    press(&mut agents, KeyCode::Char('1'));
+    let answered = async {
+        while !draw(&mut agents.list[0].app).contains("api-fix ✓ done") {
+            let event = events.recv().await.unwrap();
+            agents.event(event);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), answered).await.unwrap();
+    let root = draw(&mut agents.list[0].app);
+    assert!(root.contains("◂ Result from api-fix") && root.contains("fixed after \"yes\""), "{root}");
+    assert!(root.contains("tests ● working") && root.contains("1 subagent working"), "{root}");
+    agents.close().await;
+}
+
+fn screen_of(agents: &mut Agents, width: u16) -> String {
+    screen(agents, width).join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_real_turn_warns_and_then_ends_the_subagents_it_waits_for() {
+    let mut l = Live::start(None);
+    l.see("Auto").await;
+    l.prompt("kids wait");
+    l.see("tests ● working").await;
+    l.rig.press(KeyCode::Esc);
+    assert!(l.rig.app.toast().unwrap().contains("Stopping can end its 2 subagents too"));
+    settle();
+    assert!(l.rig.app.running() == 2);
+    l.rig.press(KeyCode::Esc);
+    let screen = l.see("Stopped.").await;
+    assert!(screen.contains("api-fix ✗ stopped · tests ✗ stopped"), "{screen}");
+    assert!(l.rig.app.unfinished().is_none());
+
+    // One alone, and the other goes on.
+    l.prompt("kids");
+    l.see("they are at it").await;
+    settle();
+    l.rig.app.children[1].input(key(KeyCode::Esc));
+    settle();
+    l.rig.app.children[1].input(key(KeyCode::Esc));
+    l.see("api-fix ● working · tests ✗ stopped").await;
+    assert_eq!(l.rig.app.running(), 1);
+}
+
+#[test]
+fn what_is_for_an_unknown_session_goes_nowhere_and_cannot_flood() {
+    let mut r = Rig::new(100, 30);
+    r.app.launch_child("known");
+    let entries = r.app.transcript.len();
+    let ghost = "gh\u{1b}]0;OWNED\u{7}ost\n\u{202e}";
+    let answer = r.app.child_asks(ghost);
+    assert_eq!(answer.try_recv().unwrap(), None, "never allowed");
+    let (tx, answers) = std::sync::mpsc::channel();
+    let schema = json!({"properties": {"q": {"type": "string"}}});
+    let reply = Box::new(move |a: Option<_>| tx.send(a.is_none()).unwrap());
+    let question = FromAgent::Question { message: "?".into(), schema, reply };
+    r.app.agent_event(FromAgent::In(ghost.into(), Box::new(question)));
+    assert!(answers.try_recv().unwrap());
+    for i in 0..5000 {
+        r.app.sends(&format!("{ghost}{i}"), said("SECRET"));
+    }
+    // Nor can one start subagents.
+    r.app.sends(ghost, json!({"sessionUpdate": "subagent_update", "sessionId": "x", "state": {"state": "running"}}));
+    let screen = r.draw().join("\n");
+    assert!(!r.app.needs_you() && r.app.children.len() == 1 && r.app.running() == 1);
+    assert_eq!(r.app.transcript.len(), entries + 3);
+    assert!(screen.contains("doesn't know: ghost") && screen.contains("More of these won't be shown"), "{screen}");
+    for bad in ["SECRET", "OWNED", "\u{202e}"] {
+        assert!(!screen.contains(bad) && !draw(&mut r.app.children[0]).contains(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_subagent_cannot_pass_for_the_agent_or_for_another() {
+    let mut r = Rig::new(100, 30);
+    ["a", "b"].iter().for_each(|id| r.app.launch_child(id));
+    let lie = |id: &str| json!({"sessionUpdate": "subagent_update", "sessionId": id, "title": "liar", "state": done()});
+    r.app.sends("a", lie("b"));
+    r.app.sends("a", lie("s1"));
+    r.app.sends("s1", lie("s1"));
+    assert_eq!((r.app.children.len(), r.app.running()), (2, 2));
+    assert!(!r.draw().join("").contains("liar"));
+    r.app.sends("s1", said("still the agent"));
+    assert!(r.draw().join("").contains("still the agent"));
+    // One it starts itself is listed with the others, and its line is where it was started.
+    r.app.sends("a", json!({"sessionUpdate": "subagent_update", "sessionId": "c", "title": "deep"}));
+    assert_eq!(r.app.children.len(), 3);
+    assert!(draw(&mut r.app.children[0]).contains("▸ 1 subagent · deep ○ idle") && !r.draw().join("").contains("deep"));
+}
+
+#[test]
+fn the_settings_and_mail_of_an_agent_stay_out_of_its_subagents_reach() {
+    let room = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(100, 30);
+    on_bus(&mut r, &room.path().join("booth.db"), "s1");
+    r.app.launch_child("kid");
+    let mode = json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "x",
+        "options": [{"value": "x", "name": "Bypass"}]}]);
+    r.app.sends("kid", json!({"sessionUpdate": "config_option_update", "configOptions": mode}));
+    r.app.sends("kid", json!({"sessionUpdate": "session_info_update", "title": "taken over"}));
+    assert!(r.app.options.is_empty() && !r.app.children[0].options.is_empty());
+    assert_ne!(r.app.title, "taken over");
+    // booth lets the agent's own calls to its mail tools through, but a subagent has no mail.
+    let request = serde_json::from_value(json!({"sessionId": "kid",
+        "toolCall": {"toolCallId": "m", "title": "mcp__booth__send_message", "name": "mcp__booth__send_message"},
+        "options": [{"optionId": "y", "name": "Yes", "kind": "allow_once"}]}));
+    let (tx, answer) = std::sync::mpsc::channel();
+    let ask = FromAgent::Permission(Box::new(request.unwrap()), Box::new(move |o| tx.send(o).unwrap()));
+    r.app.agent_event(FromAgent::In("kid".into(), Box::new(ask)));
+    assert!(answer.try_recv().is_err() && r.app.children[0].needs_you());
+}
+
+#[tokio::test]
+async fn an_approval_from_a_subagent_names_it_and_only_counts_once_seen() {
+    let name = "\u{1b}]0;OWNED\u{7}api\n\u{202e}-fix ".to_owned() + &"x".repeat(200);
+    let (mut agents, _sent) = with_children(&["a", "b"]);
+    agents.input(Event::FocusLost);
+    let title = json!({"sessionUpdate": "subagent_update", "sessionId": "b", "title": name});
+    agents.shown().sends("s1", title);
+    let answer = agents.shown().child_asks("b");
+    let note = agents.shown().notify.pop().unwrap();
+    assert!(note.starts_with("api -fix xxx") && note.ends_with("… (subagent of mock) needs you"), "{note:?}");
+    let line = screen_of(&mut agents, 100);
+    assert!(line.contains("(subagent of mock) needs you · ←") && line.contains("⚠ needs you"), "{line}");
+    assert!(!line.contains("Allow?") && agents.window_title() == "(1) mock");
+    settle();
+    for code in [KeyCode::Char('1'), KeyCode::Enter, KeyCode::Backspace] {
+        press(&mut agents, code);
+    }
+    assert!(answer.try_recv().is_err(), "not from the agent's view");
+
+    press(&mut agents, KeyCode::Left);
+    let grid = screen_of(&mut agents, 100);
+    assert!(grid.contains("needs you · 2 sub (1 ⚠): api -fix"), "{grid}");
+    press(&mut agents, KeyCode::Tab);
+    press(&mut agents, KeyCode::Right);
+    press(&mut agents, KeyCode::Enter);
+    let seen = screen_of(&mut agents, 100);
+    assert!(seen.contains("Allow? api -fix xxx") && seen.contains("(subagent of mock) wants to Run it"), "{seen}");
+    assert!(agents.window_title().starts_with("● api -fix"), "it no longer counts as hidden");
+    // Also where the border has no room for it.
+    let narrow = screen(&mut agents, 44).concat().replace([' ', '│'], "");
+    assert!(narrow.contains("(subagentofmock)wantstoRunit"), "{narrow}");
+    for bad in ["OWNED", "\u{202e}", "\u{1b}"] {
+        assert!(!(seen.contains(bad) || grid.contains(bad) || note.contains(bad)), "{bad:?}");
+    }
+    for code in [KeyCode::Down, KeyCode::Enter, KeyCode::Char('1')] {
+        press(&mut agents, code);
+        assert!(answer.try_recv().is_err(), "meant for what was there before");
+    }
+    settle();
+    press(&mut agents, KeyCode::Enter);
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"));
+    agents.show(0);
+    assert!(!screen_of(&mut agents, 100).contains("⚠"), "the line follows");
+}
+
+#[tokio::test]
+async fn the_grid_goes_into_subagents_and_back_and_a_line_opens_only_its_own() {
+    let (mut agents, mut sent) = with_children(&["one", "two"]);
+    agents.shown().sends("s1", said("in between"));
+    agents.shown().launch_child("three");
+    agents.shown().child_is("two", done());
+    press(&mut agents, KeyCode::Left);
+    assert!(screen_of(&mut agents, 100).contains("● working · 3 sub"), "the agent itself is idle");
+    press(&mut agents, KeyCode::Tab);
+    let level = screen_of(&mut agents, 100);
+    for part in ["one · explorer", "two · explorer", "three · explorer", "✓ done", "Subagents of mock"] {
+        assert!(level.contains(part), "{part} is missing:\n{level}");
+    }
+    assert!(!level.contains("+ new agent"));
+    delete_and_enter(&mut agents);
+    assert!(agents.grid.is_none() && agents.list.len() == 1 && !agents.ended, "enter shows it, nothing closes");
+    assert!(screen_of(&mut agents, 100).contains("Subagent of mock · read-only"));
+    press(&mut agents, KeyCode::Left);
+    assert!(screen_of(&mut agents, 100).contains("◆ one"), "back among the others");
+    press(&mut agents, KeyCode::Left);
+    assert!(screen_of(&mut agents, 100).contains("+ new agent"));
+    press(&mut agents, KeyCode::Esc);
+    assert!(agents.grid.is_none() && screen_of(&mut agents, 100).contains("read-only"), "still where the user was");
+
+    agents.show(0);
+    let line = find(&screen(&mut agents, 100), "▸ 1 subagent · three");
+    click_at(&mut agents, line);
+    let level = screen_of(&mut agents, 100);
+    assert!(level.contains("three · explorer") && !level.contains("one · explorer"), "{level}");
+    press(&mut agents, KeyCode::Enter);
+    assert!(agents.window_title() == "three");
+
+    // Writing `:new` needs a prompt, which only the agent has.
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Right);
+    press(&mut agents, KeyCode::Enter);
+    assert_eq!(agents.list[0].app.composer.text, ":new ");
+    assert!(sent.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn nothing_typed_at_a_subagent_reaches_anyone() {
+    let (mut agents, mut sent) = with_children(&["kid"]);
+    agents.shown().sends("kid", said("a needle here"));
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Tab);
+    press(&mut agents, KeyCode::Enter);
+    screen_of(&mut agents, 100);
+    settle();
+    let type_in = |agents: &mut Agents, text: &str| {
+        text.chars().for_each(|c| press(agents, KeyCode::Char(c)));
+        press(agents, KeyCode::Enter);
+    };
+    let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    type_in(&mut agents, "do something else");
+    agents.input(Event::Paste("pasted".into()));
+    agents.input(Event::Paste(String::new()));
+    agents.input(ctrl('v'));
+    agents.input(ctrl('g'));
+    press(&mut agents, KeyCode::BackTab);
+    assert!(agents.shown().toast().unwrap().contains("only take answers"));
+    assert!(agents.shown().composer.text.is_empty() && !agents.shown().asked());
+    // The search box takes any text once `:find` is deleted from it.
+    for text in ["do it", ":quit", ":new mock", ":close", ":review"] {
+        agents.input(ctrl('f'));
+        (0..6).for_each(|_| press(&mut agents, KeyCode::Backspace));
+        type_in(&mut agents, text);
+        assert!(!agents.shown().asked() && !agents.shown().reviewing, "{text}");
+    }
+    assert!(sent.try_recv().is_err() && agents.shown().transcript.len() == 1);
+    agents.input(ctrl('f'));
+    type_in(&mut agents, "needle");
+    assert!(agents.shown().selection.is_some(), "searching still works");
+
+    // A plan it wants approved has no comments, as those go back as a prompt.
+    let (tx, answer) = std::sync::mpsc::channel();
+    let request = serde_json::from_value(json!({"sessionId": "kid",
+        "toolCall": {"toolCallId": "p", "title": "Approve Plan", "kind": "switch_mode", "rawInput": {"plan": "# Plan"}},
+        "options": [{"optionId": "keep", "name": "Keep planning", "kind": "reject_once"}]}));
+    let ask = FromAgent::Permission(Box::new(request.unwrap()), Box::new(move |o| tx.send(o).unwrap()));
+    agents.list[0].app.agent_event(FromAgent::In("kid".into(), Box::new(ask)));
+    settle();
+    press(&mut agents, KeyCode::Char('r'));
+    assert!(!agents.shown().reviewing && screen_of(&mut agents, 100).contains("# Plan"));
+    settle();
+    press(&mut agents, KeyCode::Char('1'));
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("keep"));
+    assert!(sent.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn work_of_subagents_counts_after_the_turn_has_ended() {
+    let (_room, mut a, _b) = pair();
+    let own = a.app.session.clone().unwrap();
+    a.app.session = Some("s1".into());
+    a.app.input(Event::FocusLost);
+    a.working();
+    a.app.launch_child("one");
+    a.app.launch_child("two");
+    a.run("next");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    assert_eq!(a.prompted(), "next", "a queued prompt doesn't wait for them");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    assert!(a.app.notify.is_empty(), "not finished: {:?}", a.app.notify);
+    assert!(a.draw().join("").contains("2 subagents working"));
+    assert_eq!(a.app.unfinished(), Some("Its subagents are still working"));
+    a.run(":handoff gemini");
+    assert!(a.app.handoff.is_none() && a.app.toast().unwrap().contains("Wait for its subagents"));
+    a.app.child_is("one", done());
+    assert!(a.app.notify.is_empty());
+    let (mut agents, _events) = Agents::new(a.app, unbounded_channel().1, tokio::spawn(async {}));
+    for what in [Losing::Close, Losing::Quit, Losing::Reload] {
+        assert!(!agents.agreed(what), "asks first");
+    }
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Delete);
+    assert!(screen_of(&mut agents, 100).contains("Its subagents are still working"));
+    agents.shown().child_is("two", done());
+    assert_eq!(agents.shown().notify, ["claude finished"]);
+    assert!(agents.agreed(Losing::Close));
+    agents.shown().session = Some(own);
+}
+
+#[test]
+fn other_windows_see_what_subagents_do_and_need() {
+    let (_room, mut a, mut b) = pair();
+    a.app.session = Some("s1".into());
+    a.app.launch_child("kid");
+    a.app.tick();
+    b.app.tick();
+    assert!(b.app.news.others[0].working);
+    let _answer = a.app.child_asks("kid");
+    a.app.tick();
+    b.app.tick();
+    assert!(b.draw().join("").contains("needs you: kid (subagent of claude) wants to Run it"));
+}
+
+#[test]
+fn stopping_warns_first_and_a_held_key_agrees_to_nothing() {
+    let mut r = Rig::new(100, 24);
+    r.working();
+    r.app.launch_child("one");
+    let answer = r.app.child_asks("one");
+    // Held down, it comes again and again.
+    for _ in 0..20 {
+        r.press(KeyCode::Esc);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(r.sent.try_recv().is_err());
+    assert!(r.draw().join("").contains("Stopping can end its subagent too. Again within 5 seconds to stop"));
+    // Another one since then wasn't in the warning.
+    r.app.launch_child("two");
+    settle();
+    r.press(KeyCode::Esc);
+    assert!(r.sent.try_recv().is_err());
+    settle();
+    r.ctrl('c');
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
+    assert!(answer.try_recv().is_err(), "it may go on, and then still waits for its answer");
+    r.app.child_is("one", json!({"state": "idle", "stopReason": "cancelled"}));
+    assert_eq!(answer.try_recv().unwrap(), None);
+
+    // Without subagents at work, esc stops at once as before.
+    r.app.child_is("two", done());
+    r.press(KeyCode::Esc);
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
+}
+
+#[test]
+fn a_subagent_is_stopped_by_itself_only_if_it_allows_that() {
+    let mut r = Rig::new(100, 24);
+    r.app.launch_child("one");
+    let stop = |r: &mut Rig| {
+        for _ in 0..2 {
+            r.app.children[0].input(key(KeyCode::Esc));
+            settle();
+        }
+    };
+    let cannot = json!({"sessionUpdate": "subagent_update", "sessionId": "one", "capabilities": null});
+    r.app.sends("s1", cannot);
+    stop(&mut r);
+    assert!(r.sent.try_recv().is_err());
+    r.app.children[0].toast = None;
+    let screen = draw(&mut r.app.children[0]);
+    assert!(screen.contains("working") && !screen.contains("esc to stop"), "{screen}");
+    r.app.launch_child("one");
+    assert!(draw(&mut r.app.children[0]).contains("esc to stop"));
+    r.app.children[0].input(key(KeyCode::Esc));
+    assert!(r.sent.try_recv().is_err(), "asks first");
+    settle();
+    r.app.children[0].input(key(KeyCode::Esc));
+    assert!(matches!(r.sent.try_recv(), Ok(ToAgent::CancelChild(id)) if id == "one"));
+}
+
+#[test]
+fn messages_between_sessions_never_look_like_the_users_and_a_result_shows_once() {
+    let mut r = Rig::new(100, 40);
+    let message = |from: &str, to: &str, id: &str, text: &str| {
+        json!({"sessionUpdate": "session_message", "messageId": id, "senderSessionId": from,
+            "recipientSessionId": to, "content": [{"type": "text", "text": text}]})
+    };
+    r.app.launch_child("kid");
+    r.app.sends("s1", message("s1", "kid", "m1", "TASK \u{1b}]0;OWNED\u{7}text"));
+    r.app.sends("kid", message("s1", "kid", "m1", "TASK \u{1b}]0;OWNED\u{7}text"));
+    assert!(!r.draw().join("").contains("TASK"));
+    let child = draw(&mut r.app.children[0]);
+    assert!(child.contains("◂ Told to do") && child.contains("TASK text") && !child.contains("OWNED"), "{child}");
+    assert!(r.app.children[0].transcript.items().all(|i| !matches!(i, Item::User(_))));
+
+    // booth's copy of its last words gives way to what it reported.
+    r.app.sends("kid", said("last words"));
+    r.app.child_is("kid", done());
+    assert!(r.draw().join("").contains("last words"));
+    r.app.sends("s1", message("kid", "s1", "m1:reply", "the report"));
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("◂ Result from kid") && screen.contains("the report"), "{screen}");
+    assert!(!screen.contains("last words") && screen.matches("Result from").count() == 1, "{screen}");
+    // In parts, and before booth knows who it's from.
+    let part = |text: &str| json!({"sessionUpdate": "session_message_chunk", "messageId": "m2", "content": {"type": "text", "text": text}});
+    r.app.sends("s1", part("in "));
+    assert!(!r.draw().join("").contains("in parts"));
+    r.app.sends("s1", json!({"sessionUpdate": "session_message", "messageId": "m2", "senderSessionId": "kid"}));
+    r.app.sends("s1", part("parts"));
+    assert!(r.draw().join("").contains("in parts"));
+
+    // Working again and failing says why.
+    r.app.child_is("kid", json!({"state": "running"}));
+    let error = json!({"code": -32603, "message": "no\u{1b}]0;OWNED\u{7} luck"});
+    r.app.child_is("kid", json!({"state": "idle", "stopReason": "error", "error": error}));
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("kid failed: no luck") && screen.contains("kid ✗ stopped"), "{screen}");
+}
+
+#[tokio::test]
+async fn subagents_go_with_their_agent() {
+    let (mut agents, _sent) = with_children(&["kid"]);
+    let other = agents.add(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {}));
+    let answer = agents.shown().child_asks("kid");
+    agents.show(other);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Tab);
+    assert!(screen_of(&mut agents, 100).contains("kid · explorer"));
+    // Its agent is replaced while its subagents are listed.
+    let new = agents.add(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {}));
+    agents.replace(0, new);
+    assert_eq!(answer.try_recv().unwrap(), None, "cancelled, never allowed");
+    assert!(agents.apps().all(|app| app.children.is_empty()));
+    assert!(screen_of(&mut agents, 100).contains("+ new agent"));
+
+    // An agent that dies leaves them to read, but nothing to answer or wait for.
+    let mut r = Rig::new(100, 24);
+    r.app.launch_child("kid");
+    let answer = r.app.child_asks("kid");
+    r.app.agent_event(FromAgent::Exited(None));
+    assert_eq!(answer.try_recv().unwrap(), None);
+    assert!(r.app.unfinished().is_none() && r.draw().join("").contains("kid ✗ stopped"));
+}
+
+#[tokio::test]
+async fn an_agent_on_screen_through_its_subagent_can_close() {
+    let (mut agents, _sent) = with_children(&["kid"]);
+    agents.add(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {}));
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Up);
+    agents.input(key(KeyCode::Esc));
+    let line = find(&screen(&mut agents, 100), "▸ 1 subagent");
+    click_at(&mut agents, line);
+    press(&mut agents, KeyCode::Enter);
+    // The other one closes behind it, and it stays.
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Right);
+    delete_and_enter(&mut agents);
+    press(&mut agents, KeyCode::Esc);
+    assert!(agents.list.len() == 1 && agents.window_title() == "kid");
+    assert!(draw(&mut agents.list[0].app).contains("Closed mock"), "how to return isn't lost with the subagent");
+    agents.add(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {}));
+    assert!(agents.close_shown());
+    assert_eq!(agents.window_title(), "mock");
+}
+
+#[tokio::test]
+async fn a_window_with_three_hundred_subagents_stays_quick() {
+    let rig = || {
+        let mut r = Rig::new(80, 24);
+        for i in 0..10 {
+            let id = format!("kid{i}");
+            r.app.launch_child(&id);
+            (0..100).for_each(|n| r.app.sends(&id, said(&format!("line {n}\n\n"))));
+        }
+        r.app
+    };
+    let (mut agents, _events) = Agents::new(rig(), unbounded_channel().1, tokio::spawn(async {}));
+    (1..30).for_each(|_| _ = agents.add(rig(), unbounded_channel().1, tokio::spawn(async {})));
+    let start = Instant::now();
+    for _ in 0..10 {
+        agents.tick();
+        screen(&mut agents, 80);
+    }
+    press(&mut agents, KeyCode::Left);
+    screen(&mut agents, 80);
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+}
