@@ -7,4 +7,4 @@ Still to check with real agents:
 1. **How `agy` says a usage limit was reached.** Until that's known, `:handoff` from Gemini may send the limit message as the summary.
 2. **Two approvals in a row, answered with the mouse.** Clicks skip the short delay that keys have, so a double-click might also answer the second one.
 
-Undecided: sharp image previews in iTerm. They need its own image feature, which `AGENTS.md` rules out for now.
+Not planned: sharp image previews in iTerm. The block previews are good enough for now.
