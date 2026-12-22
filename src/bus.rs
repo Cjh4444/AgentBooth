@@ -87,13 +87,19 @@ pub fn project(cwd: &Path) -> String {
     root.canonicalize().unwrap_or(root).to_string_lossy().into_owned()
 }
 
-fn open(path: &Path, wait: Duration) -> Result<Connection> {
+/// Make a database file, and the folder it's in, that only this user can open.
+pub fn create_private(path: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(folder) = path.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
     }
     // SQLite gives its side files the same permissions as this one.
     std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+    Ok(())
+}
+
+fn open(path: &Path, wait: Duration) -> Result<Connection> {
+    create_private(path)?;
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "journal_mode", "WAL")?;
