@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ratatui::{
     Frame,
-    crossterm::event::Event,
+    crossterm::event::{Event, KeyCode},
     layout::{Constraint, Layout},
     style::{Color, Style},
 };
@@ -20,6 +20,7 @@ use crate::{
     bus::{self, Bus},
     grid::{self, Card, Grid},
     launch::Launch,
+    panel::SETTLE,
 };
 
 /// How long agents get to exit by themselves.
@@ -56,6 +57,10 @@ pub struct Agents {
     pub grid: Option<Grid>,
     /// The user closed the last agent from the grid, so the window should close.
     pub ended: bool,
+    /// Whether one more is about to be added, once it's checked.
+    pub opening: bool,
+    /// When an agent last came on screen, or enter was last ignored because one just had.
+    switched: Option<Instant>,
     next_id: usize,
     /// Agents on their way out, and the session each had open.
     closing: Vec<(Option<Open>, JoinHandle<()>)>,
@@ -77,6 +82,8 @@ impl Agents {
             shown: 0,
             grid: None,
             ended: false,
+            opening: false,
+            switched: None,
             next_id: 0,
             closing: Vec::new(),
             warned: None,
@@ -87,9 +94,13 @@ impl Agents {
     }
 
     /// Add an agent behind the one on screen. Returns its id.
-    pub fn add(&mut self, app: App, mut events: UnboundedReceiver<FromAgent>, task: JoinHandle<()>) -> usize {
+    pub fn add(&mut self, mut app: App, mut events: UnboundedReceiver<FromAgent>, task: JoinHandle<()>) -> usize {
         let (id, all) = (self.next_id, self.events.clone());
         self.next_id += 1;
+        // The terminal only says when it changes.
+        if let Some(other) = self.list.first() {
+            app.focused = other.app.focused;
+        }
         // Ends once the app and the agent, which hold the other end, are gone.
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
@@ -112,6 +123,7 @@ impl Agents {
         if let Some(at) = self.at(id) {
             self.shown = at;
             self.shown().unsettle();
+            self.switched = Some(Instant::now());
         }
     }
 
@@ -125,23 +137,53 @@ impl Agents {
         &mut self.list[at].app
     }
 
-    /// Show an agent that has just started, unless the user is looking at the grid, where its card is.
-    pub fn show_new(&mut self, id: usize) {
-        if self.grid.is_none() {
-            self.show(id);
+    /// Say why an agent couldn't be opened, where the user asked for it and where they look now.
+    pub fn refused(&mut self, by: usize, why: &str) {
+        self.get(by).refused(why);
+        if self.grid.is_some() || self.shown_id() != by {
+            self.shown().say(why);
         }
     }
 
+    /// Show an agent that has just started, unless the user is writing to the one on screen
+    /// or looking at the grid, where its card is.
+    pub fn show_new(&mut self, id: usize) {
+        if self.grid.is_some() {
+            return;
+        }
+        if self.shown().typing() {
+            let name = self.get(id).name().to_owned();
+            return self.shown().say(&format!("{name} has started · ← on an empty prompt shows it"));
+        }
+        self.show(id);
+    }
+
     /// Put a newly added agent in the place of another, which ends. The rest go on.
+    /// If the other has got new work since the user chose to replace it, both stay.
     pub fn replace(&mut self, old: usize, new: usize) {
         // It may have closed since.
-        let (Some(from), Some(to)) = (self.at(new), self.at(old)) else { return self.show(new) };
+        let (Some(from), Some(to)) = (self.at(new), self.at(old)) else { return self.show_new(new) };
         let seen = self.shown_id();
+        let app = &mut self.list[to].app;
+        if app.has_new_work() {
+            // The list of sessions the choice was made in.
+            app.picker = None;
+            let name = app.name().to_owned();
+            if seen == old {
+                self.show_new(new);
+            }
+            return self.shown().say(&format!("{name} has new work, so both stay open · ← shows all"));
+        }
         self.list.swap(from, to);
         let gone = self.list.remove(from);
         self.list[to].app.replaces(&gone.app);
         self.end_one(gone);
-        self.show(if seen == old { new } else { seen });
+        if seen == old {
+            self.show(new);
+        } else {
+            // The same one stays on screen, wherever it is now.
+            self.shown = self.at(seen).unwrap_or(0);
+        }
     }
 
     /// Close the agent on screen and show the next. False if it's the only one, which closes with the window.
@@ -191,6 +233,11 @@ impl Agents {
     /// Whether the user accepts what would be lost. If not yet, asks once, naming the
     /// agents. The answer covers only those.
     pub fn agreed(&mut self, what: Losing) -> bool {
+        if what == Losing::Reload && self.opening {
+            // It isn't in the list yet, so it wouldn't come back.
+            self.shown().say("An agent is still opening. Try :reload again in a moment");
+            return false;
+        }
         let asked = self.list.iter().filter(|r| what != Losing::Close || r.id == self.shown_id());
         let busy: Vec<(&Running, &str)> = asked.filter_map(|r| Some((r, r.app.unfinished()?))).collect();
         let ids: Vec<usize> = busy.iter().map(|(r, _)| r.id).collect();
@@ -302,6 +349,10 @@ impl Agents {
         match event {
             Event::FocusGained | Event::FocusLost => self.apps().for_each(|app| app.input(event.clone())),
             event if self.grid.is_some() => self.grid_input(&event),
+            // Pressed for what was on screen before. A key held down goes on being ignored.
+            Event::Key(k) if k.code == KeyCode::Enter && self.switched.is_some_and(|t| t.elapsed() < SETTLE) => {
+                self.switched = Some(Instant::now());
+            }
             event => {
                 self.shown().input(event);
                 if std::mem::take(&mut self.shown().open_grid) {

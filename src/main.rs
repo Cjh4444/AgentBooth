@@ -356,20 +356,20 @@ struct Opened {
 }
 
 /// Do what the user asked for with `:new` or `:resume`. Checking takes a while, so the
-/// result comes later. Returns whether to wait for one.
-fn open_asked(agents: &mut Agents, busy: bool, opened: &UnboundedSender<Opened>) -> bool {
+/// result comes later.
+fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
     let by = agents.shown_id();
     let app = agents.shown();
     let (launch, replace) = match (app.switch.take(), app.new.take()) {
         (Some(session), _) => (Launch::from(session), true),
         (None, Some(agent)) => (Launch { agent, resume: None, name: None, folder: app.folder().into() }, false),
-        (None, None) => return false,
+        (None, None) => return,
     };
     let open = launch.resume.as_deref().and_then(|id| agents.refusal(&launch.agent, id));
-    if let Some(why) = open.or_else(|| busy.then(|| "Wait for the last one to open".into())) {
-        agents.shown().refused(&why);
-        return false;
+    if let Some(why) = open.or_else(|| agents.opening.then(|| "Wait for the last one to open".into())) {
+        return agents.shown().refused(&why);
     }
+    agents.opening = true;
     match &mut agents.shown().picker {
         Some(picker) => picker.say("Opening..."),
         None => agents.shown().say("Starting..."),
@@ -380,7 +380,6 @@ fn open_asked(agents: &mut Agents, busy: bool, opened: &UnboundedSender<Opened>)
         let ready = launch.config().and_then(|config| launch.prepare(config, &store?));
         _ = opened.send(Opened { by, replace, result: ready });
     });
-    true
 }
 
 /// Run the window's agents. Returns how to pick up each of them again.
@@ -403,14 +402,13 @@ async fn session(
     let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
     agents.shown().greeting = age.and_then(new_version);
     let (opened_tx, mut opened) = mpsc::unbounded_channel();
-    let mut opening = false;
     let mut folder = PathBuf::new();
     let mut title = String::new();
     let mut ticked = Instant::now();
     // Whether the screen may have changed. What hidden agents do doesn't change it.
     let mut stale = true;
     loop {
-        opening |= open_asked(&mut agents, opening, &opened_tx);
+        open_asked(&mut agents, &opened_tx);
         if std::mem::take(&mut agents.shown().close) && agents.agreed(Losing::Close) && !agents.close_shown() {
             break;
         }
@@ -475,14 +473,14 @@ async fn session(
             },
             Some(event) = events.recv() => stale |= agents.event(event),
             Some(Opened { by, replace, result }) = opened.recv() => {
-                (opening, stale) = (false, true);
+                (agents.opening, stale) = (false, true);
                 match result {
                     Ok(ready) => {
                         let (app, events, agent) = open(ready);
                         let new = agents.add(app, events, agent);
                         if replace { agents.replace(by, new) } else { agents.show_new(new) }
                     }
-                    Err(e) => agents.get(by).refused(&format!("{e:#}")),
+                    Err(e) => agents.refused(by, &format!("{e:#}")),
                 }
             }
             () = app.search_results() => stale = true,

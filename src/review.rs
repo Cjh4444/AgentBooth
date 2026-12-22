@@ -100,6 +100,12 @@ impl Review {
         !self.comments.is_empty() || self.source != self.original
     }
 
+    /// What the user has written here: the message it would send, and a comment not saved yet.
+    pub fn written(&self) -> impl Iterator<Item = String> {
+        let draft = self.draft.as_ref().map(|(comment, ..)| comment.text.clone());
+        self.message().into_iter().chain(draft)
+    }
+
     /// Actions for the footer: key and label.
     pub fn actions(&self) -> Vec<(char, &'static str)> {
         if self.draft.is_some() {

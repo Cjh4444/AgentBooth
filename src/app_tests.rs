@@ -918,6 +918,14 @@ fn reloading_keeps_the_session() {
     assert_eq!(args(&r), ["mock", "--resume", "s1"]);
     r.app.session = Some("--name=x; rm".into());
     assert_eq!(args(&r), ["mock", "--name", "helper"], "an agent can't add arguments");
+
+    // One that only ever answered other agents.
+    let mut woken = Rig::new(90, 20);
+    on_bus(&mut woken, &room.path().join("booth.db"), "qwen");
+    r.app.bus.as_mut().unwrap().send("qwen", "task", "look", None).unwrap();
+    woken.app.tick();
+    assert!(woken.prompted().contains("from helper"));
+    assert_eq!(args(&woken), ["mock", "--resume", "qwen"]);
 }
 
 #[test]
@@ -1425,6 +1433,7 @@ async fn two_real_agents_share_a_window_and_both_end_with_it() {
     };
     type_in(&mut agents, "hang");
     agents.show(1);
+    std::thread::sleep(Duration::from_millis(550));
     type_in(&mut agents, "ask");
     agents.show(0);
     let both = async {
@@ -1682,6 +1691,77 @@ async fn resuming_replaces_one_agent_and_leaves_the_rest_alone() {
     assert_eq!((agents.list.len(), agents.shown_id()), (3, last));
 }
 
+#[tokio::test]
+async fn work_that_came_after_a_session_was_picked_keeps_the_agent_open() {
+    use crate::picker::tests::{fake, hit};
+    type Happens = fn(&mut App);
+    let later: [(Happens, bool, usize); 6] = [
+        (|_| (), false, 2),
+        // Woken by mail, and done already.
+        (
+            |app| {
+                app.news.ring = vec!["gemini".into()];
+                app.ring();
+                app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+            },
+            true,
+            2,
+        ),
+        (
+            |app| {
+                app.picker = None;
+                app.composer.set("and another thing".into());
+            },
+            true,
+            0,
+        ),
+        (
+            |app| {
+                app.picker = None;
+                app.open_review(Origin::Other, "it".into(), "it".into());
+                "chm".chars().for_each(|c| app.input(key(KeyCode::Char(c))));
+            },
+            true,
+            0,
+        ),
+        // The work the user agreed to drop goes on.
+        (|app| app.agent_event(chunk("more")), false, 2),
+        (|app| app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn))), false, 2),
+    ];
+    for (way, (happens, both, shown)) in later.into_iter().enumerate() {
+        let (room, mut a, b) = pair();
+        if way > 3 {
+            a.working();
+        }
+        let (mut picker, _asks) = fake("");
+        picker.found(vec![hit("claude", "old", "Old", Path::new("/"))]);
+        a.app.picker = Some(picker);
+        a.press(KeyCode::Enter);
+        if way > 3 {
+            a.press(KeyCode::Enter);
+        }
+        assert!(a.app.switch.take().is_some(), "way {way}");
+        let (mut agents, _events, _senders) = together(a.app, b.app);
+        happens(agents.shown());
+        let mut c = Rig::new(80, 24);
+        // As the store would name it, with the other still open.
+        let store = room.path().join("booth.db");
+        c.app.use_bus(Ok(Bus::join(&store, "/p".into(), "claude", None, Some("old")).unwrap()));
+        assert_eq!(c.app.name(), "claude-2");
+        let new = agents.add(c.app, unbounded_channel().1, tokio::spawn(async {}));
+        agents.replace(0, new);
+        assert_eq!((agents.list.len() == 3, agents.shown_id()), (both, shown), "way {way}");
+        let names: Vec<_> = agents.list.iter().map(|r| r.app.name().to_owned()).collect();
+        if both {
+            assert_eq!(names, ["claude", "gemini", "claude-2"], "nobody is renamed");
+            assert!(agents.get(0).picker.is_none());
+            assert_eq!(agents.shown().toast(), Some("claude has new work, so both stay open · ← shows all"));
+        } else {
+            assert_eq!(names, ["claude", "gemini"]);
+        }
+    }
+}
+
 #[test]
 fn new_and_close_are_offered_and_only_ask_the_window() {
     let mut r = Rig::new(100, 40);
@@ -1780,8 +1860,83 @@ async fn left_on_an_empty_prompt_shows_every_agent_and_keys_stay_in_the_grid() {
     press(&mut agents, KeyCode::Enter);
     assert!(agents.grid.is_none() && agents.shown_id() == 1);
     agents.input(Event::Paste("hi".into()));
+    std::thread::sleep(Duration::from_millis(550));
     press(&mut agents, KeyCode::Enter);
     assert!(matches!(b.sent.try_recv(), Ok(ToAgent::Prompt(_))));
+}
+
+#[tokio::test]
+async fn enter_meant_for_one_agent_does_nothing_in_the_next() {
+    for (way, switch) in REVEAL.into_iter().enumerate() {
+        let (a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+        b.kind("half a prompt");
+        let (mut agents, _events, _senders) = together(a.app, b.app);
+        switch(&mut agents);
+        // Held down, it comes again and again.
+        for _ in 0..4 {
+            press(&mut agents, KeyCode::Enter);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(b.sent.try_recv().is_err(), "way {way}");
+        std::thread::sleep(Duration::from_millis(400));
+        press(&mut agents, KeyCode::Enter);
+        assert!(matches!(b.sent.try_recv(), Ok(ToAgent::Prompt(_))), "way {way}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_agent_does_not_come_on_screen_while_the_user_types() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let write: [fn(&mut App); 4] = [
+        |app| app.composer.set("half a".into()),
+        |app| (app.composer.text, app.searching) = (String::new(), Some(String::new())),
+        |app| (app.searching, app.picker) = (None, Some(crate::picker::tests::fake("").0)),
+        |app| {
+            app.picker = None;
+            app.open_review(Origin::Other, "it".into(), "it".into());
+        },
+    ];
+    for (way, write) in write.into_iter().enumerate() {
+        write(agents.shown());
+        agents.show_new(1);
+        assert_eq!(agents.shown_id(), 0, "way {way}");
+        assert_eq!(agents.shown().toast(), Some("mock has started · ← on an empty prompt shows it"));
+    }
+    agents.shown().close_review();
+    agents.show_new(1);
+    assert_eq!(agents.shown_id(), 1);
+}
+
+#[tokio::test]
+async fn an_agent_started_while_the_user_is_away_notifies() {
+    let mut agents = Agents::new(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {})).0;
+    agents.input(Event::FocusLost);
+    let id = agents.add(Rig::new(80, 24).app, unbounded_channel().1, tokio::spawn(async {}));
+    agents.get(id).agent_event(permission().0);
+    assert_eq!(agents.get(id).notify, ["mock needs you"]);
+}
+
+#[tokio::test]
+async fn a_new_agent_that_fails_or_is_still_opening_is_never_silently_lost() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    press(&mut agents, KeyCode::Left);
+    agents.refused(0, "Can't find \u{1b}]0;OWNED\u{7}it");
+    assert_eq!(screen(&mut agents, 80).last().unwrap().trim(), "Can't find it");
+    press(&mut agents, KeyCode::Esc);
+    assert!(draw(agents.shown()).contains("Can't find it"), "it stays in the conversation");
+    agents.show(1);
+    agents.refused(0, "Can't find it either");
+    assert!(window(&mut agents).contains("Can't find it either"), "the user went on to another agent");
+
+    agents.opening = true;
+    for _ in 0..2 {
+        assert!(!agents.agreed(Losing::Reload), "asking again doesn't lose it");
+    }
+    assert!(window(&mut agents).contains("still opening"));
+    agents.opening = false;
+    assert!(agents.agreed(Losing::Reload));
 }
 
 #[tokio::test]
@@ -1932,6 +2087,7 @@ async fn the_new_agent_card_offers_every_kind_from_the_first() {
     press(&mut agents, KeyCode::Enter);
     let seen = window(&mut agents);
     assert!(seen.contains(":new mock") && seen.contains(":new claude"), "{seen}");
+    std::thread::sleep(Duration::from_millis(550));
     press(&mut agents, KeyCode::Enter);
     assert!(agents.shown().asked());
     assert_eq!(agents.shown().new.as_deref(), Some("mock"));

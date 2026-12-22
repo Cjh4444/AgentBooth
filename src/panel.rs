@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Keys typed as an approval appears were meant for the prompt, so they don't count.
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
 /// Columns the border needs beside the title, for "Allow?" and "(+10 waiting)".
 const BORDER: usize = 24;
 

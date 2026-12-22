@@ -103,10 +103,13 @@ pub struct App {
     news: News,
     /// Whether the user, rather than another agent, started this turn.
     own_turn: bool,
+    /// How many prompts and messages the agent got here, from the user or for its mail.
+    prompts: usize,
     /// Config's pointer for a new session, sent once with its first prompt.
     pub context: Option<String>,
     handoff: Option<handoff::Handoff>,
-    focused: bool,
+    /// Whether the user is in this window.
+    pub focused: bool,
     /// Where the pointer is, to light up the button under it.
     pointer: Option<ratatui::layout::Position>,
     /// Desktop notifications for the main loop to show.
@@ -130,6 +133,8 @@ pub struct App {
     pub picker: Option<Picker>,
     /// A session for the main loop to open in place of this one.
     pub switch: Option<Session>,
+    /// What went on here when the user chose it, as `work` says.
+    switch_work: Option<(usize, Vec<String>)>,
     /// The session the user must choose again, and since when.
     switch_armed: Option<(Session, Instant)>,
     /// The agents the user can start, for completions and help.
@@ -233,6 +238,7 @@ impl App {
             bus: None,
             news: News::default(),
             own_turn: true,
+            prompts: 0,
             context: None,
             handoff: None,
             focused: true,
@@ -250,6 +256,7 @@ impl App {
             history: None,
             picker: None,
             switch: None,
+            switch_work: None,
             switch_armed: None,
             kinds: Vec::new(),
             new: None,
@@ -727,7 +734,8 @@ impl App {
         }
     }
 
-    fn send(&self, command: ToAgent) {
+    fn send(&mut self, command: ToAgent) {
+        self.prompts += usize::from(matches!(command, ToAgent::Prompt(_) | ToAgent::Steer(_)));
         // A closed channel means the agent is gone, which Exited reports.
         _ = self.commands.send(command);
     }
@@ -794,10 +802,29 @@ impl App {
                         }
                         self.switch_armed = Some((s, Instant::now()));
                     }
-                    None => self.switch = Some(s),
+                    None => (self.switch, self.switch_work) = (Some(s), Some(self.work())),
                 }
             }
         }
+    }
+
+    /// How many prompts the agent got, and everything the user wrote that it didn't get.
+    fn work(&self) -> (usize, Vec<String>) {
+        let drafts = self.draft.iter().chain(&self.searching).chain([&self.composer.text]);
+        let unsent = self.queue.iter().chain(drafts).filter(|t| !t.trim().is_empty()).cloned();
+        (self.prompts, unsent.chain(self.review.iter().flat_map(Review::written)).collect())
+    }
+
+    /// Whether anything came up here since the user chose a session to take its place.
+    pub fn has_new_work(&self) -> bool {
+        let Some((prompts, unsent)) = &self.switch_work else { return false };
+        let now = self.work();
+        now.0 != *prompts || now.1.iter().any(|text| !unsent.contains(text))
+    }
+
+    /// Whether the user is writing something here, or reading it full screen.
+    pub fn typing(&self) -> bool {
+        self.covered() || self.searching.is_some() || !self.composer.text.is_empty()
     }
 
     /// What would be lost by closing this session now.
@@ -867,8 +894,8 @@ impl App {
     /// What starts this agent again where it is now. It has nothing to resume before
     /// the first prompt, so then only the name is kept.
     pub fn launch(&self) -> Launch {
-        let spoken = self.transcript.items().any(|i| matches!(i, Item::User(_)));
-        let id = self.session.as_ref().filter(|_| spoken).or(self.resumed.as_ref()).filter(|id| valid_id(id));
+        // Mail may have been all it got.
+        let id = self.session.as_ref().filter(|_| self.prompts > 0).or(self.resumed.as_ref()).filter(|id| valid_id(id));
         Launch {
             agent: self.agent.clone(),
             resume: id.cloned(),
