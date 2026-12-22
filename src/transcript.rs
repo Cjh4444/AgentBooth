@@ -143,7 +143,7 @@ impl Transcript {
         self.entries.len()
     }
 
-    pub fn items(&self) -> impl Iterator<Item = &Item> {
+    pub fn items(&self) -> impl DoubleEndedIterator<Item = &Item> {
         self.entries.iter().map(|e| &e.item)
     }
 

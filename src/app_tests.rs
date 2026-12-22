@@ -1745,12 +1745,9 @@ fn press(agents: &mut Agents, code: KeyCode) {
     agents.input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
-fn delete_twice(agents: &mut Agents) {
-    // Closer together, they count as one key held down.
-    std::thread::sleep(Duration::from_millis(110));
+fn delete_and_enter(agents: &mut Agents) {
     press(agents, KeyCode::Delete);
-    std::thread::sleep(Duration::from_millis(110));
-    press(agents, KeyCode::Delete);
+    press(agents, KeyCode::Enter);
 }
 
 fn window(agents: &mut Agents) -> String {
@@ -1843,7 +1840,7 @@ async fn closing_from_the_grid_ends_only_that_agent_and_new_fills_the_prompt() {
     agents.list[1].app.agent_event(ask);
     agents.show(1);
     press(&mut agents, KeyCode::Left);
-    delete_twice(&mut agents);
+    delete_and_enter(&mut agents);
     assert_eq!((agents.list.len(), agents.shown_id()), (1, 0));
     assert_eq!(answer.try_recv().unwrap(), None, "cancelled, never allowed");
     assert!(agents.grid.is_some() && !agents.ended);
@@ -1852,8 +1849,13 @@ async fn closing_from_the_grid_ends_only_that_agent_and_new_fills_the_prompt() {
     assert!(agents.grid.is_none());
     assert_eq!(agents.shown().composer.text, ":new ");
     agents.shown().composer.set(String::new());
+    agents.shown().queue.push_back("later".into());
     press(&mut agents, KeyCode::Left);
-    delete_twice(&mut agents);
+    press(&mut agents, KeyCode::Delete);
+    let seen = window(&mut agents);
+    assert!(seen.contains("enter quits booth") && seen.contains("A queued prompt isn't sent yet"), "{seen}");
+    assert!(!agents.ended);
+    press(&mut agents, KeyCode::Enter);
     assert!(agents.ended, "the window closes with its last agent");
 }
 
@@ -1877,7 +1879,7 @@ async fn closing_from_the_grid_neither_freezes_it_nor_hides_how_to_return() {
     press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Left);
     let start = Instant::now();
-    delete_twice(&mut agents);
+    delete_and_enter(&mut agents);
     assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
     assert_eq!((agents.list.len(), agents.shown_id()), (1, 1), "the one behind the grid stays there");
     let said = "Closed claude. To pick up again: booth mock --resume claude";

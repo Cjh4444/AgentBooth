@@ -298,9 +298,9 @@ impl App {
         let line = if state == CardState::NeedsYou {
             self.attention().unwrap_or_default()
         } else {
-            let said = self.transcript.items().filter_map(|i| if let Item::Agent(t) = i { Some(t) } else { None });
-            let line =
-                said.last().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("```")));
+            // From the end, as this runs for every card on each draw.
+            let said = self.transcript.items().rev().find_map(|i| if let Item::Agent(t) = i { Some(t) } else { None });
+            let line = said.and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("```")));
             // More than any card can show.
             line.map(|l| l.chars().take(300).collect()).unwrap_or_default()
         };
@@ -320,6 +320,7 @@ impl App {
             children: 0,
             children_waiting: 0,
             current,
+            unfinished: self.unfinished(),
         }
     }
 
@@ -1914,7 +1915,7 @@ impl App {
 }
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
-← on an empty prompt shows all agents here · there: enter shows, delete twice closes, esc goes back
+← on an empty prompt shows all agents here · there: enter shows, delete then enter closes, esc goes back
 ↑ on an empty prompt takes back the newest queued message, or an earlier prompt if none is queued
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll

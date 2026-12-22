@@ -17,10 +17,8 @@ use crate::text::{dim, plain};
 
 const HEIGHT: u16 = 4;
 const COLUMNS: usize = 2;
-/// How long the first delete counts.
+/// How long after delete enter closes the card.
 const CONFIRM: Duration = Duration::from_secs(5);
-/// Presses closer together than this come from a key held down, which many terminals don't tell apart.
-const HELD: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq)]
 // Only subagents finish, and they don't have cards yet.
@@ -48,6 +46,8 @@ pub struct Card {
     pub children_waiting: usize,
     /// The agent you came from.
     pub current: bool,
+    /// What closing it would lose.
+    pub unfinished: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -77,10 +77,8 @@ pub struct Grid {
     top: usize,
     /// The selection and the room when it was last scrolled into view.
     revealed: Option<(usize, usize)>,
-    /// The card a second delete closes, and since when.
+    /// The card enter closes, and since when.
     armed: Option<(usize, Instant)>,
-    /// When delete last came.
-    deleted: Option<Instant>,
     targets: Vec<(Rect, Pick)>,
     too_small: bool,
 }
@@ -110,7 +108,7 @@ impl Grid {
         let last = if cards.is_empty() { total } else { cards.len() };
         self.at = found.unwrap_or_else(|| self.at.min(last.saturating_sub(1)));
         self.selected = (total > 0).then(|| Self::pick(cards, self.at));
-        // A first delete never counts for another card.
+        // Delete on one card never counts for another.
         self.armed = self.armed.filter(|(id, _)| self.selected == Some(Pick::Card(*id)));
     }
 
@@ -162,7 +160,7 @@ impl Grid {
         let armed = self.armed.take().filter(|(_, since)| since.elapsed() < CONFIRM);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c')) {
-            return Outcome::Back;
+            return if armed.is_some() { Outcome::None } else { Outcome::Back };
         }
         // Nothing can be seen, so only leaving works.
         if self.too_small {
@@ -182,23 +180,15 @@ impl Grid {
             KeyCode::Down => (total > 0 && at / COLUMNS < (total - 1) / COLUMNS).then(|| (at + COLUMNS).min(total - 1)),
             KeyCode::Enter => {
                 return match self.selected {
+                    Some(Pick::Card(id)) if armed.is_some_and(|(a, _)| a == id) => Outcome::Close(id),
                     Some(Pick::Card(id)) => Outcome::Show(id),
                     Some(Pick::New) => Outcome::New,
                     None => Outcome::None,
                 };
             }
-            // A held key must not close anything.
-            KeyCode::Delete | KeyCode::Backspace if k.kind == KeyEventKind::Press => {
-                let held = self.deleted.replace(Instant::now()).is_some_and(|t| t.elapsed() < HELD);
-                let Some(id) = card.map(|c| c.id) else { return Outcome::None };
-                if held {
-                    self.armed = armed;
-                    return Outcome::None;
-                }
-                if armed.is_some_and(|(a, _)| a == id) {
-                    return Outcome::Close(id);
-                }
-                self.armed = Some((id, Instant::now()));
+            // Another key confirms, so holding this one closes nothing.
+            KeyCode::Delete | KeyCode::Backspace => {
+                self.armed = card.map(|c| (c.id, Instant::now()));
                 self.revealed = None;
                 None
             }
@@ -230,12 +220,13 @@ impl Grid {
         for i in (self.top * COLUMNS..total).take(fits * COLUMNS) {
             let (column, row) = ((i % COLUMNS) as u16, (i / COLUMNS - self.top) as u16);
             let at = Rect::new(area.x + column * width, area.y + row * HEIGHT, width - 1, HEIGHT);
-            self.draw_card(frame, at, cards.get(i), i == self.at);
+            self.draw_card(frame, at, cards.get(i), i == self.at, cards.len() == 1);
             self.targets.push((at, Self::pick(cards, i)));
         }
     }
 
-    fn draw_card(&self, frame: &mut Frame, at: Rect, card: Option<&Card>, selected: bool) {
+    /// `last` is whether booth closes with this card.
+    fn draw_card(&self, frame: &mut Frame, at: Rect, card: Option<&Card>, selected: bool, last: bool) {
         let color = match card.map(|c| c.state) {
             Some(CardState::Working) => Color::Green,
             Some(CardState::NeedsYou) => Color::Yellow,
@@ -270,13 +261,9 @@ impl Grid {
         let text = Style::new().fg(color);
         let armed = self.armed.is_some_and(|(id, since)| id == card.id && since.elapsed() < CONFIRM);
         let rows = if armed {
-            let busy = match card.state {
-                CardState::Working => "Still working",
-                CardState::NeedsYou => "Still waiting on you",
-                _ => "",
-            };
             let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
-            [("delete again to close".to_owned(), red), (busy.to_owned(), red)]
+            let what = if last { "enter quits booth · esc keeps it" } else { "enter closes it · esc keeps it" };
+            [(what.to_owned(), red), (card.unfinished.unwrap_or_default().to_owned(), red)]
         } else {
             let mut state = match card.state {
                 CardState::Working => match card.since {
@@ -360,6 +347,7 @@ mod tests {
             children: 0,
             children_waiting: 0,
             current: false,
+            unfinished: None,
         }
     }
 
@@ -381,12 +369,6 @@ mod tests {
 
     fn press(g: &mut Grid, cards: &[Card], code: KeyCode) -> Outcome {
         g.input(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), cards)
-    }
-
-    /// Press delete, with a pause before it.
-    fn delete(g: &mut Grid, cards: &[Card]) -> Outcome {
-        g.deleted = None;
-        press(g, cards, KeyCode::Delete)
     }
 
     fn mouse(g: &mut Grid, cards: &[Card], kind: MouseEventKind, column: u16, row: u16) -> Outcome {
@@ -419,37 +401,48 @@ mod tests {
     }
 
     #[test]
-    fn closing_takes_two_presses_on_the_same_card() {
+    fn closing_takes_delete_and_then_enter_on_the_same_card() {
         let mut cards = many(3);
-        cards[0].state = CardState::Working;
+        cards[0].unfinished = Some("The agent is still working");
         let mut g = Grid::new(true);
-        assert_eq!(delete(&mut g, &cards), Outcome::None);
-        let text = shown(&mut g, &cards, 60, 12);
-        assert!(text.contains("delete again to close") && text.contains("Still working"), "{text}");
-        assert_eq!(delete(&mut g, &cards), Outcome::Close(0));
-
-        delete(&mut g, &cards);
-        press(&mut g, &cards, KeyCode::Right);
-        assert_eq!(delete(&mut g, &cards), Outcome::None, "moving disarms");
-        // The armed card goes away and another takes its place.
-        cards.remove(1);
-        assert_eq!(delete(&mut g, &cards), Outcome::None, "never another card");
-        assert_eq!(delete(&mut g, &cards), Outcome::Close(2));
-
-        delete(&mut g, &cards);
-        g.armed = g.armed.map(|(id, since)| (id, since - CONFIRM));
-        assert_eq!(delete(&mut g, &cards), Outcome::None, "too late");
+        // Most terminals send a held key as many presses, however slowly.
+        for _ in 0..20 {
+            assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None);
+        }
         let held = KeyEvent::new_with_kind(KeyCode::Delete, KeyModifiers::NONE, KeyEventKind::Repeat);
         assert_eq!(g.input(&Event::Key(held), &cards), Outcome::None);
+        let text = shown(&mut g, &cards, 72, 12);
+        assert!(
+            text.contains("enter closes it · esc keeps it") && text.contains("The agent is still working"),
+            "{text}"
+        );
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Close(0));
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(0), "an answer counts once");
 
-        // Most terminals send a held key as many presses.
-        g.armed = None;
-        for _ in 0..20 {
-            assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None, "one after another");
-        }
-        assert_eq!(delete(&mut g, &cards), Outcome::None);
-        assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None);
-        assert_eq!(delete(&mut g, &cards), Outcome::Close(2), "a press too soon doesn't use up the first");
+        press(&mut g, &cards, KeyCode::Delete);
+        assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::None);
+        assert!(!shown(&mut g, &cards, 72, 12).contains("still working"), "esc disarms");
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(0));
+        assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::Back);
+
+        press(&mut g, &cards, KeyCode::Delete);
+        press(&mut g, &cards, KeyCode::Right);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1), "moving disarms");
+        press(&mut g, &cards, KeyCode::Delete);
+        // The armed card goes away and another takes its place.
+        cards.remove(1);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(2), "never another card");
+
+        press(&mut g, &cards, KeyCode::Delete);
+        g.armed = g.armed.map(|(id, since)| (id, since - CONFIRM));
+        assert!(!shown(&mut g, &cards, 72, 12).contains("closes it"));
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(2), "too late");
+
+        cards.truncate(1);
+        press(&mut g, &cards, KeyCode::Delete);
+        let text = shown(&mut g, &cards, 72, 12);
+        assert!(text.contains("enter quits booth") && text.contains("The agent is still working"), "{text}");
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Close(0));
     }
 
     #[test]
@@ -536,6 +529,6 @@ mod tests {
         assert_eq!(press(&mut g, &[], KeyCode::Enter), Outcome::None);
         shown(&mut g, &cards, 20, 3);
         press(&mut g, &cards, KeyCode::Delete);
-        assert_eq!(press(&mut g, &cards, KeyCode::Delete), Outcome::None, "nothing unseen is closed");
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::None, "nothing unseen is closed");
     }
 }
