@@ -112,6 +112,13 @@ fn main() {
                         say(&format!("got {}: {}", kinds.join(" "), texts.join(" + ")));
                         end(&mut turn, "end_turn");
                     }
+                    // acpx's handoff request, answered as claude-agent-acp does at a usage limit.
+                    "Write" => {
+                        say("You've hit your limit");
+                        let data = json!({"errorKind": "rate_limit", "rateLimit": {"status": "rejected"}});
+                        let error = json!({"code": -32003, "message": "Quota exceeded", "data": data});
+                        send(json!({"jsonrpc": "2.0", "id": turn.take(), "error": error}));
+                    }
                     "hang" => say("working on it"),
                     "crash" => std::process::exit(3),
                     "ask" => {

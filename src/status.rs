@@ -9,7 +9,6 @@ use std::{
 use agent_client_protocol::v1::schema::{Meta, PromptResponse, UsageUpdate};
 use anyhow::{Result, bail};
 use serde::Deserialize;
-use serde_json::Value;
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -105,8 +104,8 @@ impl Status {
 #[derive(Default)]
 pub struct Reported {
     tokens: Option<u64>,
-    /// Percent used, in the order of `WINDOWS`.
-    plan: [Option<u64>; WINDOWS.len()],
+    /// Percent used and when that starts over, in Unix seconds if known, in the order of `WINDOWS`.
+    plan: [Option<(u64, Option<i64>)>; WINDOWS.len()],
 }
 
 impl Reported {
@@ -115,11 +114,13 @@ impl Reported {
     pub fn take_update(&mut self, u: &UsageUpdate) {
         let Some(limit) = u.meta.as_ref().and_then(|m| m.get("_claude/rateLimit")) else { return };
         for (slot, (window, _)) in self.plan.iter_mut().zip(WINDOWS) {
-            let named = (limit["rateLimitType"] == window).then(|| &limit["utilization"]);
-            let used =
-                named.and_then(Value::as_f64).or_else(|| limit["unifiedWindows"][window]["utilization"].as_f64());
-            if let Some(used) = used.filter(|n| n.is_finite() && *n >= 0.0) {
-                *slot = Some((used * 100.0).round().min(999.0) as u64);
+            let named = (limit["rateLimitType"] == window).then_some(limit);
+            let number = |field: &str| {
+                named.and_then(|l| l[field].as_f64()).or_else(|| limit["unifiedWindows"][window][field].as_f64())
+            };
+            if let Some(used) = number("utilization").filter(|n| n.is_finite() && *n >= 0.0) {
+                let resets = number("resetsAt").map(|n| n as i64);
+                *slot = Some(((used * 100.0).round().min(999.0) as u64, resets));
             }
         }
     }
@@ -135,9 +136,16 @@ impl Reported {
     }
 
     fn text(&self) -> Option<String> {
+        self.text_at(crate::bus::now() / 1000)
+    }
+
+    /// Without plan windows that have started over by `now`: their numbers are out of date.
+    fn text_at(&self, now: i64) -> Option<String> {
         let tokens = self.tokens.map(|n| format!("{} tokens", compact(n)));
-        let plan =
-            self.plan.iter().zip(WINDOWS).filter_map(|(p, (_, label))| Some(format!("{label} limit {}%", (*p)?)));
+        let plan = self.plan.iter().zip(WINDOWS).filter_map(|(plan, (_, label))| {
+            let (used, _) = plan.filter(|(_, resets)| resets.is_none_or(|at| at > now))?;
+            Some(format!("{label} limit {used}%"))
+        });
         let parts: Vec<String> = tokens.into_iter().chain(plan).collect();
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
@@ -219,7 +227,7 @@ async fn run(argv: &[String], timeout: Duration) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn sh(script: &str) -> Vec<String> {
         ["sh", "-c", script].map(String::from).to_vec()
@@ -296,6 +304,19 @@ mod tests {
             r.take_update(&update(junk));
             assert_eq!(r.text().unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_plan_limit_goes_once_its_window_has_reset() {
+        let mut r = Reported::default();
+        let limit = json!({"rateLimitType": "five_hour", "utilization": 0.9, "resetsAt": 1000, "unifiedWindows": {
+            "five_hour": {"resetsAt": 5000}, "seven_day": {"utilization": 0.5, "resetsAt": 2000},
+            "seven_day_opus": {"utilization": 0.1, "resetsAt": "soon"}}});
+        let update = json!({"used": 1, "size": 2, "_meta": {"_claude/rateLimit": limit}});
+        r.take_update(&serde_json::from_value(update).unwrap());
+        assert_eq!(r.text_at(999).unwrap(), "5h limit 90% · week limit 50% · Opus week limit 10%");
+        assert_eq!(r.text_at(1000).unwrap(), "week limit 50% · Opus week limit 10%");
+        assert_eq!(r.text_at(2000).unwrap(), "Opus week limit 10%", "no usable reset time was given");
     }
 
     #[test]

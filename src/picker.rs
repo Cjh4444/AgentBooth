@@ -23,7 +23,7 @@ use crate::{
     bus::{self, Bus},
     composer::Composer,
     config,
-    history::{Filter, History, Hit, Session},
+    history::{Filter, History, Hit, Session, valid_id},
     text::{Spans, dim, one_line},
 };
 
@@ -79,14 +79,10 @@ pub struct Picker {
     targets: Vec<(Rect, Target)>,
 }
 
-/// Session ids come from file names and agents, so only plain ones are used.
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
-}
-
 /// Whether a session can be opened here. `store` is the one windows register in.
 pub fn check(session: &Session, store: &Path) -> Result<()> {
     ensure!(valid_id(&session.id), "This session's id has characters acpx doesn't accept");
+    ensure!(!session.folder.as_os_str().is_empty(), "acpx doesn't know which folder this session was in");
     ensure!(
         session.folder.is_absolute() && session.folder.is_dir(),
         "Its folder is gone: {}",
@@ -361,9 +357,10 @@ impl Picker {
 
         let yellow = Style::new().fg(Color::Yellow);
         let (text, style) = match &self.message {
-            _ if waiting => ("The agent needs an answer · esc to see it", yellow),
-            Some(text) => (text.as_str(), yellow),
-            None => ("enter open · esc close · tab agent · shift+tab folder", dim()),
+            Some(text) if waiting => (format!("{text} · the agent needs an answer"), yellow),
+            None if waiting => ("The agent needs an answer · esc to see it".into(), yellow),
+            Some(text) => (text.clone(), yellow),
+            None => ("enter open · esc close · tab agent · shift+tab folder".into(), dim()),
         };
         frame.buffer_mut().set_stringn(status.x + 1, status.y, text, usize::from(status.width) - 1, style);
     }
@@ -625,6 +622,8 @@ pub mod tests {
         }
         assert!(refusal("a", &room.path().join("gone")).contains("folder is gone"));
         assert!(refusal("a", Path::new(".")).contains("folder is gone"));
+        assert!(refusal("a", Path::new("")).contains("doesn't know which folder"));
+        assert!(refusal("-rf", room.path()).contains("characters"));
         let bus = Bus::join(&store, "/p".into(), "claude", None, Some("a")).unwrap();
         assert!(refusal("a", room.path()).contains("already open"));
         assert_eq!(refusal("b-1_2.3:4", room.path()), "");
@@ -633,16 +632,36 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn the_search_thread_answers() {
+    async fn conversations_on_disk_are_found_and_can_be_opened() {
+        async fn answered(p: &mut Picker) {
+            let wait = async {
+                while p.refreshing || p.shown != p.asked {
+                    p.changed().await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), wait).await.unwrap();
+            assert_eq!(p.message, None);
+        }
         let room = tempfile::tempdir().unwrap();
-        let path = room.path().to_owned();
-        let mut p = Picker::open(path.join("search.db"), path.clone(), path, "claude", "x");
-        let answered = async {
-            while p.refreshing || p.shown != p.asked {
-                p.changed().await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), answered).await.unwrap();
-        assert_eq!(p.message, None);
+        let root = room.path().canonicalize().unwrap();
+        let transcripts = root.join(".claude/projects/any");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        for (id, text) in [("here", "count the walrus herd"), ("elsewhere", "another walrus")] {
+            std::fs::create_dir(root.join(id)).unwrap();
+            let line = serde_json::json!({"type": "user", "cwd": root.join(id), "message": {"content": text}});
+            std::fs::write(transcripts.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let mut p = Picker::open(root.join("search.db"), root.clone(), root.join("here"), "claude", "walrus");
+        answered(&mut p).await;
+        assert_eq!(p.hits.len(), 2);
+        p.press(KeyCode::BackTab);
+        answered(&mut p).await;
+        assert_eq!(p.hits.len(), 1, "only this project");
+        assert!(rows(&mut p, 60, 12).join("\n").contains("count the walrus herd"));
+        (0..6).for_each(|_| _ = p.press(KeyCode::Backspace));
+        answered(&mut p).await;
+        let Outcome::Resume(s) = p.press(KeyCode::Enter) else { panic!("nothing was opened") };
+        assert_eq!((s.agent.as_str(), s.id.as_str(), &s.folder), ("claude", "here", &root.join("here")));
+        check(&s, &root.join("acpx.db")).unwrap();
     }
 }

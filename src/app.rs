@@ -5,11 +5,11 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::v1::schema::{
-    PermissionOptionKind, RequestPermissionRequest, SessionConfigKind, SessionConfigOption,
+    ContentBlock, PermissionOptionKind, RequestPermissionRequest, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigSelectOptions, SessionUpdate, StopReason,
 };
 use ratatui::crossterm::event::{
@@ -30,7 +30,7 @@ use crate::{
     bus::{Bus, News},
     composer::Composer,
     config,
-    history::Session,
+    history::{Session, valid_id},
     mcp,
     panel::{Outcome, Panel},
     picker::{self, Picker},
@@ -49,6 +49,8 @@ mod handoff;
 
 const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
+/// How long choosing a session again counts as agreeing to lose what isn't finished.
+const SWITCH_CONFIRM: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 enum Target {
@@ -116,6 +118,8 @@ pub struct App {
     pub picker: Option<Picker>,
     /// A session for the main loop to open in place of this one.
     pub switch: Option<Session>,
+    /// The session the user must choose again, and since when.
+    switch_armed: Option<(Session, Instant)>,
     options: Vec<SessionConfigOption>,
     slash: Vec<(String, String)>,
     completion: usize,
@@ -186,6 +190,7 @@ impl App {
             history: None,
             picker: None,
             switch: None,
+            switch_armed: None,
             options: Vec::new(),
             slash: Vec::new(),
             completion: 0,
@@ -316,7 +321,9 @@ impl App {
     }
 
     fn read_branch(&mut self) {
-        let out = Command::new("git").args(["branch", "--show-current"]).current_dir(&self.cwd).output();
+        // A repository's own settings may name a program for git to run here.
+        let args = ["-c", "core.fsmonitor=false", "branch", "--show-current"];
+        let out = Command::new("git").args(args).current_dir(&self.cwd).output();
         self.branch = out
             .ok()
             .filter(|o| o.status.success())
@@ -595,11 +602,16 @@ impl App {
     }
 
     fn prompt(&mut self, text: String) {
+        let blocks = self.attach.blocks(&self.cwd, &text);
+        self.start_turn(text, blocks);
+    }
+
+    fn start_turn(&mut self, text: String, blocks: Vec<ContentBlock>) {
         if let Some(bus) = &self.bus {
             _ = bus.user_spoke();
         }
         self.own_turn = true;
-        self.send(ToAgent::Prompt(self.attach.blocks(&self.cwd, &text)));
+        self.send(ToAgent::Prompt(blocks));
         self.transcript.push(Item::User(text));
         self.state = State::Working;
         self.since = Instant::now();
@@ -625,7 +637,33 @@ impl App {
                     picker.say("You're in this session now");
                 }
             }
-            picker::Outcome::Resume(s) => self.switch = Some(s),
+            picker::Outcome::Resume(s) => {
+                let armed = self.switch_armed.take().filter(|(_, since)| since.elapsed() < SWITCH_CONFIRM);
+                let agreed = armed.is_some_and(|(a, _)| (a.agent, &a.id) == (s.agent.clone(), &s.id));
+                match self.unfinished().filter(|_| !agreed) {
+                    Some(what) => {
+                        if let Some(picker) = &mut self.picker {
+                            picker.say(&format!("{what}. Press enter again within 5 seconds to drop it"));
+                        }
+                        self.switch_armed = Some((s, Instant::now()));
+                    }
+                    None => self.switch = Some(s),
+                }
+            }
+        }
+    }
+
+    /// What would be lost by closing this session now.
+    fn unfinished(&self) -> Option<&'static str> {
+        let mut drafts = self.draft.iter().chain(&self.searching).chain([&self.composer.text]);
+        if self.state == State::Working || self.handoff.is_some() {
+            Some("The agent is still working")
+        } else if !self.queue.is_empty() {
+            Some("A queued prompt isn't sent yet")
+        } else if self.review.as_ref().is_some_and(Review::unsent) {
+            Some("Your review isn't sent yet")
+        } else {
+            drafts.any(|d| !d.trim().is_empty()).then_some("Your prompt isn't sent yet")
         }
     }
 
@@ -645,7 +683,7 @@ impl App {
 
     pub fn resume_command(&self) -> Option<String> {
         let id = self.session.as_deref()?;
-        picker::valid_id(id).then(|| format!("acpx {} --resume {id}", self.agent))
+        valid_id(id).then(|| format!("acpx {} --resume {id}", self.agent))
     }
 
     // ---- From the user ----
@@ -729,7 +767,7 @@ impl App {
                 self.complete(&completions[self.completion.min(completions.len() - 1)].0);
             }
             KeyCode::Char('v') if ctrl => self.paste_image(),
-            KeyCode::Char('g') if ctrl && self.draft.is_none() => {
+            KeyCode::Char('g') if ctrl && self.draft.is_none() && self.searching.is_none() => {
                 (self.edit, self.edit_prompt) = (Some(self.composer.text.clone()), true);
             }
             KeyCode::Tab if !completions.is_empty() => {
@@ -845,6 +883,8 @@ impl App {
     fn paste_image(&mut self) {
         if self.draft.is_some() {
             self.say("An answer can't hold an image");
+        } else if self.searching.is_some() {
+            self.say("A search can't hold an image");
         } else if let Err(e) = self.attach.paste() {
             self.say(e);
         }
@@ -855,9 +895,9 @@ impl App {
             Found::Files(files) => return self.attach.listed(files),
             Found::Image(image) => image,
         };
-        let mut unsent = self.queue.iter().chain(&self.draft).cloned().collect::<String>();
+        let mut unsent = self.queue.iter().chain(&self.draft).chain(&self.searching).cloned().collect::<String>();
         unsent.push_str(&self.composer.text);
-        match (self.attach.pasted(image, &unsent), &mut self.draft) {
+        match (self.attach.pasted(image, &unsent), self.draft.as_mut().or(self.searching.as_mut())) {
             (Ok(marker), Some(draft)) => draft.push_str(&marker),
             (Ok(marker), None) => self.composer.insert(&marker),
             (Err(e), _) => self.say(&e),

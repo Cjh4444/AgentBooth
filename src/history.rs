@@ -198,7 +198,7 @@ pub fn report(words: &str, bold: bool) -> Result<String> {
 }
 
 /// Session ids come from file names and end up in commands.
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && !id.starts_with('-')
         && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
@@ -440,7 +440,7 @@ impl History {
         let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
         // Only a new index needs the write lock, so opening doesn't wait for another window's refresh.
         if version(&db)? == 0 {
-            db.pragma_update(None, "journal_mode", "WAL")?;
+            crate::bus::use_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version(&tx)? == 0 {
                 tx.execute_batch(SCHEMA)?;

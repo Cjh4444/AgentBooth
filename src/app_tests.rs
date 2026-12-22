@@ -532,6 +532,195 @@ impl Live {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_context() {
+    use clap::Parser;
+    let room = tempfile::tempdir().unwrap();
+    let store = room.path().join("acpx.db");
+    let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
+    let open = |args: &[&str]| {
+        let cli = crate::Cli::parse_from(args);
+        let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
+        let bus = Bus::join(&store, "/p".into(), "mock", None, cli.resume.as_deref()).map_err(|e| e.to_string());
+        // Before the agent: it could inherit the pipe of the `git` this runs, and keep it open.
+        let mut rig = Rig::new(80, 40);
+        let (app, events, agent) = crate::start(&cli, config, Some("the notes".into()), room.path().into(), bus);
+        rig.app = app;
+        Live { rig, events, agent }
+    };
+    let mut l = open(&["acpx", "mock"]);
+    l.see("Auto").await;
+    l.prompt("hello");
+    l.see("[ Copy ]").await;
+    l.see("ready").await;
+    let first = l.rig.app.session.clone().unwrap();
+    let (mut picker, _asks) = crate::picker::tests::fake("");
+    picker.found(vec![crate::picker::tests::hit("mock", "old-1", "Old", room.path())]);
+    l.rig.app.picker = Some(picker);
+    l.rig.press(KeyCode::Enter);
+    let chosen = l.rig.app.switch.take().expect("nothing is unfinished");
+    crate::picker::check(&chosen, &store).unwrap();
+    crate::close(l.rig.app, l.agent).await;
+    assert!(!Bus::is_open(&store, "mock", &first).unwrap());
+
+    let mut l = open(&["acpx", &chosen.agent, "--resume", &chosen.id]);
+    let screen = l.see("old answer").await;
+    assert!(!screen.contains("hello"), "{screen}");
+    l.see("Auto").await;
+    assert!(Bus::is_open(&store, "mock", "old-1").unwrap());
+    l.prompt("blocks only mine");
+    let screen = l.see("got text: blocks only mine").await;
+    assert!(!screen.contains("the notes"), "{screen}");
+    crate::close(l.rig.app, l.agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_usage_limit_on_the_wire_makes_a_handoff_use_the_fallback() {
+    let (room, _a, mut b) = pair();
+    let mut l = Live::start(None);
+    l.rig.app.use_bus(Ok(Bus::join(&room.path().join("acpx.db"), "/p".into(), "mock", None, None).unwrap()));
+    l.rig.app.cwd = room.path().join("repo");
+    l.see("Auto").await;
+    l.prompt("fix the parser");
+    l.see("[ Copy ]").await;
+    l.see("ready").await;
+    l.prompt(":handoff gemini");
+    l.see("Quota exceeded").await;
+    l.rig.delivered();
+    let mail = b.mail();
+    assert!(mail.contains("fix the parser") && !mail.contains("hit your limit"), "{mail}");
+}
+
+#[test]
+fn handoff_waits_for_the_agent_and_lets_a_queued_prompt_follow() {
+    let (_room, mut a, mut b) = pair();
+    a.run("first");
+    a.prompted();
+    a.run(":handoff gemini");
+    assert!(a.draw().last().unwrap().contains("Wait for the agent"));
+    assert!(a.sent.try_recv().is_err() && a.app.handoff.is_none());
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    a.run(":handoff gemini");
+    a.prompted();
+    a.run("queued");
+    a.say("the summary");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    assert_eq!(a.prompted(), "queued");
+    assert!(b.mail().contains("the summary"));
+}
+
+#[test]
+fn text_from_an_agent_never_attaches_a_file() {
+    let (_room, mut a, mut b) = pair();
+    b.app.cwd = a.app.cwd.clone();
+    for name in ["secret", "mine"] {
+        std::fs::write(a.app.cwd.join(name), "x").unwrap();
+    }
+    a.run(":handoff gemini");
+    assert_eq!(a.blocks().as_array().unwrap().len(), 1, "the request for a summary");
+    a.say("see @secret for the rest");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    b.app.tick();
+    assert_eq!(b.blocks().as_array().unwrap().len(), 1, "the notice that it arrived");
+
+    // A review quotes the agent three ways: the heading, the lines and an edit's surroundings.
+    a.app.open_review(Origin::Other, "it".into(), "# see @secret\nold @secret\n @secret\nlast".into());
+    a.press(KeyCode::Down);
+    a.kind("clook at @mine");
+    a.press(KeyCode::Enter);
+    a.app.edited(Ok("# see @secret\nold @secret\n @secret\nnew".into()));
+    a.press(KeyCode::Char('s'));
+    let sent = a.blocks();
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(text.matches("@secret").count() >= 4 && text.contains("+new"), "{text}");
+    assert_eq!((sent.as_array().unwrap().len(), &sent[1]["name"]), (2, &json!("mine")), "only the user's own words");
+}
+
+#[test]
+fn a_plan_file_up_for_review_closes_a_search() {
+    let mut r = Rig::new(80, 24);
+    r.kind("draft");
+    r.ctrl('f');
+    // What the end of agy's turn does once it has read the file, which is in the real home folder.
+    r.app.open_review(Origin::File, "your plan".into(), "# The plan".into());
+    r.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    assert!(r.draw().join("\n").contains("The plan"));
+    assert!(r.app.searching.is_none());
+    assert_eq!(r.app.composer.text, "draft");
+}
+
+#[test]
+fn an_image_or_the_editor_never_ends_up_in_a_search() {
+    let mut r = Rig::new(80, 24);
+    r.kind("draft ");
+    r.ctrl('f');
+    r.image("AAAA");
+    r.ctrl('v');
+    r.ctrl('g');
+    assert!(r.app.edit.is_none());
+    assert_eq!(r.app.composer.text, ":find ");
+    let schema = json!({"properties": {"q": {"type": "string"}}});
+    r.app.agent_event(FromAgent::Question { message: "?".into(), schema, reply: Box::new(|_| ()) });
+    assert_eq!(r.app.composer.text, "");
+    r.app.cancel_panels();
+    r.app.agent_event(FromAgent::Options(Vec::new()));
+    assert_eq!(r.app.composer.text, "draft [image 1]");
+}
+
+#[test]
+fn switching_asks_before_anything_is_lost() {
+    use crate::picker::tests::{fake, hit};
+    let choose = |r: &mut Rig| {
+        let (mut picker, _asks) = fake("");
+        picker.found(vec![hit("claude", "a", "A", Path::new("/")), hit("claude", "b", "B", Path::new("/"))]);
+        r.app.picker = Some(picker);
+        r.press(KeyCode::Enter);
+    };
+    let mut r = Rig::new(100, 24);
+    choose(&mut r);
+    assert!(r.app.switch.take().is_some(), "nothing to lose");
+    r.app.picker = None;
+
+    r.run("work");
+    r.run("queued");
+    choose(&mut r);
+    assert!(r.app.switch.is_none());
+    assert!(r.draw().last().unwrap().contains("still working. Press enter again"));
+    r.press(KeyCode::Down);
+    r.press(KeyCode::Enter);
+    assert!(r.app.switch.is_none(), "agreeing covers one session only");
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.switch.take().unwrap().id, "b");
+
+    r.app.state = State::Idle;
+    choose(&mut r);
+    assert!(r.app.switch.is_none() && r.draw().last().unwrap().contains("queued prompt"));
+    r.app.switch_armed.as_mut().unwrap().1 -= SWITCH_CONFIRM;
+    r.press(KeyCode::Enter);
+    assert!(r.app.switch.is_none(), "a late second press asks again");
+    (r.app.picker, r.app.switch_armed) = (None, None);
+    r.app.queue.clear();
+
+    // Opening the picker from the search box leaves the draft behind it.
+    r.kind("draft");
+    r.ctrl('f');
+    r.app.composer.set(":resume".into());
+    r.press(KeyCode::Enter);
+    choose(&mut r);
+    assert!(r.app.switch.is_none() && r.draw().last().unwrap().contains("Your prompt isn't sent"));
+    r.press(KeyCode::Esc);
+    assert_eq!(r.app.composer.text, "draft");
+}
+
+#[test]
+fn reading_the_branch_never_runs_the_repositorys_monitor() {
+    let (_room, mut a, _b) = pair();
+    let args = ["config", "core.fsmonitor", "touch monitor-ran; false"];
+    assert!(Command::new("git").args(args).current_dir(&a.app.cwd).status().unwrap().success());
+    a.app.read_branch();
+    assert!(!a.app.branch.is_empty() && !a.app.cwd.join("monitor-ran").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_whole_session_with_a_real_process() {
     let mut l = Live::start(None);
     l.see("Auto").await;

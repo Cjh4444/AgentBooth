@@ -69,6 +69,11 @@ pub enum Verdict {
     Say(String),
 }
 
+/// Mark every line as quoted, so that an `@path` the agent wrote never attaches a file.
+fn quoted(text: &str) -> String {
+    text.split('\n').map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")
+}
+
 impl Review {
     pub fn new(origin: Origin, name: String, source: String) -> Self {
         Self {
@@ -300,14 +305,18 @@ impl Review {
         }
         let mut out = format!("My comments on {}:\n", self.name);
         for (i, c) in self.comments.iter().enumerate() {
-            let place = if c.heading.is_empty() { String::new() } else { format!(" Under \"{}\":", c.heading) };
-            let quote = c.quote.split('\n').map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n");
+            let place = match c.heading.as_str() {
+                "" => String::new(),
+                heading => format!(" Under this heading:\n{}\n\nthese lines:", quoted(heading)),
+            };
+            let quote = quoted(&c.quote);
             out.push_str(&format!("\n{}.{place}\n{quote}\n\n{}\n", i + 1, c.text.trim()));
         }
         if self.source != self.original {
             let diff = TextDiff::from_lines(&self.original, &self.source);
             let diff = diff.unified_diff().context_radius(2).missing_newline_hint(false).to_string();
-            out.push_str(&format!("\nI also edited the text directly:\n\n~~~~~diff\n{}\n~~~~~\n", diff.trim_end()));
+            let diff = quoted(&format!("~~~~~diff\n{}\n~~~~~", diff.trim_end()));
+            out.push_str(&format!("\nI also edited the text directly:\n\n{diff}\n"));
         }
         if self.origin != Origin::Other {
             out.push_str("\nPlease update the plan and send it for my approval again before you start.");
@@ -413,7 +422,7 @@ mod tests {
         write(&mut r, "shorter, as said");
         let Verdict::Send(m) = press(&mut r, KeyCode::Char('s')) else { panic!() };
         assert!(m.contains("1.\n> # Title\n> intro\n\nshorter, as said\n"), "{m}");
-        assert!(m.contains("2. Under \"Steps\":\n> 2. ship\n\nask first\n"), "{m}");
+        assert!(m.contains("2. Under this heading:\n> Steps\n\nthese lines:\n> 2. ship\n\nask first\n"), "{m}");
     }
 
     #[test]
@@ -451,7 +460,10 @@ mod tests {
         r.edited(&format!("new first line\n{PLAN}\n").replace("1. build", "1. test"));
         assert_eq!(r.lines()[r.comments[0].from], "2. ship");
         let Verdict::Send(m) = r.act('s') else { panic!() };
-        assert!(m.contains("+new first line") && m.contains("-1. build\n+1. test") && m.contains("> 2. ship"), "{m}");
+        assert!(
+            m.contains("+new first line") && m.contains("> -1. build\n> +1. test") && m.contains("> 2. ship"),
+            "{m}"
+        );
         r.edited("");
         r.layout(40, 10);
     }

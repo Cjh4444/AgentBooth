@@ -98,11 +98,28 @@ pub fn create_private(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Let windows read while another writes. Switching a new file over fails at once if
+/// another window is doing the same, whatever the busy timeout, so wait here.
+pub fn use_wal(db: &Connection) -> rusqlite::Result<()> {
+    let start = Instant::now();
+    loop {
+        match db.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
 fn open(path: &Path, wait: Duration) -> Result<Connection> {
     create_private(path)?;
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    use_wal(&db)?;
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {

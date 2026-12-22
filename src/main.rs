@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agent::FromAgent;
 use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
 use anyhow::{Context, Result};
 use bus::Bus;
@@ -289,6 +290,28 @@ async fn close(mut app: app::App, mut agent: JoinHandle<()>) -> Option<String> {
     resume
 }
 
+/// Start an agent and the app in front of it. Only a new session gets the `context`.
+fn start(
+    cli: &Cli,
+    config: config::AgentConfig,
+    context: Option<String>,
+    cwd: PathBuf,
+    bus: Result<Bus, String>,
+) -> (app::App, UnboundedReceiver<FromAgent>, JoinHandle<()>) {
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let tools = bus.as_ref().ok().and_then(|bus| {
+        let args = ["mcp", "--session", &bus.key].map(String::from).to_vec();
+        Some(McpServer::Stdio(McpServerStdio::new("acpx", std::env::current_exe().ok()?).args(args)))
+    });
+    let mut app = app::App::new(cli.agent.clone(), cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    app.context = context.filter(|_| cli.resume.is_none());
+    app.attach.events = Some(event_tx.clone());
+    let agent = tokio::spawn(agent::run(config, cwd, cli.resume.clone(), tools, command_rx, event_tx));
+    app.use_bus(bus);
+    (app, events, agent)
+}
+
 /// Run one session. Returns how to pick it up again, and which one to open next, if any.
 #[allow(clippy::too_many_arguments)]
 async fn session(
@@ -301,19 +324,7 @@ async fn session(
     input: &mut UnboundedReceiver<Event>,
     gate: &Mutex<()>,
 ) -> Result<(Option<String>, Option<Session>)> {
-    let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, mut events) = mpsc::unbounded_channel();
-    let tools = bus.as_ref().ok().and_then(|bus| {
-        let args = ["mcp", "--session", &bus.key].map(String::from).to_vec();
-        Some(McpServer::Stdio(McpServerStdio::new("acpx", std::env::current_exe().ok()?).args(args)))
-    });
-    let mut app = app::App::new(cli.agent.clone(), cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
-    if cli.resume.is_none() {
-        app.context = config::context();
-    }
-    app.attach.events = Some(event_tx.clone());
-    let agent = tokio::spawn(agent::run(config, cwd, cli.resume.clone(), tools, command_rx, event_tx));
-    app.use_bus(bus);
+    let (mut app, mut events, agent) = start(cli, config, config::context(), cwd, bus);
     app.status = status::Status::load().unwrap_or_default();
     app.history = history_paths().ok();
     let mut next = None;

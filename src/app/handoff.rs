@@ -67,7 +67,8 @@ impl App {
         let from = self.transcript.len();
         match self.state {
             State::Idle => {
-                self.prompt(ASK.into());
+                // Not the user's words, so nothing in them is looked up as a file.
+                self.start_turn(ASK.into(), vec![ASK.into()]);
                 self.handoff = Some(Handoff::Asked { to: to.into(), from });
             }
             State::Gone => self.gather(to.into(), from),
