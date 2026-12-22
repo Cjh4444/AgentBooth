@@ -175,6 +175,9 @@ async fn run(
         Some(McpServer::Stdio(McpServerStdio::new("acpx", std::env::current_exe().ok()?).args(args)))
     });
     let mut app = app::App::new(cli.agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    if cli.resume.is_none() {
+        app.context = config::context();
+    }
     let agent = tokio::spawn(agent::run(config, cwd, cli.resume, tools, command_rx, event_tx));
     app.use_bus(bus);
     let mut title = String::new();

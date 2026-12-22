@@ -464,3 +464,116 @@ async fn resuming_replays_and_a_crash_says_how_to_return() {
     l.prompt("crash");
     l.see("acpx mock --resume mock-1").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_goes_once_as_its_own_block() {
+    let mut l = Live::start(None);
+    // The mock reads the first block's first word as its script.
+    l.rig.app.context = Some("blocks of notes\u{1b}]0;OWNED\u{7}".into());
+    l.see("Auto").await;
+    l.see("context from your config").await;
+    l.prompt("hello");
+    let screen = l.see("got 2:").await;
+    assert!(!screen.contains("OWNED") && !screen.contains('\u{1b}'), "{screen}");
+    l.see("ready").await;
+    l.prompt("blocks again");
+    l.see("got 1: blocks again").await;
+}
+
+/// Two windows in one project, with `claude` in a git repository of its own.
+fn pair() -> (tempfile::TempDir, Rig, Rig) {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("acpx.db");
+    let (mut a, mut b) = (Rig::new(80, 40), Rig::new(80, 40));
+    on_bus(&mut a, &path, "claude");
+    on_bus(&mut b, &path, "gemini");
+    let repo = room.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+    a.app.cwd = repo;
+    (room, a, b)
+}
+
+impl Rig {
+    fn run(&mut self, line: &str) {
+        self.kind(line);
+        self.press(KeyCode::Enter);
+    }
+    fn mail(&mut self) -> String {
+        self.app.bus.as_mut().unwrap().read(None).unwrap()
+    }
+    /// Tick until the handoff, which waits for git, is on its way.
+    fn delivered(&mut self) {
+        let start = Instant::now();
+        while self.app.handoff.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never sent");
+            std::thread::sleep(Duration::from_millis(10));
+            self.app.tick();
+        }
+    }
+}
+
+#[test]
+fn handoff_sends_the_agents_summary_and_shows_it() {
+    let (_room, mut a, mut b) = pair();
+    a.run(":handoff gemini");
+    assert!(matches!(a.sent.try_recv(), Ok(ToAgent::Prompt(t)) if t.contains("handoff")));
+    assert!(!b.mail().contains("task"), "nothing goes before the summary");
+    a.say("Goal: ship it\u{1b}]52;c;b3duZWQ=\u{7}");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    let mail = b.mail();
+    assert!(mail.contains("from claude to gemini · task") && mail.contains("Goal: ship it"), "{mail}");
+    assert!(!mail.contains('\u{1b}'));
+    assert!(a.draw().join("\n").contains("Handoff sent to gemini"));
+}
+
+#[test]
+fn an_agent_that_cannot_answer_still_hands_off_within_the_limit() {
+    let (_room, mut a, mut b) = pair();
+    std::fs::write(a.app.cwd.join("evil\u{1b}[2J\nname.rs"), "").unwrap();
+    a.run("fix the parser");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    a.app.input(Event::Paste("é".repeat(20_000)));
+    a.press(KeyCode::Enter);
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    a.run(":handoff gemini");
+    a.app.agent_event(FromAgent::Turn(Err("usage limit reached".into())));
+    a.delivered();
+    let mail = b.mail();
+    for part in ["session id: claude", "name.rs", "fix the parser", "[cut"] {
+        assert!(mail.contains(part), "{part} is missing in\n{mail}");
+    }
+    assert!(mail.len() < 17 * 1024 && !mail.contains('\u{1b}') && !mail.contains("Write a handoff"), "{mail}");
+
+    a.app.agent_event(FromAgent::Exited(None));
+    a.run(":handoff gemini");
+    a.delivered();
+    assert!(b.mail().contains("fix the parser"), "a stopped agent can still be handed off");
+}
+
+#[test]
+fn a_long_summary_is_cut_and_says_so() {
+    let (_room, mut a, mut b) = pair();
+    a.run(":handoff gemini");
+    a.say(&"漢".repeat(10_000));
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    assert!(b.mail().contains("[cut"));
+    assert!(a.draw().join("\n").contains("[cut"));
+}
+
+#[test]
+fn handoff_sends_nothing_when_stopped_or_aimed_at_nobody() {
+    let (_room, mut a, mut b) = pair();
+    a.run(":handoff nobody");
+    assert!(a.draw().join("\n").contains("acpx claude --name nobody"));
+    a.run(":handoff x;rm");
+    a.run(":handoff claude");
+    assert!(a.sent.try_recv().is_err());
+    a.run(":handoff gemini");
+    a.press(KeyCode::Esc);
+    a.say("half a summary");
+    a.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    a.app.agent_event(FromAgent::Exited(None));
+    a.app.tick();
+    assert!(a.app.handoff.is_none() && !b.mail().contains("task"));
+}

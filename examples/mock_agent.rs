@@ -95,6 +95,13 @@ fn main() {
                         say(&call_tool(&server, "read_messages", json!({})));
                         end(&mut turn, "end_turn");
                     }
+                    // Shows what the prompt was made of.
+                    "blocks" => {
+                        let blocks = m["params"]["prompt"].as_array().into_iter().flatten();
+                        let texts: Vec<_> = blocks.filter_map(|b| b["text"].as_str()).collect();
+                        say(&format!("got {}: {}", texts.len(), texts.join(" + ")));
+                        end(&mut turn, "end_turn");
+                    }
                     "hang" => say("working on it"),
                     "crash" => std::process::exit(3),
                     "ask" => {

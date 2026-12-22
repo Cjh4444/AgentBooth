@@ -64,6 +64,14 @@ impl Transcript {
         self.entries.push(Entry { item, open: false, rows: None });
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.entries.iter().map(|e| &e.item)
+    }
+
     pub fn toggle(&mut self, index: usize) {
         if let Some(e) = self.entries.get_mut(index) {
             e.open = !e.open;
