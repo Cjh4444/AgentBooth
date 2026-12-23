@@ -3,7 +3,8 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallStatus, ToolCallUpdateFields,
+    ContentBlock, PlanEntryStatus, SessionUpdate, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdateFields,
 };
 use ratatui::style::{Color, Modifier, Style};
 use similar::{ChangeTag, TextDiff};
@@ -16,9 +17,13 @@ use crate::{
 };
 
 const DIFF_PREVIEW: usize = 20;
+/// Lines shown around each change.
+const CONTEXT: usize = 2;
 const IMAGE_ROWS: usize = 16;
 /// Rows of a failed call's output that show without a click.
 const FAILURE_PREVIEW: usize = 5;
+/// How much of a call's input is kept while it hasn't ended, in bytes.
+const INPUT_LIMIT: usize = 64 * 1024;
 /// This many finished calls in a row fold into one.
 const GROUP: usize = 3;
 static BLANK: Row = Row { spans: Vec::new(), content: 0..0, join: None, rest: String::new(), hits: Vec::new() };
@@ -45,10 +50,36 @@ pub enum Item {
 pub struct Tool {
     /// The agent's internal name for the tool.
     name: Option<String>,
-    title: String,
+    pub title: String,
     status: ToolCallStatus,
-    text: String,
-    diffs: Vec<(String, String, String)>,
+    pub text: String,
+    pub diffs: Vec<(String, String, String)>,
+    /// What it was called with, as JSON and not cleaned, for an approval to show.
+    pub input: Kept,
+    /// The files it says it touches, one on each line.
+    pub places: Kept,
+}
+
+/// Text kept only up to `INPUT_LIMIT` and until its call ends.
+#[derive(Default)]
+pub struct Kept {
+    pub text: String,
+    /// Whether some of it was left out.
+    pub cut: bool,
+}
+
+impl Kept {
+    fn new(mut text: String) -> Self {
+        let cut = text.len() > INPUT_LIMIT;
+        text.truncate(text.floor_char_boundary(INPUT_LIMIT));
+        text.shrink_to_fit();
+        Self { text, cut }
+    }
+
+    fn forget(&mut self) {
+        self.cut |= !self.text.is_empty();
+        self.text = String::new();
+    }
 }
 
 struct Entry {
@@ -263,6 +294,8 @@ impl Transcript {
                 let mut fields = ToolCallUpdateFields::new().title(c.title).status(c.status);
                 fields.content = Some(c.content);
                 fields.name = c.name;
+                fields.raw_input = c.raw_input;
+                fields.locations = Some(c.locations);
                 self.tool(c.tool_call_id.to_string(), fields);
             }
             SessionUpdate::ToolCallUpdate(u) => self.tool(u.tool_call_id.to_string(), u.fields),
@@ -292,6 +325,8 @@ impl Transcript {
                 status: ToolCallStatus::Pending,
                 text: String::new(),
                 diffs: Vec::new(),
+                input: Kept::default(),
+                places: Kept::default(),
             })));
             self.entries.len() - 1
         });
@@ -308,6 +343,18 @@ impl Transcript {
         }
         if let Some(content) = fields.content {
             (tool.text, tool.diffs) = tool_body(&content);
+        }
+        // One that says nothing takes nothing back.
+        if let Some(input) = fields.raw_input.filter(|i| !blank(i)) {
+            tool.input = Kept::new(input.to_string());
+        }
+        if let Some(places) = fields.locations.filter(|l| !l.is_empty()) {
+            tool.places = Kept::new(places_text(&places));
+        }
+        // Approvals come before a call ends, and conversations have thousands that did.
+        if matches!(tool.status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+            tool.input.forget();
+            tool.places.forget();
         }
         self.changed(index);
     }
@@ -492,10 +539,10 @@ impl Transcript {
         }
     }
 
-    /// The full title of a tool call.
-    pub fn tool_title(&self, id: &str) -> Option<&str> {
+    /// What is known of a tool call.
+    pub fn tool_call(&self, id: &str) -> Option<&Tool> {
         match &self.entries.get(*self.tools.get(id)?)?.item {
-            Item::Tool(t) => Some(&t.title),
+            Item::Tool(t) => Some(t),
             _ => None,
         }
     }
@@ -582,10 +629,34 @@ pub fn tool_body(content: &[ToolCallContent]) -> (String, Vec<(String, String, S
     (text.join("\n"), diffs)
 }
 
+/// Whether a tool's input tells nothing.
+pub fn blank(input: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match input {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn places_text(places: &[ToolCallLocation]) -> String {
+    places.iter().map(|p| one_line(&p.path.to_string_lossy())).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether `diff_rows` shows every line of both texts.
+pub fn shows_all((_, old, new): &(String, String, String)) -> bool {
+    let diff = TextDiff::from_lines(old, new);
+    let ops = diff.grouped_ops(CONTEXT);
+    let lines = ops.iter().flatten().map(|op| (op.old_range().len(), op.new_range().len()));
+    lines.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)) == (diff.old_len(), diff.new_len())
+}
+
 pub fn diff_rows((path, old, new): &(String, String, String), width: usize) -> Vec<Row> {
     let diff = TextDiff::from_lines(old, new);
     let mut rows = wrap(&vec![(path.clone(), Style::new().add_modifier(Modifier::UNDERLINED))], width, true);
-    for (n, group) in diff.grouped_ops(2).iter().enumerate() {
+    for (n, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
         if n > 0 {
             rows.push(Row::new(vec![("⋯".into(), dim())]));
         }

@@ -548,7 +548,8 @@ impl App {
                     // Comments on a plan go back as a prompt, which a subagent never gets.
                     request.tool_call.fields.kind = None;
                 }
-                let known = self.transcript.tool_title(&request.tool_call.tool_call_id.to_string());
+                // Each session has its own, so an id another one uses too finds nothing here.
+                let known = self.transcript.tool_call(&request.tool_call.tool_call_id.to_string());
                 let mut panel = Panel::permission(*request, known, reply);
                 if self.child.is_some() {
                     panel.asked_by(&self.who());
@@ -647,7 +648,19 @@ impl App {
                 self.cache.due |= self.state != State::Working;
                 self.status.reported.take_update(&u);
             }
-            other => self.transcript.apply(other, self.state == State::Starting),
+            other => {
+                let call = match &other {
+                    SessionUpdate::ToolCall(c) => Some(c.tool_call_id.to_string()),
+                    SessionUpdate::ToolCallUpdate(u) => Some(u.tool_call_id.to_string()),
+                    _ => None,
+                };
+                self.transcript.apply(other, self.state == State::Starting);
+                if let Some(id) = call
+                    && let Some(known) = self.transcript.tool_call(&id)
+                {
+                    self.panels.iter_mut().for_each(|p| p.learn(&id, known));
+                }
+            }
         }
     }
 

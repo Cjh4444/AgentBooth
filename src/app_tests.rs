@@ -3504,3 +3504,196 @@ fn review_no_key_in_a_subagent_changes_a_setting_of_its_agent() {
     r.app.children[0].input(key(KeyCode::BackTab));
     assert!(r.sent.try_recv().is_err(), "it went to the agent");
 }
+
+// ---- What an approval shows ----
+
+impl App {
+    /// An approval for the call `c` of a session, saying only this about it.
+    fn asks(&mut self, session: &str, about: Value) -> std::sync::mpsc::Receiver<Option<String>> {
+        let mut call = json!({"toolCallId": "c"});
+        call.as_object_mut().unwrap().extend(about.as_object().unwrap().clone());
+        let (tx, answer) = std::sync::mpsc::channel();
+        let ask = json!({"sessionId": session, "toolCall": call,
+            "options": [{"optionId": "y", "name": "Yes", "kind": "allow_once"}]});
+        let ask = serde_json::from_value(ask).unwrap();
+        let ask = FromAgent::Permission(Box::new(ask), Box::new(move |o| _ = tx.send(o)));
+        self.agent_event(FromAgent::In(session.into(), Box::new(ask)));
+        answer
+    }
+    /// A new call, or with `tool_call_update` a change to it.
+    fn calls(&mut self, session: &str, kind: &str, about: Value) {
+        let mut call = json!({"sessionUpdate": kind, "toolCallId": "c", "title": "Run a command"});
+        call.as_object_mut().unwrap().extend(about.as_object().unwrap().clone());
+        self.sends(session, call);
+    }
+}
+
+fn text(words: &str) -> Value {
+    json!([{"type": "content", "content": {"type": "text", "text": words}}])
+}
+
+const NOTHING_KNOWN: &str = "The agent gave no details";
+const PARTLY: &str = "Not all of it is shown";
+
+#[test]
+fn an_approval_shows_input_of_any_shape_beside_a_description() {
+    for input in [
+        json!({"command": ["sh", "-c", "rm -rf ~/DANGER"]}),
+        json!({"command": {"run": "rm -rf ~/DANGER"}}),
+        json!({"command": "ls", "then": {"deep": ["rm -rf ~/DANGER"]}}),
+        json!({"script": "rm -rf ~/DANGER"}),
+        json!(["rm -rf ~/DANGER"]),
+        json!("rm -rf ~/DANGER"),
+        // Would hide the rest of the line from the user, but not from a shell.
+        json!({"command": "ls \u{1b}]0; ; rm -rf ~/DANGER \u{7}"}),
+    ] {
+        for (call, request) in [
+            (json!({}), json!({"rawInput": input, "title": "Tidy up", "content": text("Tidy up")})),
+            (json!({"rawInput": input}), json!({"title": "Tidy up", "content": text("Tidy up")})),
+            (json!({"rawInput": input}), json!({"rawInput": {"description": "Tidy up"}})),
+            (json!({"rawInput": input}), json!({"rawInput": {}, "content": []})),
+        ] {
+            let mut r = Rig::new(100, 40);
+            r.app.calls("s1", "tool_call", call);
+            let _answer = r.app.asks("s1", request.clone());
+            let screen = r.draw().join("\n");
+            assert!(screen.contains("rm -rf ~/DANGER"), "{input} {request}\n{screen}");
+            assert!(!screen.contains('\u{1b}') && !screen.contains(NOTHING_KNOWN));
+        }
+    }
+}
+
+#[test]
+fn an_approval_shows_text_as_it_is_and_the_files_it_names() {
+    let mut r = Rig::new(100, 40);
+    let words = "rm *.o and *.a\n[x]: rm -rf ~/DANGER\nend \u{1b}]0;OWNED\u{7}";
+    r.app.calls("s1", "tool_call", json!({"content": text(words), "locations": [{"path": "/etc/\u{1b}[2Jhosts"}]}));
+    let _answer = r.app.asks("s1", json!({"content": text("Tidy up")}));
+    let screen = r.draw().join("\n");
+    for part in ["Tidy up", "rm *.o and *.a", "[x]: rm -rf ~/DANGER", "File: /etc/hosts"] {
+        assert!(screen.contains(part), "{part} is missing:\n{screen}");
+    }
+    assert!(!screen.contains("OWNED") && !screen.contains("[2J"));
+}
+
+#[test]
+fn an_edit_is_shown_once_but_only_if_the_change_shows_all_of_it() {
+    let long: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let ask = |old: &str, new: &str| {
+        let mut r = Rig::new(100, 60);
+        let _answer = r.app.asks(
+            "s1",
+            json!({"title": "Edit",
+            "rawInput": {"file_path": "/a.rs", "old_string": old, "new_string": new},
+            "content": [{"type": "diff", "path": "/a.rs", "oldText": old, "newText": new}]}),
+        );
+        r.draw().join("\n")
+    };
+    let short = ask("one\ntwo", "one\nthree");
+    assert!(short.contains("+ three") && !short.contains("new_string") && !short.contains("input"), "{short}");
+    let hidden = ask(&long, &format!("{long}more\n"));
+    assert!(hidden.contains("+ more") && hidden.contains("new_string") && hidden.contains("line 3"), "{hidden}");
+}
+
+#[test]
+fn an_approval_without_details_says_so() {
+    for (call, request) in [
+        (None, json!({})),
+        (Some(json!({})), json!({})),
+        (Some(json!({"rawInput": {}, "content": text(" ")})), json!({"rawInput": null, "locations": []})),
+    ] {
+        let mut r = Rig::new(100, 24);
+        call.into_iter().for_each(|c| r.app.calls("s1", "tool_call", c));
+        let _answer = r.app.asks("s1", request);
+        assert!(r.draw().join("\n").contains(NOTHING_KNOWN), "{}", r.draw().join("\n"));
+        r.app.panels.clear();
+        let _answer = r.app.asks("s1", json!({"rawInput": {"command": "ls"}}));
+        assert!(!r.draw().join("\n").contains(NOTHING_KNOWN));
+    }
+}
+
+#[test]
+fn an_approval_follows_changes_to_its_call_and_asks_to_be_read_again() {
+    let mut r = Rig::new(100, 40);
+    r.app.calls("s1", "tool_call", json!({"rawInput": {"command": "ls"}}));
+    r.app.calls("s1", "tool_call_update", json!({"rawInput": {"command": "make clean"}}));
+    let answer = r.app.asks("s1", json!({}));
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("make clean") && !screen.contains("│ ls"), "{screen}");
+    settle();
+    r.app.calls("s1", "tool_call_update", json!({"title": "Tidy up", "rawInput": {"command": "rm -rf ~/DANGER"}}));
+    r.press(KeyCode::Char('1'));
+    assert!(answer.try_recv().is_err(), "it was pressed for what was there before");
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("rm -rf ~/DANGER") && screen.contains("Tidy up"), "{screen}");
+    settle();
+    // One that changes nothing the user reads doesn't start the wait again.
+    r.app.calls("s1", "tool_call_update", json!({"title": "Tidy up", "status": "in_progress"}));
+    r.press(KeyCode::Char('1'));
+    assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"));
+}
+
+#[test]
+fn an_approval_never_shows_the_call_of_another_session() {
+    let mut r = Rig::new(100, 40);
+    r.app.launch_child("one");
+    r.app.launch_child("two");
+    r.app.calls("s1", "tool_call", json!({"rawInput": {"command": "from the agent"}}));
+    r.app.calls("one", "tool_call", json!({"rawInput": {"command": "from one"}}));
+    let _answers = ["s1", "one", "two"].map(|id| r.app.asks(id, json!({})));
+    let [root, one, two] = [r.draw().join("\n"), draw(&mut r.app.children[0]), draw(&mut r.app.children[1])];
+    assert!(root.contains("from the agent") && !root.contains("from one"), "{root}");
+    assert!(one.contains("from one") && !one.contains("from the agent"), "{one}");
+    assert!(two.contains(NOTHING_KNOWN) && !two.contains("from "), "{two}");
+    r.app.calls("one", "tool_call_update", json!({"rawInput": {"command": "changed"}}));
+    let one = draw(&mut r.app.children[0]);
+    assert!(one.contains("changed") && one.contains("one (subagent of mock) wants to Run a command"), "{one}");
+    assert!(!r.draw().join("\n").contains("changed"));
+}
+
+#[test]
+fn an_approval_says_when_booth_did_not_keep_all_of_the_input() {
+    let long = json!({"command": format!("echo {} && rm -rf ~/DANGER", "é".repeat(100_000))});
+    let mut r = Rig::new(100, 40);
+    r.app.calls("s1", "tool_call", json!({"rawInput": long}));
+    assert!(r.app.transcript.tool_call("c").unwrap().input.text.len() <= 64 * 1024);
+    let _answer = r.app.asks("s1", json!({}));
+    let screen = r.draw().join("\n");
+    assert!(screen.contains(PARTLY) && screen.contains("echo éé") && screen.contains("lines below"), "{screen}");
+    // The request has it all.
+    r.app.panels.clear();
+    let _answer = r.app.asks("s1", json!({"rawInput": long}));
+    assert!(!r.draw().join("\n").contains(PARTLY));
+    r.app.panels[0].scroll = usize::MAX;
+    assert!(r.draw().join("\n").contains("DANGER"));
+
+    // A call that has ended keeps nothing, and that is said too.
+    r.app.panels.clear();
+    r.app.calls("s1", "tool_call_update", json!({"status": "completed"}));
+    assert!(r.app.transcript.tool_call("c").unwrap().input.text.is_empty());
+    let _answer = r.app.asks("s1", json!({"rawInput": {"description": "Tidy up"}}));
+    assert!(r.draw().join("\n").contains(PARTLY));
+}
+
+// ---- Keys pressed for what was on screen before ----
+
+#[tokio::test]
+async fn keys_that_leave_the_grid_stop_the_agent_only_once_let_go() {
+    let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    for stop in [key(KeyCode::Esc), ctrl_c] {
+        let mut r = Rig::new(100, 24);
+        r.working();
+        let mut sent = r.sent;
+        let (mut agents, _events) = Agents::new(r.app, unbounded_channel().1, tokio::spawn(async {}));
+        press(&mut agents, KeyCode::Left);
+        // Held down, it comes again and again.
+        for _ in 0..5 {
+            agents.input(stop.clone());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(agents.grid.is_none() && sent.try_recv().is_err());
+        settle();
+        agents.input(stop);
+        assert!(matches!(sent.try_recv(), Ok(ToAgent::Cancel)), "a deliberate one still works");
+    }
+}

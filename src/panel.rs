@@ -3,22 +3,24 @@
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
-    ElicitationContentValue as Value, PermissionOptionKind, RequestPermissionRequest, ToolKind,
+    ElicitationContentValue as Value, PermissionOptionKind, RequestPermissionRequest, ToolCallUpdateFields, ToolKind,
 };
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use serde_json::Value as Json;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
     agent::{Answers, Reply},
-    text::{Row, clean, copy_box, markdown, one_line, plain},
-    transcript::{diff_rows, tool_body},
+    text::{Row, clean, copy_box, one_line, plain},
+    transcript::{Tool, blank, diff_rows, places_text, shows_all, tool_body},
 };
 
 /// Keys typed as an approval appears were meant for the prompt, so they don't count.
 pub const SETTLE: Duration = Duration::from_millis(500);
 /// Columns the border needs beside the title, for "Allow?" and "(+10 waiting)".
 const BORDER: usize = 24;
+const NO_DETAILS: &str = "⚠ The agent gave no details of what this will do, only the name above.";
+const CUT: &str = "⚠ Not all of it is shown: booth kept only part of what this call said before.";
 
 pub struct Panel {
     pub title: String,
@@ -38,11 +40,27 @@ pub struct Panel {
 enum Body {
     None,
     Text(String),
-    Tool { titles: Vec<String>, command: Option<String>, text: String, diffs: Vec<(String, String, String)> },
+    Tool { titles: Vec<String>, parts: Vec<Part> },
+}
+
+/// Something known about what an approval allows. All of it is cleaned.
+#[derive(PartialEq)]
+enum Part {
+    /// A label and what goes in the box.
+    Boxed(&'static str, String),
+    Diff((String, String, String)),
+    Text(String),
+    Warning(&'static str),
 }
 
 enum Kind {
-    Permission { reply: Reply<String>, reject: Option<String> },
+    Permission {
+        reply: Reply<String>,
+        reject: Option<String>,
+        /// The tool call it is about, and what the request itself says of it.
+        call: String,
+        asked: Box<ToolCallUpdateFields>,
+    },
     Question(Question),
     Setting(String),
 }
@@ -93,36 +111,20 @@ impl Panel {
         }
     }
 
-    /// `known` is what the conversation calls the tool call, where it may be cut or folded away.
-    pub fn permission(r: RequestPermissionRequest, known: Option<&str>, reply: Reply<String>) -> Self {
-        let fields = r.tool_call.fields;
-        let (text, diffs) = tool_body(&fields.content.unwrap_or_default());
-        let (mut command, mut extra, mut plan) = (None, None, None);
-        if let Some(Json::Object(mut raw)) = fields.raw_input {
-            if fields.kind == Some(ToolKind::SwitchMode) {
-                plan = raw.get("plan").and_then(Json::as_str).map(clean);
-            }
-            if let Some(Json::String(c)) = raw.get("command") {
-                command = Some(clean(c));
-                raw.remove("command");
-            }
-            // Show whatever the panel would otherwise hide.
-            if !raw.is_empty() && (command.is_some() || (text.is_empty() && diffs.is_empty())) {
-                extra = serde_json::to_string_pretty(&raw).ok().map(|j| clean(&j));
-            }
+    /// `known` is what the conversation has of the tool call, as the request may leave that out.
+    pub fn permission(r: RequestPermissionRequest, known: Option<&Tool>, reply: Reply<String>) -> Self {
+        let (call, asked) = (r.tool_call.tool_call_id.to_string(), Box::new(r.tool_call.fields));
+        let mut plan = None;
+        if let Some(raw) = asked.raw_input.as_ref().filter(|_| asked.kind == Some(ToolKind::SwitchMode)) {
+            plan = raw["plan"].as_str().map(clean);
         }
-        let text = [Some(text), extra.map(|j| format!("```json\n{j}\n```"))].into_iter().flatten().collect::<Vec<_>>();
         let reject = r.options.iter().find(|o| o.kind == PermissionOptionKind::RejectOnce);
         let reject = reject.map(|o| o.option_id.to_string());
         let options = r.options.iter().map(|o| (one_line(&o.name), o.option_id.to_string())).collect();
-        let title = one_line(fields.title.as_deref().or(known).unwrap_or("Use a tool"));
-        let mut titles = vec![title.clone()];
-        titles.extend(known.filter(|k| *k != title).map(str::to_owned));
-        // The command box shows it already.
-        let boxed = command.as_deref().map(one_line);
-        titles.retain(|t| boxed.as_deref() != Some(t.trim_matches('`')));
-        let body = Body::Tool { titles, command, text: text.join("\n\n"), diffs };
-        let mut panel = Self::new(title, body, options, Kind::Permission { reply, reject });
+        let title = title(&asked, known);
+        let (titles, parts) = describe(&asked, known);
+        let body = Body::Tool { titles, parts };
+        let mut panel = Self::new(title, body, options, Kind::Permission { reply, reject, call, asked });
         panel.ready += SETTLE;
         let review = if plan.is_some() { "r to comment on it · " } else { "" };
         panel.hint = format!("{review}number or click to answer · esc to refuse");
@@ -178,6 +180,24 @@ impl Panel {
         }
     }
 
+    /// Something new is known of a tool call. If this asks about it, the user has yet to read that.
+    pub fn learn(&mut self, id: &str, known: &Tool) {
+        let Kind::Permission { call, asked, .. } = &self.kind else { return };
+        let Body::Tool { titles, parts } = &mut self.body else { return };
+        if call != id {
+            return;
+        }
+        let (mut new_titles, new_parts) = describe(asked, Some(known));
+        // Who asks, or what this was called when it came.
+        if titles.first() == Some(&self.title) && new_titles.first() != Some(&self.title) {
+            new_titles.insert(0, self.title.clone());
+        }
+        if (&*titles, &*parts) != (&new_titles, &new_parts) {
+            (*titles, *parts) = (new_titles, new_parts);
+            self.unsettle();
+        }
+    }
+
     pub fn is_permission(&self) -> bool {
         matches!(self.kind, Kind::Permission { .. })
     }
@@ -209,13 +229,17 @@ impl Panel {
         match &self.body {
             Body::None => Vec::new(),
             Body::Text(t) => plain(t, Style::new(), width),
-            Body::Tool { titles, command, text, diffs } => {
+            Body::Tool { titles, parts } => {
                 // The border has room for one short title. Whatever is being allowed must show in full.
                 let hidden = titles.iter().filter(|t| **t != self.title || t.width() + BORDER > width);
                 let mut rows: Vec<Row> = hidden.flat_map(|t| plain(t, Style::new(), width)).collect();
-                rows.extend(command.iter().flat_map(|c| copy_box("command", c, width)));
-                rows.extend(diffs.iter().flat_map(|d| diff_rows(d, width)));
-                rows.extend(markdown(text, width));
+                rows.extend(parts.iter().flat_map(|part| match part {
+                    Part::Boxed(label, text) => copy_box(label, text, width),
+                    Part::Diff(diff) => diff_rows(diff, width),
+                    // Not as markdown, which would leave out the * of a command and more.
+                    Part::Text(text) => plain(text, Style::new(), width),
+                    Part::Warning(text) => plain(text, Style::new().fg(Color::Yellow), width),
+                }));
                 rows
             }
         }
@@ -245,7 +269,7 @@ impl Panel {
         }
         let value = self.options.swap_remove(index).1;
         match self.kind {
-            Kind::Permission { reply, reject } => {
+            Kind::Permission { reply, reject, .. } => {
                 let refused = self.plan.is_some() && reject.as_ref() == Some(&value);
                 reply(Some(value));
                 if refused { Outcome::PlanRefused } else { Outcome::Closed }
@@ -290,7 +314,7 @@ impl Panel {
     /// Esc: refuse, dismiss or close.
     pub fn refuse(self) {
         match self.kind {
-            Kind::Permission { reply, reject } => reply(reject),
+            Kind::Permission { reply, reject, .. } => reply(reject),
             Kind::Question(q) => (q.reply)(None),
             Kind::Setting(_) => {}
         }
@@ -303,6 +327,105 @@ impl Panel {
             _ => self.refuse(),
         }
     }
+}
+
+fn title(asked: &ToolCallUpdateFields, known: Option<&Tool>) -> String {
+    one_line(asked.title.as_deref().or(known.map(|k| k.title.as_str())).unwrap_or("Use a tool"))
+}
+
+/// Everything booth knows about what an approval allows: what the request says, and what the
+/// call said before if that is something else. One never takes the place of the other.
+fn describe(asked: &ToolCallUpdateFields, known: Option<&Tool>) -> (Vec<String>, Vec<Part>) {
+    let (text, mut diffs) = tool_body(asked.content.as_deref().unwrap_or_default());
+    let mut texts = vec![text];
+    let mut inputs: Vec<String> = asked.raw_input.iter().filter(|i| !blank(i)).map(|i: &Json| i.to_string()).collect();
+    let mut places = asked.locations.as_deref().map(places_text).unwrap_or_default();
+    let mut titles = vec![title(asked, known)];
+    let mut missing = false;
+    if let Some(k) = known {
+        diffs.extend(k.diffs.iter().filter(|d| !diffs.contains(d)).cloned().collect::<Vec<_>>());
+        texts.extend((texts[0] != k.text).then(|| k.text.clone()));
+        titles.extend((titles[0] != k.title).then(|| k.title.clone()));
+        // What was cut counts as said again if the request goes on from there.
+        let again = |i: &String| *i == k.input.text || (k.input.cut && i.starts_with(&k.input.text));
+        if k.input.text.is_empty() || !inputs.first().is_some_and(again) {
+            missing |= k.input.cut;
+            inputs.extend(Some(k.input.text.clone()).filter(|i| !i.is_empty()));
+        }
+        missing |= k.places.cut;
+        places = format!("{places}\n{}", k.places.text);
+    }
+
+    let mut parts = Vec::new();
+    for (input, said) in inputs.iter().zip([["command", "input"], ["command said before", "input said before"]]) {
+        match serde_json::from_str(input) {
+            Ok(Json::Object(mut fields)) => {
+                if let Some(command) = fields.get("command").filter(|c| !blank(c)) {
+                    parts.push(Part::Boxed(said[0], value_text(command)));
+                    fields.remove("command");
+                }
+                // These add nothing where the same shows in full already.
+                fields.retain(|key, value| {
+                    let value = value.as_str().map(visible);
+                    !value.is_some_and(|v| match key.as_str() {
+                        "description" | "plan" => texts.contains(&v),
+                        "file_path" | "path" => diffs.iter().any(|d| d.0 == v),
+                        "old_string" => diffs.iter().any(|d| d.1 == v && shows_all(d)),
+                        "new_string" | "content" => diffs.iter().any(|d| d.2 == v && shows_all(d)),
+                        _ => false,
+                    })
+                });
+                if !fields.is_empty() {
+                    let all = serde_json::to_string_pretty(&fields).unwrap_or_else(|_| input.clone());
+                    parts.push(Part::Boxed(said[1], visible(&all)));
+                }
+            }
+            Ok(other) => parts.push(Part::Boxed(said[1], value_text(&other))),
+            // It was cut.
+            Err(_) => parts.push(Part::Boxed(said[1], visible(input))),
+        }
+    }
+    let mut named: Vec<&str> = Vec::new();
+    for place in places.lines().filter(|p| !p.is_empty()) {
+        let quoted = Json::from(place).to_string();
+        let shown = diffs.iter().any(|d| d.0 == place) || inputs.iter().any(|i| i.contains(&quoted));
+        if !shown && !named.contains(&place) {
+            named.push(place);
+        }
+    }
+    let files = named.iter().map(|p| Part::Text(format!("File: {p}"))).collect::<Vec<_>>();
+    parts.extend(diffs.into_iter().map(Part::Diff));
+    parts.extend(texts.into_iter().filter(|t| !t.trim().is_empty()).map(Part::Text));
+    parts.extend(files);
+    if missing {
+        // First, as the rest may need scrolling.
+        parts.insert(0, Part::Warning(CUT));
+    } else if parts.is_empty() {
+        parts.push(Part::Warning(NO_DETAILS));
+    }
+    // The command box shows it already.
+    let boxed =
+        |t: &String| parts.iter().any(|p| matches!(p, Part::Boxed("command", c) if one_line(c) == t.trim_matches('`')));
+    titles.retain(|t| !boxed(t));
+    (titles, parts)
+}
+
+/// A string as it is, and anything else as JSON.
+fn value_text(value: &Json) -> String {
+    visible(&value.as_str().map_or_else(|| value.to_string(), str::to_owned))
+}
+
+/// Cleaned, but with what cleaning takes out written as `\u{1b}`: a program would still get it.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, ' '..='~' | '\n' | '\t') || !clean(c.encode_utf8(&mut [0; 4])).is_empty() {
+            out.push(c);
+        } else {
+            out.extend(c.escape_unicode());
+        }
+    }
+    clean(&out)
 }
 
 fn next(mut q: Question) -> Outcome {
