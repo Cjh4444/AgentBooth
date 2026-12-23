@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ratatui::{
     Frame,
-    crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers},
+    crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout},
     style::{Color, Style},
 };
@@ -74,6 +74,8 @@ pub struct Agents {
     pub switched: Option<Instant>,
     /// When ← was last pressed, if no other key was since.
     pub left: Option<Instant>,
+    /// Whether the terminal has told of a key let go.
+    releases: bool,
     next_id: usize,
     /// Agents on their way out, and the session each had open.
     closing: Vec<(Option<Open>, JoinHandle<()>)>,
@@ -100,6 +102,7 @@ impl Agents {
             opening: false,
             switched: None,
             left: None,
+            releases: false,
             next_id: 0,
             closing: Vec::new(),
             warned: None,
@@ -416,21 +419,24 @@ impl Agents {
         needs(app) != needed || at == self.shown || self.grid.is_some()
     }
 
-    /// Only the grid, if open, or else the agent on screen gets input. Focus is about the window, so all of them hear of it.
-    /// Whether ← is held down. It then moves the cursor or the selection, but never opens or
-    /// leaves the grid, which would go back and forth. Not all terminals tell a repeated key.
-    fn left_held(&mut self, event: &Event) -> bool {
-        let Event::Key(k) = event else { return false };
-        if k.kind == KeyEventKind::Release {
-            return false;
-        }
+    /// Whether ← is held down. It then moves the cursor or the selection, but opening or leaving
+    /// the grid takes a new press. Some terminals tell neither repeats nor releases, and there
+    /// presses close together count as one held down.
+    fn left_held(&mut self, k: &KeyEvent) -> bool {
         let left = k.code == KeyCode::Left;
         let before = std::mem::replace(&mut self.left, left.then(Instant::now));
-        left && (k.kind == KeyEventKind::Repeat || before.is_some_and(|t| t.elapsed() < SETTLE))
+        let again = !self.releases && before.is_some_and(|t| t.elapsed() < SETTLE);
+        left && (k.kind == KeyEventKind::Repeat || again)
     }
 
+    /// Only the grid, if open, or else the agent on screen gets input. Focus is about the window, so all of them hear of it.
     pub fn input(&mut self, event: Event) {
-        let held = self.left_held(&event);
+        let held = match &event {
+            // Nothing else is done on a release.
+            Event::Key(k) if k.kind == KeyEventKind::Release => return self.releases = true,
+            Event::Key(k) => self.left_held(k),
+            _ => false,
+        };
         match event {
             Event::FocusGained | Event::FocusLost => self.apps().for_each(|app| app.input(event.clone())),
             event if self.grid.is_some() => self.grid_input(&event, held),

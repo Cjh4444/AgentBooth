@@ -4179,6 +4179,28 @@ async fn holding_left_never_switches_between_the_grid_and_an_agent() {
     assert!(agents.grid.is_none());
 }
 
+#[tokio::test]
+async fn a_new_press_of_left_needs_no_pause_once_the_terminal_tells_of_releases() {
+    use KeyEventKind::{Press, Release, Repeat};
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let left = |agents: &mut Agents, kind| {
+        agents.input(Event::Key(KeyEvent::new_with_kind(KeyCode::Left, KeyModifiers::NONE, kind)));
+    };
+    let hold = |agents: &mut Agents| {
+        left(agents, Press);
+        (0..20).for_each(|_| left(agents, Repeat));
+        let open = agents.grid.is_some();
+        left(agents, Release);
+        assert_eq!(agents.grid.is_some(), open, "letting go does nothing");
+        open
+    };
+    agents.input(Event::Paste("ab".into()));
+    // To the start, into the grid, and back, without a pause.
+    assert_eq!([(); 4].map(|_| hold(&mut agents)), [false, true, false, true]);
+    assert_eq!(agents.list[0].app.composer.text, "ab");
+}
+
 #[test]
 fn a_queued_message_is_timed_when_sent_and_a_refused_one_loses_its_time() {
     let mut r = Rig::new(80, 30);

@@ -1155,7 +1155,7 @@ impl App {
             KeyCode::Down if !completions.is_empty() => {
                 self.completion = (self.completion + 1).min(completions.len() - 1);
             }
-            KeyCode::Up if self.can_take_back() => self.take_back(),
+            KeyCode::Up if k.kind != KeyEventKind::Repeat && self.can_take_back() => self.take_back(),
             KeyCode::Tab | KeyCode::Enter
                 if !shift && !alt && !completions.is_empty() && self.composer.mention().is_some() =>
             {

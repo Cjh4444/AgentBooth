@@ -1,7 +1,7 @@
 //! The prompt editor.
 
 use ratatui::{
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     style::Style,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -51,7 +51,11 @@ impl Composer {
     pub fn key(&mut self, k: KeyEvent) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let (head, tail) = self.text.split_at(self.cursor);
         match k.code {
+            // Held down, they move through the prompt. Bringing back another takes a new press.
+            KeyCode::Up if k.kind == KeyEventKind::Repeat && !head.contains('\n') => {}
+            KeyCode::Down if k.kind == KeyEventKind::Repeat && !tail.contains('\n') => {}
             KeyCode::Enter => self.insert("\n"),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
             KeyCode::Backspace if alt || ctrl => self.delete(Composer::word_left),
@@ -222,6 +226,23 @@ impl Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holding_up_or_down_stops_at_the_edge_of_the_prompt() {
+        let mut c = Composer::default();
+        let press = |c: &mut Composer, code, kind| c.key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+        c.insert("old");
+        c.take();
+        c.insert("one\ntwo\nthree");
+        (0..9).for_each(|_| _ = press(&mut c, KeyCode::Up, KeyEventKind::Repeat));
+        assert_eq!((c.text.as_str(), c.cursor), ("one\ntwo\nthree", 3));
+        press(&mut c, KeyCode::Up, KeyEventKind::Press);
+        assert_eq!(c.text, "old");
+        press(&mut c, KeyCode::Down, KeyEventKind::Repeat);
+        assert_eq!(c.text, "old");
+        press(&mut c, KeyCode::Down, KeyEventKind::Press);
+        assert_eq!(c.text, "one\ntwo\nthree");
+    }
 
     #[test]
     fn edits_moves_and_recalls() {

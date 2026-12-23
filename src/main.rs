@@ -211,7 +211,9 @@ fn edit(text: &str) -> Result<String> {
 fn capture(enhanced: bool) -> Result<()> {
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
     if enhanced {
-        execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        // Event types tell a key that is held down from one pressed again.
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+        execute!(stdout(), PushKeyboardEnhancementFlags(flags))?;
     }
     Ok(())
 }
