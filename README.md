@@ -1,6 +1,6 @@
 # AgentBooth (`booth`)
 
-A terminal app, written in Rust, that runs any [ACP](https://agentclientprotocol.com) coding agent. Each terminal window holds one agent. AgentBooth draws the whole window itself, so scrolling, selecting, buttons and copying work the same in any terminal. It copies with `pbcopy`, so copying needs macOS.
+A terminal app, written in Rust, that runs any [ACP](https://agentclientprotocol.com) coding agent. Each terminal window shows one agent at a time, and others can keep working behind it. AgentBooth draws the whole window itself, so scrolling, selecting, buttons and copying work the same in any terminal. It copies with `pbcopy`, so copying needs macOS.
 
 It is a local tool and isn't published to crates.io or npm.
 
@@ -23,6 +23,25 @@ booth has two agents built in. Each needs its own program on your `PATH`, alread
 
 Both start in `auto` mode if the agent offers it. When you quit, booth prints the command that picks the session up again (`cd -- <folder> && booth claude --resume <session>`).
 
+## Several agents in one window
+
+`:new gemini` starts another agent in this window and shows it; `:new` alone starts another of the same kind. The others keep working, and the status line says when one of them needs you. `:close` stops the one on screen. Closing the last one quits booth.
+
+← on an empty prompt opens a grid of the agents in this window:
+
+| Key | In the grid |
+|---|---|
+| arrows, wheel | move |
+| enter, or click | show the agent |
+| → | open its subagents, if it has any |
+| shift+→ | next card, also past one with subagents |
+| delete, then enter | stop the agent; the card says what would be lost |
+| esc | go back |
+
+Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. This needs an agent that reports its subagents, as Claude does.
+
+After switching agents, enter, esc and ctrl+c are ignored for half a second, so a key meant for one agent can't act on another.
+
 ## Find an earlier session
 
 `booth claude --resume` without a session lists earlier ones to choose from. Name the agent first: in `booth --resume gemini`, `gemini` is read as a session. Inside booth, `:resume` opens the same list and `:search <words>` searches it. The chosen session replaces the one in the window. If that would drop running work, queued prompts, an unsent review or an unsent prompt, booth asks you to press enter again.
@@ -44,9 +63,9 @@ Type `@` and part of a name to link a project file. The agent gets a link and re
 
 ## Name and message agents
 
-Each window gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
+Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
 
-Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives. booth approves its own messaging tools without asking you. Everything else the receiving agent wants to do still follows its own approvals.
+Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives. booth approves its own messaging tools without asking you, except for a subagent, whose messages go out under its agent's name. Everything else the receiving agent wants to do still follows its own approvals.
 
 `:messages` shows what the agents said to each other, and `:messages <words>` searches it. A thread pauses after 10 messages until you type `:continue`. Messages are kept in `~/.local/share/booth/booth.db`.
 
@@ -78,6 +97,9 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | enter | send |
 | shift+enter or ctrl+j | new line |
 | esc | stop the agent |
+| ← on an empty prompt | all agents in this window |
+| ↑ on an empty prompt | take back the newest queued message, or an earlier prompt |
+| ctrl+o | open or fold all tool calls (click one to open just that) |
 | ctrl+c twice | quit |
 | shift+tab | next mode |
 | ctrl+y | copy the newest box |
@@ -95,12 +117,14 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | `:review`, `:review <file>` | comment on the last message, or a file |
 | `:messages`, `:messages <words>` | what agents said to each other |
 | `:resume`, `:search <words>` | open an earlier session in this window |
+| `:new`, `:new <agent>` | start another agent in this window |
+| `:close` | stop the agent on screen |
 | `:handoff <name>` | send a summary of this work to another agent |
 | `:name <name>` | rename this agent |
 | `:continue` | let paused messages go on |
 | `:help` | keys and commands |
-| `:reload` | start booth and the agent again in this session, to use a new version or changed settings |
-| `:quit` | close booth |
+| `:reload` | start booth and all its agents again in the same sessions, to use a new version or changed settings |
+| `:quit` | close booth and all its agents |
 
 Settings the agent offers, such as `:mode` and `:model`, show up in the list when you type `:`.
 
