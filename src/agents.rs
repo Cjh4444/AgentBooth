@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ratatui::{
     Frame,
-    crossterm::event::{Event, KeyCode},
+    crossterm::event::{Event, KeyCode, KeyModifiers},
     layout::{Constraint, Layout},
     style::{Color, Style},
 };
@@ -70,7 +70,7 @@ pub struct Agents {
     pub ended: bool,
     /// Whether one more is about to be added, once it's checked.
     pub opening: bool,
-    /// When an agent last came on screen, or enter was last ignored because one just had.
+    /// When an agent last came on screen, or a key was last ignored because one just had.
     pub switched: Option<Instant>,
     next_id: usize,
     /// Agents on their way out, and the session each had open.
@@ -415,7 +415,12 @@ impl Agents {
             Event::FocusGained | Event::FocusLost => self.apps().for_each(|app| app.input(event.clone())),
             event if self.grid.is_some() => self.grid_input(&event),
             // Pressed for what was on screen before. A key held down goes on being ignored.
-            Event::Key(k) if k.code == KeyCode::Enter && self.switched.is_some_and(|t| t.elapsed() < SETTLE) => {
+            // Those that leave the grid would stop the agent behind it.
+            Event::Key(k)
+                if (matches!(k.code, KeyCode::Enter | KeyCode::Esc)
+                    || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)))
+                    && self.switched.is_some_and(|t| t.elapsed() < SETTLE) =>
+            {
                 self.switched = Some(Instant::now());
             }
             event => {
