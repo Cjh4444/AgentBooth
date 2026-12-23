@@ -29,7 +29,7 @@ Both start in `auto` mode if the agent offers it. When you quit, booth prints th
 
 `:new gemini` starts another agent in this window and shows it; `:new` alone starts another of the same kind. `:new gemini reviewer` also names it `reviewer`, under the same rules as `:name`; if the name is taken or not allowed, nothing starts. The others keep working, and the status line says when one of them needs you. `:close` stops the one on screen. Closing the last one quits booth.
 
-ctrl+t opens a grid of the agents in this window, and so does ← with the cursor at the start of the prompt. Each agent keeps its own unsent prompt.
+ctrl+t opens a grid of the agents in this window, and so does ← with the cursor at the start of the prompt. Holding ← only goes to the start: let go for half a second and press it again. Each agent keeps its own unsent prompt.
 
 | Key | In the grid |
 |---|---|
@@ -42,6 +42,10 @@ ctrl+t opens a grid of the agents in this window, and so does ← with the curso
 Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. If its turn is over and only subagents are still working, esc stops those, also after a second press. This needs an agent that reports its subagents, as Claude does.
 
 After switching agents, enter, esc and ctrl+c are ignored for half a second, so a key meant for one agent can't act on another.
+
+## Times
+
+Each message you send, each message from an agent and each action shows the time it was sent or began, with the date when the day changes. Copying leaves times out. What an earlier session replays has none.
 
 ## Find an earlier session
 

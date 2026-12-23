@@ -4046,7 +4046,7 @@ fn a_question_from_a_subagent_says_who_asks() {
 }
 
 #[test]
-fn each_exchange_gets_one_time_and_the_date_when_the_day_changes() {
+fn messages_both_ways_get_a_time_and_the_date_when_the_day_changes() {
     let mut r = Rig::new(40, 60);
     let send = |r: &mut Rig, text: &str| {
         r.working_on(text);
@@ -4066,7 +4066,9 @@ fn each_exchange_gets_one_time_and_the_date_when_the_day_changes() {
     r.app.clock = || Some(("2026-03-02".into(), "8:00am".into()));
     send(&mut r, "three");
     let screen = r.draw().join("\n");
-    assert_eq!((screen.matches("9:05am").count(), screen.matches("9:06am").count()), (1, 1), "{screen}");
+    // The user's, and the agent's two, which a thought separates.
+    assert_eq!((screen.matches("9:05am").count(), screen.matches("9:06am").count()), (3, 3), "{screen}");
+    assert_eq!(screen.matches("2026-03-02").count(), 1, "{screen}");
     assert!(screen.contains("2026-03-02 8:00am") && !screen.contains("2026-03-01"), "{screen}");
 
     // Under its message, above the answer, and in neither a selection nor a search.
@@ -4084,6 +4086,75 @@ fn each_exchange_gets_one_time_and_the_date_when_the_day_changes() {
     r.kind(":find 9:05am");
     r.press(KeyCode::Enter);
     assert!(r.draw().join("\n").contains("No match"));
+}
+
+#[test]
+fn an_action_shows_when_it_began_but_never_copies_it() {
+    let mut r = Rig::new(40, 30);
+    let call = |r: &mut Rig, id: &str, title: &str, status: &str| {
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": title, "status": status});
+        r.app.agent_event(FromAgent::Update(Box::new(serde_json::from_value(call).unwrap())));
+    };
+    call(&mut r, "a", "ls", "in_progress");
+    r.app.clock = || Some(("2026-03-01".into(), "9:30am".into()));
+    call(&mut r, "a", "ls", "completed");
+    call(&mut r, "b", &"long ".repeat(20), "completed");
+    r.say("a message");
+    r.app.clock = || Some(("2026-03-01".into(), "9:45am".into()));
+    r.say(" that goes on");
+    let lines = r.draw();
+    let row = |t: &str| lines[usize::from(find(&lines, t).1)].trim_end().to_owned();
+    assert!(row("● ls").ends_with(" 9:05am"), "when it began: {lines:?}");
+    assert!(row("● long").ends_with("▸ 9:30am"), "a long title makes room: {lines:?}");
+    assert!(!lines.concat().contains("9:45am"), "one time for one message");
+    let ((x, top), (_, end)) = (find(&lines, "ls"), find(&lines, "a message"));
+    r.mouse(MouseEventKind::Down(MouseButton::Left), x, top);
+    r.mouse(MouseEventKind::Drag(MouseButton::Left), 38, end + 2);
+    r.mouse(MouseEventKind::Up(MouseButton::Left), 38, end + 2);
+    let copied = r.copied.borrow().last().unwrap().clone();
+    assert!(copied.contains("a message that goes on") && !copied.contains("am"), "{copied:?}");
+    call(&mut r, "c", "last", "completed");
+    call(&mut r, "d", "last", "completed");
+    call(&mut r, "e", "last", "completed");
+    let lines = r.draw();
+    assert!(lines[usize::from(find(&lines, "3 steps").1)].trim_end().ends_with("9:45am"), "{lines:?}");
+}
+
+#[test]
+fn nothing_replayed_gets_a_time_not_even_from_a_subagent() {
+    let mut r = Rig::new(60, 30);
+    let update = |v: serde_json::Value| FromAgent::Update(Box::new(serde_json::from_value(v).unwrap()));
+    let old = json!({"sessionUpdate": "tool_call", "toolCallId": "old", "title": "old", "status": "completed"});
+    r.app.state = State::Starting;
+    r.say("said before");
+    r.app.agent_event(update(old.clone()));
+    r.app.agent_event(update(json!({"sessionUpdate": "subagent_update", "sessionId": "kid", "title": "kid"})));
+    r.app.agent_event(FromAgent::In("kid".into(), Box::new(update(old))));
+    r.app.agent_event(FromAgent::In("kid".into(), Box::new(chunk("kid said before"))));
+    assert!(!r.draw().concat().contains("9:05am"));
+    let kid = draw(&mut r.app.children[0]);
+    assert!(kid.contains("kid said before") && !kid.contains("9:05am"), "{kid}");
+    r.app.state = State::Working;
+    r.app.agent_event(FromAgent::In("kid".into(), Box::new(chunk(" and "))));
+    assert!(!draw(&mut r.app.children[0]).contains("9:05am"), "more of an old message");
+    let new = json!({"sessionUpdate": "tool_call", "toolCallId": "new", "title": "new", "status": "pending"});
+    r.app.agent_event(FromAgent::In("kid".into(), Box::new(update(new))));
+    assert!(draw(&mut r.app.children[0]).contains("9:05am"));
+}
+
+#[tokio::test]
+async fn holding_left_stops_at_the_start_and_a_later_press_opens_the_grid() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    agents.input(Event::Paste("ab".into()));
+    for _ in 0..20 {
+        press(&mut agents, KeyCode::Left);
+        assert!(agents.grid.is_none());
+    }
+    std::thread::sleep(Duration::from_millis(550));
+    press(&mut agents, KeyCode::Left);
+    assert!(agents.grid.is_some());
+    assert_eq!(agents.list[0].app.composer.text, "ab");
 }
 
 #[test]
@@ -4112,6 +4183,10 @@ fn a_time_fits_the_narrowest_window() {
         let mut r = Rig::new(width, 12);
         r.app.clock = || Some(("2026-03-02".into(), "12:00pm".into()));
         r.working();
+        r.say("hello there");
+        r.app.agent_event(FromAgent::Update(Box::new(
+            serde_json::from_value(json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "ls"})).unwrap(),
+        )));
         r.draw();
     }
 }

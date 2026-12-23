@@ -37,14 +37,14 @@ use crate::{
     history::{Session, valid_id},
     launch::{self, Launch},
     mcp,
-    panel::{Outcome, Panel},
+    panel::{Outcome, Panel, SETTLE},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
     run,
     status::{Quota, Status, compact, context_level, labelled},
     text::{Action, Row, Spans, clean, dim, lines, one_line, plain},
     thumb::strip,
-    transcript::{Item, Point, Transcript},
+    transcript::{Clock, Item, Point, Transcript},
 };
 
 type CopyText = dyn Fn(&str) -> io::Result<()>;
@@ -96,8 +96,10 @@ pub struct App {
     wanted_mode: Option<String>,
     commands: UnboundedSender<ToAgent>,
     clipboard: Rc<CopyText>,
-    /// The date and time a message is stamped with. Tests fix it.
-    pub clock: fn() -> Option<(String, String)>,
+    /// The date and time messages and actions are stamped with. Tests fix it.
+    pub clock: Clock,
+    /// When ← last moved in the prompt, or was held at its start.
+    left: Option<Instant>,
     /// Its subagents, in the order they were announced. They go when it does.
     pub children: Vec<App>,
     /// Set if this is a subagent.
@@ -251,6 +253,7 @@ impl App {
             commands,
             clipboard: clipboard.into(),
             clock: crate::status::local_now,
+            left: None,
             children: Vec::new(),
             child: None,
             messages: HashMap::new(),
@@ -680,7 +683,7 @@ impl App {
                     SessionUpdate::ToolCallUpdate(u) => Some(u.tool_call_id.to_string()),
                     _ => None,
                 };
-                self.transcript.apply(other, self.state == State::Starting);
+                self.transcript.apply(other, self.state == State::Starting, self.live_clock());
                 if let Some(id) = call
                     && let Some(known) = self.transcript.tool_call(&id)
                 {
@@ -861,6 +864,11 @@ impl App {
         self.show_prompt(text);
         self.state = State::Working;
         self.since = Instant::now();
+    }
+
+    /// The clock, which tells nothing while an old session loads: that isn't when it was said.
+    fn live_clock(&self) -> Clock {
+        if self.state == State::Starting { || None } else { self.clock }
     }
 
     fn show_prompt(&mut self, text: String) {
@@ -1126,9 +1134,19 @@ impl App {
             }
             _ => {}
         }
-        if k.code == KeyCode::Left && k.modifiers.is_empty() && self.composer.at_start() {
-            self.open_grid = true;
-            return;
+        if k.code == KeyCode::Left && k.modifiers.is_empty() {
+            let start = self.composer.at_start();
+            // Held down to reach the start, it stops there. Pressed again after a pause, it opens the grid.
+            let held = start && self.left.is_some_and(|t| t.elapsed() < SETTLE);
+            if held || !start {
+                self.left = Some(Instant::now());
+            }
+            if start {
+                self.open_grid = !held;
+                return;
+            }
+        } else {
+            self.left = None;
         }
         if !self.panels.is_empty() && self.panel_key(k) {
             return;

@@ -89,6 +89,8 @@ impl Kept {
 
 struct Entry {
     item: Item,
+    /// The day the agent said or began it, and the time as shown. Never copied or searched.
+    time: Option<(String, String)>,
     /// What the user chose for it, if anything.
     open: Option<bool>,
     /// What the user chose for the group it is in. The same for the whole group once chosen.
@@ -109,11 +111,21 @@ struct Entry {
 
 impl Entry {
     fn new(item: Item) -> Self {
-        Self { item, open: None, group: None, rows: None, head: None, hidden: false, gap: false, at: 0 }
+        Self { item, time: None, open: None, group: None, rows: None, head: None, hidden: false, gap: false, at: 0 }
     }
 
     fn finished(&self) -> bool {
         matches!(&self.item, Item::Tool(t) if t.status == ToolCallStatus::Completed)
+    }
+
+    /// The row that holds only a time, if it has one. Rows must be laid out.
+    fn time_row(&self) -> Option<usize> {
+        let rows = self.rows.as_ref().map_or(0, Vec::len);
+        match self.item {
+            Item::Time { .. } => Some(self.at),
+            Item::Agent(_) if self.time.is_some() && rows > 1 => Some(self.at + rows - 1),
+            _ => None,
+        }
     }
 
     fn len(&self) -> usize {
@@ -124,6 +136,9 @@ impl Entry {
         self.head.iter().chain(self.rows.iter().flatten()).chain(self.gap.then_some(&BLANK))
     }
 }
+
+/// Reads the date and time to stamp things with.
+pub type Clock = fn() -> Option<(String, String)>;
 
 /// A position in the transcript: row, then column.
 pub type Point = (usize, usize);
@@ -166,12 +181,25 @@ impl Transcript {
 
     /// Say when the message above was sent, with the date if the last time shown was on another day.
     pub fn push_time(&mut self, (day, time): (String, String)) {
-        let last = self.items().rev().find_map(|i| match i {
-            Item::Time { day, label } if !label.is_empty() => Some(day),
-            _ => None,
-        });
-        let label = if last.is_some_and(|last| *last != day) { format!("{day} {time}") } else { time };
+        let label = self.time_label(&day, time);
         self.push(Item::Time { day, label });
+    }
+
+    fn time_label(&self, day: &str, time: String) -> String {
+        let last = self.entries.iter().rev().find_map(|e| match &e.item {
+            Item::Time { day, label } if !label.is_empty() => Some(day),
+            _ => e.time.as_ref().map(|(day, _)| day),
+        });
+        if last.is_some_and(|last| last != day) { format!("{day} {time}") } else { time }
+    }
+
+    /// Add something the agent says or does now.
+    fn push_timed(&mut self, item: Item, clock: Clock) {
+        let time = clock().map(|(day, time)| {
+            let label = self.time_label(&day, time);
+            (day, label)
+        });
+        self.entries.push(Entry { time, ..Entry::new(item) });
     }
 
     /// Note that an entry must be drawn again.
@@ -197,9 +225,9 @@ impl Transcript {
     }
 
     /// Add a subagent to the line at the end, or start one. Returns the entry, and its place there.
-    pub fn add_subagent(&mut self, name: String, state: CardState) -> (usize, usize) {
+    pub fn add_subagent(&mut self, name: String, state: CardState, clock: Clock) -> (usize, usize) {
         if !matches!(self.entries.last(), Some(Entry { item: Item::Subagents(_), .. })) {
-            self.push(Item::Subagents(Vec::new()));
+            self.push_timed(Item::Subagents(Vec::new()), clock);
         }
         let index = self.entries.len() - 1;
         let Item::Subagents(list) = &mut self.entries[index].item else { return (index, 0) };
@@ -287,7 +315,7 @@ impl Transcript {
     }
 
     /// Append streamed text to the last entry if it is the same kind.
-    fn stream(&mut self, item: Item) {
+    fn stream(&mut self, item: Item, clock: Clock) {
         if let Some(last) = self.entries.last_mut() {
             match (&mut last.item, &item) {
                 (Item::User(a), Item::User(b))
@@ -299,25 +327,28 @@ impl Transcript {
                 _ => {}
             }
         }
-        self.push(item);
+        match item {
+            Item::Agent(_) => self.push_timed(item, clock),
+            _ => self.push(item),
+        }
     }
 
     /// Apply an update that changes the conversation. `replay` is true while an
-    /// old session loads; only then do user messages come from the agent.
-    pub fn apply(&mut self, update: SessionUpdate, replay: bool) {
+    /// old session loads; only then do user messages come from the agent. `clock` must tell nothing then.
+    pub fn apply(&mut self, update: SessionUpdate, replay: bool, clock: Clock) {
         match update {
-            SessionUpdate::UserMessageChunk(c) if replay => self.stream(Item::User(block_text(&c.content))),
-            SessionUpdate::AgentMessageChunk(c) => self.stream(Item::Agent(block_text(&c.content))),
-            SessionUpdate::AgentThoughtChunk(c) => self.stream(Item::Thought(block_text(&c.content))),
+            SessionUpdate::UserMessageChunk(c) if replay => self.stream(Item::User(block_text(&c.content)), clock),
+            SessionUpdate::AgentMessageChunk(c) => self.stream(Item::Agent(block_text(&c.content)), clock),
+            SessionUpdate::AgentThoughtChunk(c) => self.stream(Item::Thought(block_text(&c.content)), clock),
             SessionUpdate::ToolCall(c) => {
                 let mut fields = ToolCallUpdateFields::new().title(c.title).status(c.status);
                 fields.content = Some(c.content);
                 fields.name = c.name;
                 fields.raw_input = c.raw_input;
                 fields.locations = Some(c.locations);
-                self.tool(c.tool_call_id.to_string(), fields);
+                self.tool(c.tool_call_id.to_string(), fields, clock);
             }
-            SessionUpdate::ToolCallUpdate(u) => self.tool(u.tool_call_id.to_string(), u.fields),
+            SessionUpdate::ToolCallUpdate(u) => self.tool(u.tool_call_id.to_string(), u.fields, clock),
             SessionUpdate::Plan(p) => {
                 let todo = p.entries.into_iter().map(|e| (e.status, one_line(&e.content))).collect();
                 match self.entries.last_mut() {
@@ -336,9 +367,9 @@ impl Transcript {
         }
     }
 
-    fn tool(&mut self, id: String, fields: ToolCallUpdateFields) {
-        let index = *self.tools.entry(id).or_insert_with(|| {
-            self.entries.push(Entry::new(Item::Tool(Tool {
+    fn tool(&mut self, id: String, fields: ToolCallUpdateFields, clock: Clock) {
+        let index = self.tools.get(&id).copied().unwrap_or_else(|| {
+            let new = Item::Tool(Tool {
                 name: None,
                 title: "Tool".into(),
                 status: ToolCallStatus::Pending,
@@ -346,7 +377,9 @@ impl Transcript {
                 diffs: Vec::new(),
                 input: Kept::default(),
                 places: Kept::default(),
-            })));
+            });
+            self.push_timed(new, clock);
+            self.tools.insert(id, self.entries.len() - 1);
             self.entries.len() - 1
         });
         let entry = &mut self.entries[index];
@@ -400,8 +433,7 @@ impl Transcript {
             next = run.end;
             let grouped = run.len() >= GROUP;
             let open = !grouped || self.group_open(run.clone());
-            let mut head =
-                grouped.then(|| group_row(run.len(), &self.entries[run.end - 1].item, open, run.start, width));
+            let mut head = grouped.then(|| group_row(run.len(), &self.entries[run.end - 1], open, run.start, width));
             for i in run {
                 let e = &mut self.entries[i];
                 e.head = head.take();
@@ -410,7 +442,7 @@ impl Transcript {
                 if e.hidden {
                     e.rows = None;
                 } else if e.rows.is_none() {
-                    e.rows = Some(draw(&e.item, e.open.unwrap_or(self.all), i, width));
+                    e.rows = Some(draw(e, e.open.unwrap_or(self.all), i, width));
                 }
                 let own = e.rows.as_ref().map_or(0, Vec::len);
                 let single = own == 1 && matches!(e.item, Item::Tool(_));
@@ -519,7 +551,7 @@ impl Transcript {
                 if i == from || !words.iter().all(|w| t.mentions(w)) {
                     continue;
                 }
-                let Some((from, to)) = find_in(&draw(&e.item, true, i, self.width), &needle, usize::MAX) else {
+                let Some((from, to)) = find_in(&draw(e, true, i, self.width), &needle, usize::MAX) else {
                     continue;
                 };
                 self.entries[i].open = Some(true);
@@ -544,7 +576,7 @@ impl Transcript {
         for (n, row) in self.rows(from.0..to.0 + 1) {
             let e = &self.entries[self.entry_at(n)];
             // A time is booth's, so not even its line is copied.
-            if matches!(e.item, Item::Time { .. }) && n == e.at {
+            if e.time_row() == Some(n) {
                 continue;
             }
             if std::mem::replace(&mut started, true) {
@@ -702,9 +734,24 @@ pub fn diff_rows((path, old, new): &(String, String, String), width: usize) -> V
     rows
 }
 
-fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
+/// What to keep free at the end of a row for a time, or nothing if there's no room.
+fn time_width(time: &str, width: usize) -> usize {
+    let needed = time.width() + 1;
+    if needed > 1 && width >= 2 * needed + 8 { needed } else { 0 }
+}
+
+/// Put a time at the end of a row that left room for it. Not part of its content.
+fn add_time(row: &mut Row, time: &str, width: usize) {
+    let used = spans_width(&row.spans) + time.width();
+    if time_width(time, width) > 0 && used < width {
+        row.spans.push((format!("{}{time}", " ".repeat(width - used)), dim()));
+    }
+}
+
+fn draw(e: &Entry, open: bool, index: usize, width: usize) -> Vec<Row> {
     let inner = width.saturating_sub(2).max(1);
-    match item {
+    let time = e.time.as_ref().map_or("", |(_, label)| label);
+    match &e.item {
         Item::User(t) => {
             let style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
             lead(plain(t, Style::new().add_modifier(Modifier::BOLD), inner), "❯ ", style)
@@ -716,7 +763,15 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
             row.content = 0..0;
             lead(vec![row], "  ", Style::new())
         }
-        Item::Agent(t) => markdown(t, width),
+        Item::Agent(t) => {
+            let mut rows = markdown(t, width);
+            if !time.is_empty() && !rows.is_empty() {
+                let mut row = Row::new(vec![(cut(time, width), dim())]);
+                row.content = 0..0;
+                rows.push(row);
+            }
+            rows
+        }
         Item::Thought(t) => {
             let label = if open { "▾ Thinking" } else { "▸ Thinking" };
             let mut rows = vec![button(label.into(), Action::Toggle(index))];
@@ -725,7 +780,11 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
             }
             rows
         }
-        Item::Tool(t) => tool_rows(t, open, index, width),
+        Item::Tool(t) => {
+            let mut rows = tool_rows(t, open, index, width, time_width(time, width));
+            add_time(&mut rows[0], time, width);
+            rows
+        }
         Item::Todo(entries) => entries
             .iter()
             .flat_map(|(status, text)| {
@@ -744,6 +803,8 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
             if list.iter().any(|(_, state)| *state == CardState::NeedsYou) {
                 row.spans[0].1 = Style::new().fg(Color::Yellow);
             }
+            // Only if there's room: how each is doing matters more.
+            add_time(&mut row, time, width);
             vec![row]
         }
         Item::Message { head, text } => {
@@ -760,20 +821,22 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
     }
 }
 
-fn tool_rows(t: &Tool, open: bool, index: usize, width: usize) -> Vec<Row> {
+/// `free` columns at the end of the title are for the time.
+fn tool_rows(t: &Tool, open: bool, index: usize, width: usize, free: usize) -> Vec<Row> {
     let (mark, color) = match t.status {
         ToolCallStatus::Completed => ("● ", Color::Green),
         ToolCallStatus::Failed => ("● ", Color::Red),
         _ => ("○ ", Color::Yellow),
     };
     let (inner, color) = (width.saturating_sub(2).max(1), Style::new().fg(color));
+    let titled = inner.saturating_sub(free).max(1);
     let failed = t.status == ToolCallStatus::Failed;
     let clickable = |mut row: Row| {
         row.hits.push((0..spans_width(&row.spans), Action::Toggle(index)));
         row
     };
     if !open && t.diffs.is_empty() && !failed {
-        let mut row = title_row(&t.title, t.output(), inner);
+        let mut row = title_row(&t.title, t.output(), titled);
         let folds = row.content.end < spans_width(&row.spans);
         row.indent(vec![(mark.into(), color)]);
         return vec![if folds { clickable(row) } else { row }];
@@ -787,10 +850,10 @@ fn tool_rows(t: &Tool, open: bool, index: usize, width: usize) -> Vec<Row> {
     if t.diffs.is_empty() && failed {
         preview = body.len().min(FAILURE_PREVIEW);
     }
-    let mut title = plain(&t.title, Style::new(), inner);
+    let mut title = plain(&t.title, Style::new(), titled);
     let long = t.diffs.is_empty() && title.len() > 1;
     if long && !open {
-        title = vec![title_row(&t.title, 0, inner)];
+        title = vec![title_row(&t.title, 0, titled)];
     }
     let hidden = body.len() - preview;
     let mut rows = lead(title, mark, color);
@@ -823,12 +886,15 @@ fn title_row(title: &str, output: usize, width: usize) -> Row {
 }
 
 /// The row that stands for a group of calls.
-fn group_row(steps: usize, last: &Item, open: bool, index: usize, width: usize) -> Row {
-    let label = match last {
+fn group_row(steps: usize, last: &Entry, open: bool, index: usize, width: usize) -> Row {
+    let time = last.time.as_ref().map_or("", |(_, label)| label);
+    let label = match &last.item {
         Item::Tool(t) if !open => format!("▸ {steps} steps · last: {}", t.title),
         _ => format!("▾ {steps} steps"),
     };
-    button(cut(&label, width), Action::Group(index))
+    let mut row = button(cut(&label, width - time_width(time, width)), Action::Group(index));
+    add_time(&mut row, time, width);
+    row
 }
 
 fn button(label: String, action: Action) -> Row {
@@ -861,7 +927,7 @@ mod tests {
         let content = json!([{"type": "content", "content": {"type": "text", "text": output}}]);
         let call = json!({"sessionUpdate": "tool_call", "toolCallId": format!("t{id}"), "title": title, "status": status,
             "content": if output.is_empty() { json!([]) } else { content }});
-        t.apply(serde_json::from_value(call).unwrap(), false);
+        t.apply(serde_json::from_value(call).unwrap(), false, || None);
     }
 
     fn shown(t: &mut Transcript, width: usize) -> Vec<String> {
@@ -947,7 +1013,7 @@ mod tests {
         let mut t = Transcript::default();
         let edit = json!({"sessionUpdate": "tool_call", "toolCallId": "e", "title": "Edit", "status": "completed",
             "content": [{"type": "diff", "path": "/a.rs", "oldText": "old\n", "newText": "new\n"}]});
-        t.apply(serde_json::from_value(edit).unwrap(), false);
+        t.apply(serde_json::from_value(edit).unwrap(), false, || None);
         call(&mut t, 1, "ls", "completed", "");
         let rows = shown(&mut t, 40);
         assert_eq!(rows[..5], ["● Edit", "  /a.rs", "  - old", "  + new", ""]);
@@ -990,8 +1056,8 @@ mod tests {
             let (what, at) = ((seed >> 33) % 16, (seed >> 40) % (t.len() + 1));
             let status = ["completed", "completed", "completed", "failed", "in_progress"][(seed >> 50) % 5];
             match what {
-                0 => t.stream(Item::Agent("text ".into())),
-                1 => t.stream(Item::Thought("hm".into())),
+                0 => t.stream(Item::Agent("text ".into()), || Some(("d".into(), "9:05am".into()))),
+                1 => t.stream(Item::Thought("hm".into()), || None),
                 2 => t.replace(at, Item::Notice("taken back".into())),
                 3 | 4 => t.toggle(at),
                 5 => t.toggle_group(at),
@@ -1063,7 +1129,7 @@ mod tests {
             assert!(t.rows(rows - 50..rows).count() == 50);
         });
         time("a frame with streamed text", 200, &mut || {
-            t.stream(Item::Agent("word ".into()));
+            t.stream(Item::Agent("word ".into()), || None);
             let rows = t.layout(width);
             assert!(t.rows(rows - 5..rows).count() == 5);
         });

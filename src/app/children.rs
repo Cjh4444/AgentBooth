@@ -116,12 +116,13 @@ impl App {
             },
             event => event,
         };
-        let (of, focused) = (self.name().to_owned(), self.focused);
+        let (of, focused, clock) = (self.name().to_owned(), self.focused, self.live_clock());
         let app = &mut self.children[at];
         app.focused = focused;
         if let Some(child) = &mut app.child {
             child.of = of;
         }
+        app.clock = clock;
         app.agent_event(event);
         self.notify.append(&mut app.notify);
         self.refresh(at);
@@ -232,7 +233,8 @@ impl App {
 
     /// Kept until the agent closes, so a place in the list always means the same subagent.
     fn new_child(&mut self, parent: Option<usize>, id: String) -> usize {
-        let line = self.view(parent).transcript.add_subagent(String::new(), CardState::Idle);
+        let clock = self.live_clock();
+        let line = self.view(parent).transcript.add_subagent(String::new(), CardState::Idle, clock);
         let clipboard = self.clipboard.clone();
         let copy = Box::new(move |text: &str| clipboard(text));
         let mut app = App::new(String::new(), self.cwd.clone(), None, self.commands.clone(), copy);
