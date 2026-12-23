@@ -189,7 +189,10 @@ impl Grid {
         let to = match k.code {
             KeyCode::Left if right_column => Some(at - 1),
             KeyCode::Left => return Outcome::Back,
-            KeyCode::Right if !right_column && at + 1 < total => Some(at + 1),
+            // Shift moves past a card that → goes into.
+            KeyCode::Right if parent.is_none() || k.modifiers.contains(KeyModifiers::SHIFT) => {
+                (!right_column && at + 1 < total).then_some(at + 1)
+            }
             KeyCode::Right | KeyCode::Tab => return parent.map_or(Outcome::None, Outcome::Into),
             KeyCode::Up => at.checked_sub(COLUMNS),
             // Onto a last row that is one card short, too.
@@ -214,6 +217,13 @@ impl Grid {
             self.select(cards, to);
         }
         Outcome::None
+    }
+
+    /// How to get to the next card where → does something else.
+    pub fn hint(&self, cards: &[Card]) -> Option<&'static str> {
+        let beside = self.at.is_multiple_of(COLUMNS) && self.at + 1 < self.total(cards);
+        let parent = cards.get(self.at).is_some_and(|c| c.children > 0);
+        (beside && parent).then_some("→ shows its subagents · shift+→ goes to the next card")
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, cards: &[Card]) {

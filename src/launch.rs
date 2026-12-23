@@ -331,6 +331,32 @@ mod tests {
         assert_eq!(third.name, "mock-3", "and so is the user's name for the one replaced");
     }
 
+    /// Another window can open the session at any moment while this one starts it.
+    #[test]
+    fn a_session_opened_elsewhere_after_the_first_check_is_refused_too() {
+        let room = tempfile::tempdir().unwrap();
+        let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
+        let open = || {
+            let config = AgentConfig { command: vec!["x".into()], mode: None };
+            launch("mock", Some("held"), None, folder).prepare(config, &store)
+        };
+        open().unwrap().2.unwrap();
+        let other = rusqlite::Connection::open(&store).unwrap();
+        other.busy_timeout(Duration::from_secs(5)).unwrap();
+        let seen = |at: i64| _ = other.execute("UPDATE sessions SET seen = ?1", [at]).unwrap();
+        for round in 0..150 {
+            seen(0);
+            let opened = std::thread::scope(|s| {
+                let opening = s.spawn(open);
+                std::thread::sleep(Duration::from_micros(round % 30 * 100));
+                seen(bus::now());
+                opening.join().unwrap()
+            });
+            // Refused, or here first. Never started beside the other.
+            assert!(opened.is_err() || opened.is_ok_and(|(.., bus)| bus.is_ok()), "round {round}");
+        }
+    }
+
     #[test]
     fn a_session_open_in_another_window_is_refused_once_it_had_time_to_close() {
         let room = tempfile::tempdir().unwrap();

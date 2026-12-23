@@ -35,6 +35,13 @@ impl Composer {
         text
     }
 
+    /// Make sure ↑ can bring this back.
+    pub fn remember(&mut self, text: &str) {
+        if !self.history.iter().any(|h| h == text) {
+            self.history.push(text.to_owned());
+        }
+    }
+
     /// Handle an editing key. True if it typed a character.
     pub fn key(&mut self, k: KeyEvent) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);

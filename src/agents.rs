@@ -322,10 +322,11 @@ impl Agents {
         // The card of an agent that waits may be scrolled out of view, so the last row names it.
         let [room, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
         grid.draw(frame, room, &cards);
+        let hint = grid.hint(&cards).map(str::to_owned);
         let toast = self.shown().toast().map(str::to_owned);
         let level = self.level.as_ref().and_then(|level| self.at(level.agent));
         let whose = level.map(|at| format!("Subagents of {} · ← goes back", self.list[at].app.name()));
-        let line = toast.or(waiting).or(whose).unwrap_or_default();
+        let line = toast.or(waiting).or(whose).or(hint).unwrap_or_default();
         let width = usize::from(status.width.saturating_sub(1));
         frame.buffer_mut().set_stringn(status.x + 1, status.y, line, width, Style::new().fg(Color::Yellow));
     }

@@ -3024,7 +3024,7 @@ async fn the_grid_goes_into_subagents_and_back_and_a_line_opens_only_its_own() {
     // Writing `:new` needs a prompt, which only the agent has.
     press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Left);
-    press(&mut agents, KeyCode::Right);
+    agents.input(shift_right());
     press(&mut agents, KeyCode::Enter);
     assert_eq!(agents.list[0].app.composer.text, ":new ");
     assert!(sent.try_recv().is_err());
@@ -3262,7 +3262,7 @@ async fn an_agent_on_screen_through_its_subagent_can_close() {
     // The other one closes behind it, and it stays.
     press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Left);
-    press(&mut agents, KeyCode::Right);
+    agents.input(shift_right());
     delete_and_enter(&mut agents);
     press(&mut agents, KeyCode::Esc);
     assert!(agents.list.len() == 1 && agents.window_title() == "kid");
@@ -3696,4 +3696,77 @@ async fn keys_that_leave_the_grid_stop_the_agent_only_once_let_go() {
         agents.input(stop);
         assert!(matches!(sent.try_recv(), Ok(ToAgent::Cancel)), "a deliberate one still works");
     }
+}
+
+/// Past a card that → goes into.
+fn shift_right() -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT))
+}
+
+#[tokio::test]
+async fn the_grid_says_how_to_get_past_an_agent_with_subagents() {
+    let (mut agents, _sent) = with_children(&["kid"]);
+    press(&mut agents, KeyCode::Left);
+    assert!(screen_of(&mut agents, 100).contains("shift+→ goes to the next card"));
+    agents.input(shift_right());
+    assert!(!screen_of(&mut agents, 100).contains("shift+→"), "→ does nothing else here");
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Tab);
+    assert!(screen_of(&mut agents, 100).contains("Subagents of mock"));
+}
+
+/// However the end of the turn and the end of the agent come, a queued prompt is not spent on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_queued_behind_a_real_crash_is_never_sent() {
+    for round in 0..50 {
+        let mut l = Live::start(None);
+        l.see("Auto").await;
+        l.prompt("crash");
+        l.prompt("queued");
+        l.see("mock stopped.").await;
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), l.events.recv()).await {
+            l.rig.app.agent_event(event);
+        }
+        assert_eq!((l.rig.app.queue.len(), l.rig.shown("queued")), (1, 0), "round {round}");
+        assert!(l.rig.app.state == State::Gone);
+    }
+}
+
+#[test]
+fn a_handoff_goes_on_without_only_the_subagents_the_user_was_told_of() {
+    let (_room, mut a, _b) = pair();
+    a.app.session = Some("s1".into());
+    a.app.launch_child("one");
+    a.run(":handoff gemini");
+    a.app.launch_child("two");
+    a.run(":handoff gemini");
+    assert!(a.app.handoff.is_none(), "another started since");
+    a.app.handoff_warned.as_mut().unwrap().1 -= CONFIRM;
+    a.run(":handoff gemini");
+    assert!(a.app.handoff.is_none(), "too late");
+    a.run(":handoff gemini");
+    assert!(a.app.handoff.is_some() && a.prompted().contains("handoff"));
+}
+
+#[test]
+fn a_message_sent_into_the_turn_counts_as_new_work() {
+    let mut r = steering("work");
+    // What choosing a session to take this one's place does.
+    r.app.switch_work = Some(r.app.work());
+    assert!(!r.app.has_new_work());
+    r.run("more");
+    assert_eq!(r.steered(), "more");
+    r.answer(Steered::Taken);
+    assert!(r.app.has_new_work());
+}
+
+#[test]
+fn a_question_from_a_subagent_says_who_asks() {
+    let mut r = Rig::new(100, 24);
+    r.app.launch_child("kid");
+    let schema = json!({"type": "object", "properties": {"q": {"type": "string", "title": "Which one?"}}});
+    let ask = FromAgent::Question { message: "Choose".into(), schema, reply: Box::new(|_| ()) };
+    r.app.agent_event(FromAgent::In("kid".into(), Box::new(ask)));
+    let screen = draw(&mut r.app.children[0]);
+    assert!(screen.contains("kid (subagent of mock) asks: Choose"), "{screen}");
 }

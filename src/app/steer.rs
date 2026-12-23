@@ -69,6 +69,8 @@ impl App {
             Steered::Unsure(why) => {
                 self.close_steering();
                 self.steering.unsure = true;
+                // Comments on a review were never typed in the prompt.
+                self.composer.remember(&text);
                 let start: String = text.chars().take(60).collect();
                 self.transcript.push(Item::Error(format!(
                     "The agent may or may not have your message \"{}\": {why}. It won't be sent again by itself. \

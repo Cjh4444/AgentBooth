@@ -122,6 +122,8 @@ pub struct App {
     /// Config's pointer for a new session, sent once with its first prompt.
     pub context: Option<String>,
     handoff: Option<handoff::Handoff>,
+    /// The working subagents a handoff would leave out, as the user was last warned, and when.
+    handoff_warned: Option<(Vec<usize>, Instant)>,
     /// Whether the user is in this window.
     pub focused: bool,
     /// Where the pointer is, to light up the button under it.
@@ -262,6 +264,7 @@ impl App {
             prompts: 0,
             context: None,
             handoff: None,
+            handoff_warned: None,
             focused: true,
             pointer: None,
             notify: Vec::new(),
@@ -565,6 +568,10 @@ impl App {
                 }
                 self.panels.extend(Panel::question(message, &schema, reply).map(Box::new));
             }
+            // The end of the agent ended the turn too, and nothing more can go to it.
+            FromAgent::Turn(result) if self.state == State::Gone => {
+                result.err().into_iter().for_each(|e| self.transcript.push(Item::Error(e)));
+            }
             FromAgent::Turn(result) => {
                 self.state = State::Idle;
                 self.steering.closed = false;
@@ -739,13 +746,7 @@ impl App {
                     panel.refuse();
                     self.close_steering();
                 }
-                self.close_review();
-                if self.state == State::Idle && self.steering.sent.is_none() {
-                    self.prompt(text);
-                } else {
-                    // The refused turn ends first; then these go ahead of other queued prompts.
-                    self.queue.push_front(text);
-                }
+                self.answer_review(text);
             }
             // How to approve (which mode comes next) is the panel's question.
             Verdict::Approve if approval => {
@@ -754,10 +755,17 @@ impl App {
                     self.say("The agent is no longer waiting on this plan");
                 }
             }
-            Verdict::Approve => {
-                self.close_review();
-                self.prompt("I approve the plan. Go ahead.".into());
-            }
+            Verdict::Approve => self.answer_review("I approve the plan. Go ahead.".into()),
+        }
+    }
+
+    fn answer_review(&mut self, text: String) {
+        self.close_review();
+        if self.state == State::Idle && self.steering.sent.is_none() {
+            self.prompt(text);
+        } else {
+            // The turn that runs, or was refused, ends first; then this goes ahead of other queued prompts.
+            self.queue.push_front(text);
         }
     }
 
@@ -2055,7 +2063,8 @@ impl App {
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
 ← on an empty prompt shows all agents here · there: enter shows, delete then enter closes, esc goes back
-→ on an agent with subagents shows those, as a click on their line does · a subagent takes answers and esc, never a prompt
+→ on an agent with subagents shows those, as a click on their line does, and shift+→ goes to the next card
+a subagent takes answers and esc, never a prompt
 ↑ on an empty prompt takes back the newest queued message, or an earlier prompt if none is queued
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor
 shift+tab next mode · ctrl+y copy the newest box · page up/down or wheel to scroll

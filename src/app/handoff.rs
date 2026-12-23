@@ -6,11 +6,12 @@ use std::{
     path::Path,
     process::Command,
     sync::mpsc::{self, TryRecvError},
+    time::Instant,
 };
 
 use agent_client_protocol::v1::schema::StopReason;
 
-use super::{App, State};
+use super::{App, CONFIRM, State};
 use crate::{
     agent::ToAgent,
     bus,
@@ -67,9 +68,17 @@ impl App {
             Err(e) => return self.say(&format!("Couldn't hand off: {e}")),
         }
         let from = self.transcript.len();
+        // Some can't be stopped, and may never say that they are done.
+        let agreed = self.handoff_warned.take().filter(|(_, since)| since.elapsed() < CONFIRM);
+        let working: Vec<usize> =
+            (0..self.children.len()).filter(|i| self.children[*i].state == State::Working).collect();
+        let agreed = agreed.is_some_and(|(about, _)| working.iter().all(|i| about.contains(i)));
         match self.state {
             // A summary written now would miss what they find.
-            State::Idle if self.running() > 0 => self.say("Wait for its subagents to finish, or stop them first"),
+            State::Idle if !working.is_empty() && !agreed => {
+                self.handoff_warned = Some((working, Instant::now()));
+                self.say("Wait for its subagents to finish, or :handoff again within 5 seconds");
+            }
             // A message the agent hasn't confirmed goes first.
             State::Idle if self.steering.sent.is_none() => {
                 // Not the user's words, so nothing in them is looked up as a file.

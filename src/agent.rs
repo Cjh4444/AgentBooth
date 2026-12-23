@@ -3,7 +3,8 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, Error, UntypedMessage,
+    AcpAgent, AcpAgentConfig, Agent, Client, Error, UntypedMessage, is_connection_terminated,
+    is_incoming_transport_closed,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo, Responder,
@@ -228,7 +229,15 @@ async fn connect(
                         let events = events.clone();
                         // The turn runs beside this loop so it can be cancelled.
                         tokio::spawn(async move {
-                            let result = request.block_task().await.map_err(|e| explain(&e)).map(|r| {
+                            let result = request.block_task().await;
+                            // `Exited` says it. A queued prompt sent for the end of the turn would be lost.
+                            if result
+                                .as_ref()
+                                .is_err_and(|e| is_incoming_transport_closed(e) || is_connection_terminated(e))
+                            {
+                                return;
+                            }
+                            let result = result.map_err(|e| explain(&e)).map(|r| {
                                 let reason = r.stop_reason;
                                 _ = events.send(FromAgent::Reported(Box::new(r)));
                                 reason
