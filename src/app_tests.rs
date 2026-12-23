@@ -1821,7 +1821,7 @@ async fn work_that_came_after_a_session_was_picked_keeps_the_agent_open() {
         if both {
             assert_eq!(names, ["claude", "gemini", "claude-2"], "nobody is renamed");
             assert!(agents.get(0).picker.is_none());
-            assert_eq!(agents.shown().toast(), Some("claude has new work, so both stay open · ← shows all"));
+            assert_eq!(agents.shown().toast(), Some("claude has new work, so both stay open · ctrl+t shows all"));
         } else {
             assert_eq!(names, ["claude", "gemini"]);
         }
@@ -1932,6 +1932,63 @@ async fn left_on_an_empty_prompt_shows_every_agent_and_keys_stay_in_the_grid() {
 }
 
 #[tokio::test]
+async fn the_grid_opens_over_a_prompt_that_stays_with_its_own_agent() {
+    let (mut a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    a.image("aGk=");
+    a.kind("secret draft");
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let ctrl_t = |agents: &mut Agents| {
+        agents.input(Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)));
+    };
+    let typed = agents.shown().composer.text.clone();
+    // Mid-text, left only moves the cursor.
+    press(&mut agents, KeyCode::Left);
+    assert!(agents.grid.is_none());
+    ctrl_t(&mut agents);
+    assert!(agents.grid.is_some());
+    press(&mut agents, KeyCode::Right);
+    press(&mut agents, KeyCode::Enter);
+    assert_eq!((agents.shown_id(), agents.shown().composer.text.as_str()), (1, ""));
+    assert!(!window(&mut agents).contains("secret"));
+    agents.input(Event::Paste("hi".into()));
+    std::thread::sleep(Duration::from_millis(550));
+    press(&mut agents, KeyCode::Enter);
+    let Ok(ToAgent::Prompt(blocks)) = b.sent.try_recv() else { panic!("nothing sent") };
+    assert_eq!(serde_json::to_value(blocks).unwrap(), json!([{"type": "text", "text": "hi"}]));
+    ctrl_t(&mut agents);
+    press(&mut agents, KeyCode::Left);
+    press(&mut agents, KeyCode::Enter);
+    assert_eq!((agents.shown_id(), &agents.shown().composer.text), (0, &typed));
+    // The cursor is still before the last letter.
+    press(&mut agents, KeyCode::Char('_'));
+    assert!(agents.shown().composer.text.ends_with("draf_t"));
+    press(&mut agents, KeyCode::Home);
+    press(&mut agents, KeyCode::Left);
+    assert!(agents.grid.is_some(), "left at the start, with text");
+    press(&mut agents, KeyCode::Esc);
+    std::thread::sleep(Duration::from_millis(550));
+    press(&mut agents, KeyCode::Enter);
+    let sent = a.sent.try_recv();
+    let Ok(ToAgent::Prompt(blocks)) = sent else { panic!("nothing sent") };
+    assert!(serde_json::to_string(&blocks).unwrap().contains("aGk="), "the image stayed attached");
+}
+
+#[tokio::test]
+async fn opening_the_grid_over_an_approval_never_answers_it() {
+    let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+    let (mut agents, _events, _senders) = together(a.app, b.app);
+    let (ask, answer) = permission();
+    agents.shown().agent_event(ask);
+    window(&mut agents);
+    std::thread::sleep(Duration::from_millis(550));
+    agents.input(Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)));
+    assert!(agents.grid.is_some() && answer.try_recv().is_err());
+    press(&mut agents, KeyCode::Esc);
+    press(&mut agents, KeyCode::Char('1'));
+    assert!(answer.try_recv().is_err(), "the delay starts again");
+}
+
+#[tokio::test]
 async fn enter_meant_for_one_agent_does_nothing_in_the_next() {
     for (way, switch) in REVEAL.into_iter().enumerate() {
         let (a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
@@ -1967,7 +2024,7 @@ async fn a_new_agent_does_not_come_on_screen_while_the_user_types() {
         write(agents.shown());
         agents.show_new(1);
         assert_eq!(agents.shown_id(), 0, "way {way}");
-        assert_eq!(agents.shown().toast(), Some("mock has started · ← on an empty prompt shows it"));
+        assert_eq!(agents.shown().toast(), Some("mock has started · ctrl+t shows it"));
     }
     agents.shown().close_review();
     agents.show_new(1);

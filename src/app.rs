@@ -1107,6 +1107,11 @@ impl App {
             KeyCode::PageUp => return self.scroll(-(self.view.height as isize - 2)),
             KeyCode::PageDown => return self.scroll(self.view.height as isize - 2),
             KeyCode::Char('o') if ctrl => return self.transcript.toggle_all(),
+            // The grid, whatever the prompt holds.
+            KeyCode::Char('t') if ctrl => {
+                self.open_grid = true;
+                return;
+            }
             KeyCode::Char('y') if ctrl => {
                 return match self.transcript.last_copy() {
                     Some(text) => self.copy(&text),
@@ -1115,7 +1120,7 @@ impl App {
             }
             _ => {}
         }
-        if k.code == KeyCode::Left && k.modifiers.is_empty() && self.composer.text.is_empty() {
+        if k.code == KeyCode::Left && k.modifiers.is_empty() && self.composer.at_start() {
             self.open_grid = true;
             return;
         }
@@ -2113,7 +2118,7 @@ impl App {
 }
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
-← on an empty prompt shows all agents here · there: enter shows, delete then enter closes, esc goes back
+ctrl+t, or ← at the start of the prompt, shows all agents here · there: enter shows, delete then enter closes, esc goes back
 tab on an agent with subagents shows those, as a click on their line does
 a subagent takes answers and esc, never a prompt
 ↑ on an empty prompt takes back the newest queued message, or an earlier prompt if none is queued
