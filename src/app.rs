@@ -37,7 +37,7 @@ use crate::{
     history::{Session, valid_id},
     launch::{self, Launch},
     mcp,
-    panel::{Outcome, Panel, SETTLE},
+    panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
     run,
@@ -98,8 +98,6 @@ pub struct App {
     clipboard: Rc<CopyText>,
     /// The date and time messages and actions are stamped with. Tests fix it.
     pub clock: Clock,
-    /// When ← last moved in the prompt, or was held at its start.
-    left: Option<Instant>,
     /// Its subagents, in the order they were announced. They go when it does.
     pub children: Vec<App>,
     /// Set if this is a subagent.
@@ -253,7 +251,6 @@ impl App {
             commands,
             clipboard: clipboard.into(),
             clock: crate::status::local_now,
-            left: None,
             children: Vec::new(),
             child: None,
             messages: HashMap::new(),
@@ -1134,19 +1131,9 @@ impl App {
             }
             _ => {}
         }
-        if k.code == KeyCode::Left && k.modifiers.is_empty() {
-            let start = self.composer.at_start();
-            // Held down to reach the start, it stops there. Pressed again after a pause, it opens the grid.
-            let held = start && self.left.is_some_and(|t| t.elapsed() < SETTLE);
-            if held || !start {
-                self.left = Some(Instant::now());
-            }
-            if start {
-                self.open_grid = !held;
-                return;
-            }
-        } else {
-            self.left = None;
+        if k.code == KeyCode::Left && k.modifiers.is_empty() && self.composer.at_start() {
+            self.open_grid = true;
+            return;
         }
         if !self.panels.is_empty() && self.panel_key(k) {
             return;

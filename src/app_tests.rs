@@ -1992,7 +1992,9 @@ async fn a_window_with_thirty_agents_stays_quick() {
     assert!(start.elapsed() < Duration::from_secs(6), "they share the time: {:?}", start.elapsed());
 }
 
+/// A key pressed on its own, not held down.
 fn press(agents: &mut Agents, code: KeyCode) {
+    agents.left = None;
     agents.input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
@@ -4143,18 +4145,38 @@ fn nothing_replayed_gets_a_time_not_even_from_a_subagent() {
 }
 
 #[tokio::test]
-async fn holding_left_stops_at_the_start_and_a_later_press_opens_the_grid() {
+async fn holding_left_never_switches_between_the_grid_and_an_agent() {
     let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
     let (mut agents, _events, _senders) = together(a.app, b.app);
+    let left = |agents: &mut Agents| agents.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    let pause = || std::thread::sleep(Duration::from_millis(550));
     agents.input(Event::Paste("ab".into()));
     for _ in 0..20 {
-        press(&mut agents, KeyCode::Left);
-        assert!(agents.grid.is_none());
+        left(&mut agents);
+        assert!(agents.grid.is_none(), "it stops at the start");
     }
-    std::thread::sleep(Duration::from_millis(550));
-    press(&mut agents, KeyCode::Left);
+    pause();
+    for _ in 0..20 {
+        left(&mut agents);
+        assert!(agents.grid.is_some(), "it opens the grid, and stays there");
+    }
+    pause();
+    let mut repeat = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
+    repeat.kind = KeyEventKind::Repeat;
+    agents.input(Event::Key(repeat));
+    assert!(agents.grid.is_some(), "held, whatever the time between");
+    pause();
+    for _ in 0..20 {
+        left(&mut agents);
+        assert!(agents.grid.is_none(), "it goes back, and stays there");
+    }
+    assert_eq!(agents.shown().composer.text, "ab");
+    // Another key in between, or esc, needs no pause.
+    press(&mut agents, KeyCode::Home);
+    left(&mut agents);
     assert!(agents.grid.is_some());
-    assert_eq!(agents.list[0].app.composer.text, "ab");
+    press(&mut agents, KeyCode::Esc);
+    assert!(agents.grid.is_none());
 }
 
 #[test]

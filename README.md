@@ -29,7 +29,7 @@ Both start in `auto` mode if the agent offers it. When you quit, booth prints th
 
 `:new gemini` starts another agent in this window and shows it; `:new` alone starts another of the same kind. `:new gemini reviewer` also names it `reviewer`, under the same rules as `:name`; if the name is taken or not allowed, nothing starts. The others keep working, and the status line says when one of them needs you. `:close` stops the one on screen. Closing the last one quits booth.
 
-ctrl+t opens a grid of the agents in this window, and so does ← with the cursor at the start of the prompt. Holding ← only goes to the start: let go for half a second and press it again. Each agent keeps its own unsent prompt.
+ctrl+t opens a grid of the agents in this window, and so does ← with the cursor at the start of the prompt. Holding ← never opens or leaves the grid: let go for half a second and press it again. Each agent keeps its own unsent prompt.
 
 | Key | In the grid |
 |---|---|

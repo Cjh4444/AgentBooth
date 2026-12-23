@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ratatui::{
     Frame,
-    crossterm::event::{Event, KeyCode, KeyModifiers},
+    crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout},
     style::{Color, Style},
 };
@@ -72,6 +72,8 @@ pub struct Agents {
     pub opening: bool,
     /// When an agent last came on screen, or a key was last ignored because one just had.
     pub switched: Option<Instant>,
+    /// When ← was last pressed, if no other key was since.
+    pub left: Option<Instant>,
     next_id: usize,
     /// Agents on their way out, and the session each had open.
     closing: Vec<(Option<Open>, JoinHandle<()>)>,
@@ -97,6 +99,7 @@ impl Agents {
             ended: false,
             opening: false,
             switched: None,
+            left: None,
             next_id: 0,
             closing: Vec::new(),
             warned: None,
@@ -345,10 +348,13 @@ impl Agents {
         self.list.iter().enumerate().map(|(i, r)| r.app.card(r.id, i == self.shown)).collect()
     }
 
-    fn grid_input(&mut self, event: &Event) {
+    fn grid_input(&mut self, event: &Event, held: bool) {
         let cards = self.cards();
         let Some(grid) = &mut self.grid else { return };
         let outcome = grid.input(event, &cards);
+        if held && outcome == grid::Outcome::Back {
+            return;
+        }
         // In a level, a card's id is the subagent's place in its agent's list.
         match (outcome, self.level.as_ref().map(|level| level.agent)) {
             (grid::Outcome::None, _) => {}
@@ -411,10 +417,23 @@ impl Agents {
     }
 
     /// Only the grid, if open, or else the agent on screen gets input. Focus is about the window, so all of them hear of it.
+    /// Whether ← is held down. It then moves the cursor or the selection, but never opens or
+    /// leaves the grid, which would go back and forth. Not all terminals tell a repeated key.
+    fn left_held(&mut self, event: &Event) -> bool {
+        let Event::Key(k) = event else { return false };
+        if k.kind == KeyEventKind::Release {
+            return false;
+        }
+        let left = k.code == KeyCode::Left;
+        let before = std::mem::replace(&mut self.left, left.then(Instant::now));
+        left && (k.kind == KeyEventKind::Repeat || before.is_some_and(|t| t.elapsed() < SETTLE))
+    }
+
     pub fn input(&mut self, event: Event) {
+        let held = self.left_held(&event);
         match event {
             Event::FocusGained | Event::FocusLost => self.apps().for_each(|app| app.input(event.clone())),
-            event if self.grid.is_some() => self.grid_input(&event),
+            event if self.grid.is_some() => self.grid_input(&event, held),
             // Pressed for what was on screen before. A key held down goes on being ignored.
             // Those that leave the grid would stop the agent behind it.
             Event::Key(k)
@@ -427,7 +446,7 @@ impl Agents {
             event => {
                 let app = self.shown();
                 app.input(event);
-                let (grid, entry) = (std::mem::take(&mut app.open_grid), app.open_children.take());
+                let (grid, entry) = (std::mem::take(&mut app.open_grid) && !held, app.open_children.take());
                 let (agent, by) = (self.shown_id(), self.child);
                 if let Some(at) = by {
                     // An answer changes its live line.
