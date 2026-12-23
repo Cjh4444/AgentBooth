@@ -4,8 +4,7 @@ Done: chat, copy boxes, plan review, messages between agents, names and alerts, 
 
 Next: the status line (asked for 2026-12-22).
 
-1. **Color the context use the way Claude Code's status line does.** Now `ctx` is one color for the whole number: cyan below 60%, yellow below 90%, then red (`level` in `src/status.rs`), so it looks all blue most of the time. Settle on Claude's colors and limits first.
-2. **Show Gemini's 5-hour and 7-day limits.** booth reads only the form in which Claude's adapter reports them. Find out whether `agy acp` reports its limits at all, and in what form.
+1. **Show Gemini's 5-hour and 7-day limits.** booth reads only the form in which Claude's adapter reports them. Find out whether `agy acp` reports its limits at all, and in what form.
 
 Still to check with real agents:
 

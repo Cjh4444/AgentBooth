@@ -41,7 +41,7 @@ use crate::{
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
     run,
-    status::{Status, compact, labelled, level},
+    status::{Status, compact, context_level, labelled},
     text::{Action, Row, Spans, clean, dim, lines, one_line, plain},
     thumb::strip,
     transcript::{Item, Point, Transcript},
@@ -2015,7 +2015,7 @@ impl App {
             "context" => {
                 let (used, size) = self.usage.filter(|(_, size)| *size > 0)?;
                 let percent = used.saturating_mul(100).div_ceil(size);
-                let mut part = labelled("ctx", compact(used), level(percent));
+                let mut part = labelled("ctx", compact(used), context_level(used, percent));
                 part.push((format!("/{}", compact(size)), dim()));
                 Some(part)
             }

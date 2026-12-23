@@ -145,6 +145,16 @@ pub fn level(percent: u64) -> Style {
     })
 }
 
+/// Yellow from 100k tokens and red from 150k, as a large window is far from full when replies get
+/// worse and dearer. A small one goes by how full it is.
+pub fn context_level(tokens: u64, percent: u64) -> Style {
+    level(match tokens {
+        0..100_000 => percent,
+        100_000..150_000 => percent.max(60),
+        _ => 100,
+    })
+}
+
 /// What the agent has said about usage. Only numbers and a known kind of model
 /// name are kept, so nothing else, such as an account email, can reach the screen.
 #[derive(Default)]
@@ -426,6 +436,16 @@ mod tests {
             }
         }
         assert_eq!(line(&status), "folder  hi  agent");
+    }
+
+    #[test]
+    fn a_large_context_warns_long_before_it_is_full() {
+        let color = |tokens, percent| context_level(tokens, percent).fg.unwrap();
+        // Of a million.
+        assert_eq!([color(99_999, 10), color(100_000, 10)], [Color::Cyan, Color::Yellow]);
+        assert_eq!([color(149_999, 15), color(150_000, 15)], [Color::Yellow, Color::Red]);
+        // Of 50k.
+        assert_eq!([color(20_000, 40), color(30_000, 60), color(45_000, 90)], [Color::Cyan, Color::Yellow, Color::Red]);
     }
 
     #[test]
