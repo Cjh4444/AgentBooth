@@ -1761,7 +1761,9 @@ impl App {
             let width = (status.width - 1).saturating_sub(taken);
             self.draw_row(frame, row, Rect::new(status.x + 1, status.y + i as u16, width, 1), None);
         }
-        frame.render_widget(state, Rect::new(status.x, status.y, status.width, 1));
+        // Only where the text is, as a line colors all the room it gets.
+        let width = (state.width() as u16).min(status.width);
+        frame.render_widget(state, Rect::new(status.right() - width, status.y, width, 1));
     }
 
     fn draw_review(&mut self, frame: &mut Frame, area: Rect) {

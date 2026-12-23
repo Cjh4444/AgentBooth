@@ -2221,6 +2221,22 @@ impl Rig {
     }
 }
 
+/// The state at the right has a color of its own, which must not reach the rest of the row.
+#[test]
+fn the_state_leaves_the_colors_of_the_status_line_alone() {
+    let mut r = Rig::new(100, 24);
+    let colors = |r: &mut Rig| {
+        let rows = r.draw();
+        let (x, y) = (1, rows.iter().rposition(|row| row.contains(r.app.name())).unwrap() as u16);
+        let b = r.screen.backend().buffer();
+        assert!(rows[usize::from(y)].starts_with(&format!(" {}", r.app.name())), "{rows:?}");
+        (b[(x, y)].fg, b[(97, y)].fg)
+    };
+    assert_eq!(colors(&mut r), (Color::Green, Color::Green), "ready");
+    r.working();
+    assert_eq!(colors(&mut r), (Color::Green, Color::Cyan), "working");
+}
+
 #[test]
 fn messages_reach_a_working_agent_in_order_and_commands_wait() {
     let mut r = steering("work");
