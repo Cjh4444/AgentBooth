@@ -1678,8 +1678,9 @@ async fn closing_shows_the_next_agent_at_once_and_says_how_to_return() {
     assert!(agents.close_shown());
     assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
     let seen = screen(&mut agents, 80).join("\n");
-    assert!(seen.contains("Closed claude. To pick up again: cd -- /"), "{seen}");
-    assert!(seen.contains("/repo &&") && seen.contains("booth mock --resume claude"), "{seen}");
+    let flat = seen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("Closed claude. To pick up again: cd -- /"), "{seen}");
+    assert!(flat.contains("/repo && booth mock --resume claude"), "{seen}");
     assert_eq!((agents.list.len(), agents.shown().name()), (1, "gemini"));
     let open = |id: &str| Bus::is_open(&room.path().join("booth.db"), id, id).unwrap();
     assert!(open("claude"), "it hasn't exited");
@@ -2107,7 +2108,11 @@ async fn closing_from_the_grid_neither_freezes_it_nor_hides_how_to_return() {
     assert!(agents.refusal("mock", "claude").unwrap().contains("still closing"));
     press(&mut agents, KeyCode::Esc);
     let seen = window(&mut agents);
-    assert!(seen.contains("Closed claude. To pick up again: cd -- /") && seen.contains("booth mock --resume claude"));
+    let flat = seen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("Closed claude. To pick up again: cd -- /") && flat.contains("booth mock --resume claude"),
+        "{seen}"
+    );
 }
 
 #[tokio::test]
