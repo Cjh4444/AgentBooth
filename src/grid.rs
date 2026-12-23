@@ -1,4 +1,4 @@
-//! A full-window grid of cards, one per agent. It draws them and reads keys and
+//! A full-window list of cards, one per agent. It draws them and reads keys and
 //! the mouse; what a card stands for, and what happens to it, is the caller's.
 
 use std::time::{Duration, Instant};
@@ -15,8 +15,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::text::{dim, plain};
 
-const HEIGHT: u16 = 4;
-const COLUMNS: usize = 2;
+const HEIGHT: u16 = 6;
+/// Rows inside a card, below the one for its state.
+const TEXT_ROWS: usize = HEIGHT as usize - 3;
 /// How long after delete enter closes the card.
 const CONFIRM: Duration = Duration::from_secs(5);
 
@@ -48,7 +49,7 @@ pub struct Card {
     pub title: String,
     pub kind: String,
     pub state: CardState,
-    /// The last line of agent text, or what is being asked when it needs you.
+    /// The end of the last agent text, or what is being asked when it needs you.
     pub line: String,
     /// How long it has been working.
     pub since: Option<Duration>,
@@ -84,7 +85,7 @@ pub struct Grid {
     selected: Option<Pick>,
     /// Where the selection was, for when its card goes away.
     at: usize,
-    /// The first row of cards on screen.
+    /// The first card on screen.
     top: usize,
     /// The selection and the room when it was last scrolled into view.
     revealed: Option<(usize, usize)>,
@@ -185,18 +186,11 @@ impl Grid {
         let (at, total) = (self.at, self.total(cards));
         let card = cards.get(at);
         let parent = card.filter(|c| c.children > 0).map(|c| c.id);
-        let right_column = at % COLUMNS == COLUMNS - 1;
         let to = match k.code {
-            KeyCode::Left if right_column => Some(at - 1),
             KeyCode::Left => return Outcome::Back,
-            // Shift moves past a card that → goes into.
-            KeyCode::Right if parent.is_none() || k.modifiers.contains(KeyModifiers::SHIFT) => {
-                (!right_column && at + 1 < total).then_some(at + 1)
-            }
-            KeyCode::Right | KeyCode::Tab => return parent.map_or(Outcome::None, Outcome::Into),
-            KeyCode::Up => at.checked_sub(COLUMNS),
-            // Onto a last row that is one card short, too.
-            KeyCode::Down => (total > 0 && at / COLUMNS < (total - 1) / COLUMNS).then(|| (at + COLUMNS).min(total - 1)),
+            KeyCode::Tab => return parent.map_or(Outcome::None, Outcome::Into),
+            KeyCode::Up => at.checked_sub(1),
+            KeyCode::Down => (at + 1 < total).then_some(at + 1),
             KeyCode::Enter => {
                 return match self.selected {
                     Some(Pick::Card(id)) if armed.is_some_and(|(a, _)| a == id) => Outcome::Close(id),
@@ -219,11 +213,9 @@ impl Grid {
         Outcome::None
     }
 
-    /// How to get to the next card where → does something else.
+    /// What else the selected card has.
     pub fn hint(&self, cards: &[Card]) -> Option<&'static str> {
-        let beside = self.at.is_multiple_of(COLUMNS) && self.at + 1 < self.total(cards);
-        let parent = cards.get(self.at).is_some_and(|c| c.children > 0);
-        (beside && parent).then_some("→ shows its subagents · shift+→ goes to the next card")
+        cards.get(self.at).filter(|c| c.children > 0).map(|_| "tab shows its subagents")
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, cards: &[Card]) {
@@ -234,18 +226,14 @@ impl Grid {
             return frame.render_widget("Window too small", area);
         }
         let total = self.total(cards);
-        let rows = total.div_ceil(COLUMNS);
         let fits = usize::from(area.height / HEIGHT);
         if total > 0 && self.revealed != Some((self.at, fits)) {
-            let row = self.at / COLUMNS;
-            self.top = self.top.min(row).max((row + 1).saturating_sub(fits));
+            self.top = self.top.min(self.at).max((self.at + 1).saturating_sub(fits));
             self.revealed = Some((self.at, fits));
         }
-        self.top = self.top.min(rows.saturating_sub(fits));
-        let width = area.width / COLUMNS as u16;
-        for i in (self.top * COLUMNS..total).take(fits * COLUMNS) {
-            let (column, row) = ((i % COLUMNS) as u16, (i / COLUMNS - self.top) as u16);
-            let at = Rect::new(area.x + column * width, area.y + row * HEIGHT, width - 1, HEIGHT);
+        self.top = self.top.min(total.saturating_sub(fits));
+        for (row, i) in (self.top..total).take(fits).enumerate() {
+            let at = Rect::new(area.x, area.y + row as u16 * HEIGHT, area.width, HEIGHT);
             self.draw_card(frame, at, cards.get(i), i == self.at, cards.len() == 1);
             self.targets.push((at, Self::pick(cards, i)));
         }
@@ -289,7 +277,7 @@ impl Grid {
         let rows = if armed {
             let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
             let what = if last { "enter quits booth · esc keeps it" } else { "enter closes it · esc keeps it" };
-            [(what.to_owned(), red), (card.unfinished.unwrap_or_default().to_owned(), red)]
+            vec![(what.to_owned(), red), (card.unfinished.unwrap_or_default().to_owned(), red)]
         } else {
             let mut state = card.state.label().to_owned();
             if let (CardState::Working, Some(since)) = (card.state, card.since) {
@@ -305,12 +293,11 @@ impl Grid {
                 }
             }
             if card.state == CardState::NeedsYou {
-                // A long question runs on to the second row, and may be cut there.
-                let mut wrapped = plain(&format!("{state}: {}", card.line), text, inner.max(1)).into_iter();
-                let mut next = || wrapped.next().map_or_else(String::new, |r| r.slice(0..inner));
-                [(next(), text), (next(), text)]
+                let asked = wrapped(&format!("{state}: {}", card.line), inner, TEXT_ROWS + 1);
+                asked.into_iter().map(|row| (row, text)).collect()
             } else {
-                [(state, text), (card.line.clone(), dim())]
+                let said = ending(&card.line, inner).into_iter().map(|row| (row, dim()));
+                std::iter::once((state, text)).chain(said).collect()
             }
         };
         let room = at.inner(ratatui::layout::Margin::new(2, 1));
@@ -318,6 +305,31 @@ impl Grid {
             frame.buffer_mut().set_stringn(room.x, y, cut(row, inner), inner, *style);
         }
     }
+}
+
+/// `text` in at most `rows` rows, ending in … if there is more.
+fn wrapped(text: &str, width: usize, rows: usize) -> Vec<String> {
+    let all = plain(text, Style::new(), width.max(1));
+    let more = all.len() > rows;
+    let mut out: Vec<String> = all.iter().take(rows).map(|r| r.slice(0..width)).collect();
+    if let Some(last) = out.last_mut().filter(|_| more) {
+        *last = cut(&format!("{last} …"), width);
+    }
+    out
+}
+
+/// The last line of `text`, and the lines before it that fit above in full.
+fn ending(text: &str, width: usize) -> Vec<String> {
+    let mut lines = text.lines().rev();
+    let mut out = wrapped(lines.next().unwrap_or_default(), width, TEXT_ROWS);
+    for line in lines {
+        let above = wrapped(line, width, usize::MAX);
+        if above.len() + out.len() > TEXT_ROWS {
+            break;
+        }
+        out.splice(0..0, above);
+    }
+    out
 }
 
 /// `text` in at most `width` columns, ending in … if it was cut.
@@ -394,28 +406,32 @@ mod tests {
     }
 
     #[test]
-    fn arrows_move_go_into_and_back() {
-        let mut cards = many(3);
+    fn arrows_move_tab_goes_into_and_left_goes_back() {
+        let mut cards = many(2);
         cards[1].children = 2;
         let mut g = Grid::new(true);
-        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::None);
-        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::Into(1), "right-hand card with children");
-        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::Into(1));
-        assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::None);
         assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::None, "no children");
+        assert_eq!(press(&mut g, &cards, KeyCode::Up), Outcome::None);
+        press(&mut g, &cards, KeyCode::Down);
+        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::None, "right never goes into a card");
+        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::Into(1));
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1));
+        (0..3).for_each(|_| _ = press(&mut g, &cards, KeyCode::Down));
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::New);
         assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::Back);
         assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::Back);
-        press(&mut g, &cards, KeyCode::Down);
-        press(&mut g, &cards, KeyCode::Right);
-        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::New);
-        press(&mut g, &cards, KeyCode::Up);
-        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1));
-        // A last card on the left has nothing to its right.
-        cards[2].children = 1;
+    }
+
+    #[test]
+    fn a_card_shows_the_end_of_the_last_reply() {
+        let mut cards = many(1);
+        cards[0].line = "too far up\nsecond\nthird\nlast".into();
         let mut g = Grid::new(false);
-        press(&mut g, &cards, KeyCode::Right);
-        press(&mut g, &cards, KeyCode::Down);
-        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::Into(2), "down reached the short row");
+        let text = shown(&mut g, &cards, 40, 6);
+        assert!(["second", "third", "last"].iter().all(|l| text.contains(l)) && !text.contains("too far"), "{text}");
+        cards[0].line = format!("above\n{}END", "word ".repeat(40));
+        let text = shown(&mut g, &cards, 40, 6);
+        assert!(text.contains('…') && !text.contains("above") && !text.contains("END"), "{text}");
     }
 
     #[test]
@@ -444,7 +460,7 @@ mod tests {
         assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::Back);
 
         press(&mut g, &cards, KeyCode::Delete);
-        press(&mut g, &cards, KeyCode::Right);
+        press(&mut g, &cards, KeyCode::Down);
         assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1), "moving disarms");
         press(&mut g, &cards, KeyCode::Delete);
         // The armed card goes away and another takes its place.
@@ -475,9 +491,7 @@ mod tests {
         (0..40).for_each(|_| _ = press(&mut g, &cards, KeyCode::Down));
         assert!(shown(&mut g, &cards, 60, 12).contains("+ new agent"));
         (0..40).for_each(|_| _ = press(&mut g, &cards, KeyCode::Up));
-        assert!(
-            shown(&mut g, &cards, 60, 12).contains("agent-5.") || shown(&mut g, &cards, 60, 12).contains("agent-6.")
-        );
+        assert!(shown(&mut g, &cards, 60, 12).contains("agent-5."));
         cards.truncate(1);
         assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(5), "the neighbour of a gone card");
     }
@@ -491,9 +505,9 @@ mod tests {
         let text = shown(&mut g, &cards, 60, 12);
         assert!(text.contains("+ new agent") && !text.contains("agent-0."), "{text}");
         let down = MouseEventKind::Down(MouseButton::Left);
-        assert_eq!(mouse(&mut g, &cards, down, 31, 1), Outcome::Show(27));
+        assert_eq!(mouse(&mut g, &cards, down, 31, 1), Outcome::Show(29));
         assert_eq!(mouse(&mut g, &cards, down, 1, 9), Outcome::New);
-        assert_eq!(mouse(&mut g, &cards, down, 59, 1), Outcome::None, "between and beside cards");
+        assert_eq!(mouse(&mut g, &cards, down, 1, 12), Outcome::None, "below the cards");
         // Gone since it was drawn.
         assert_eq!(mouse(&mut g, &cards[..3], down, 1, 1), Outcome::None);
     }
@@ -508,14 +522,14 @@ mod tests {
         cards[2].since = Some(Duration::from_secs(200));
         cards[3].unread = 2;
         let mut g = Grid::new(false);
-        let text = shown(&mut g, &cards, 56, 8);
-        for part in ["⚠ needs you: Run the", "test suite now", "● working 3m", "○ idle · ✉ 2", "┏ ◆ agent-0."]
+        let text = shown(&mut g, &cards, 28, 24);
+        for part in ["⚠ needs you: Run the", "whole test suite now", "● working 3m", "○ idle · ✉ 2", "┏ ◆ agent-0."]
         {
             assert!(text.contains(part), "{part} is missing:\n{text}");
         }
-        let t = screen(&mut g, &cards, 56, 8);
+        let t = screen(&mut g, &cards, 28, 24);
         let b = t.backend().buffer();
-        assert_eq!((b[(28, 0)].fg, b[(0, 4)].fg, b[(28, 4)].fg), (Color::Yellow, Color::Green, Color::DarkGray));
+        assert_eq!((b[(0, 6)].fg, b[(0, 12)].fg, b[(0, 18)].fg), (Color::Yellow, Color::Green, Color::DarkGray));
     }
 
     #[test]
@@ -531,7 +545,7 @@ mod tests {
         cards[1].title.clear();
         cards[1].kind.clear();
         cards[1].line.clear();
-        for (w, h) in [(0, 0), (1, 1), (19, 30), (20, 3), (20, 4), (21, 5), (200, 60)] {
+        for (w, h) in [(0, 0), (1, 1), (19, 30), (20, 5), (20, 6), (21, 7), (200, 60)] {
             for list in [&cards[..], &[]] {
                 for new_card in [false, true] {
                     let mut g = Grid::new(new_card);

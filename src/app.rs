@@ -334,13 +334,16 @@ impl App {
         let state = self.card_state();
         let line = if state == CardState::NeedsYou {
             let child = || self.waiting_children().find_map(|(_, c)| c.attention());
-            self.attention().or_else(child).unwrap_or_default()
+            one_line(&self.attention().or_else(child).unwrap_or_default())
         } else {
             // From the end, as this runs for every card on each draw.
             let said = self.transcript.items().rev().find_map(|i| if let Item::Agent(t) = i { Some(t) } else { None });
-            let line = said.and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("```")));
+            let lines = said.iter().flat_map(|t| t.lines().rev());
+            let lines = lines.filter(|l| !l.trim().is_empty() && !l.starts_with("```"));
             // More than any card can show.
-            line.map(|l| l.chars().take(300).collect()).unwrap_or_default()
+            let mut end: Vec<_> = lines.take(3).map(|l| one_line(&l.chars().take(900).collect::<String>())).collect();
+            end.reverse();
+            end.join("\n")
         };
         let title = if self.title == self.agent || self.title == self.name() {
             self.name().to_owned()
@@ -356,7 +359,7 @@ impl App {
                 None => one_line(&self.agent),
             },
             state,
-            line: one_line(&line),
+            line,
             since: (state == CardState::Working && self.state != State::Idle).then(|| self.since.elapsed()),
             unread: self.news.unread,
             children: self.children.len(),
@@ -2063,7 +2066,7 @@ impl App {
 
 const HELP: &str = "enter send · shift+enter or ctrl+j new line · esc stop · ctrl+c twice to quit
 ← on an empty prompt shows all agents here · there: enter shows, delete then enter closes, esc goes back
-→ on an agent with subagents shows those, as a click on their line does, and shift+→ goes to the next card
+tab on an agent with subagents shows those, as a click on their line does
 a subagent takes answers and esc, never a prompt
 ↑ on an empty prompt takes back the newest queued message, or an earlier prompt if none is queued
 @ adds a file · ctrl+v adds an image from the clipboard · ctrl+g opens the prompt in your editor

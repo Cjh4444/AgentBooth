@@ -146,7 +146,7 @@ impl App {
             return None;
         }
         Some(if self.queue.is_empty() && self.steerable(&self.composer.text) {
-            " enter sends it now, while the agent works "
+            " enter sends it · read after the current step "
         } else {
             " enter queues it until the agent is free "
         })

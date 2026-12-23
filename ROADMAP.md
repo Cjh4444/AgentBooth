@@ -10,7 +10,6 @@ Still to check with real agents:
 2. **Two approvals in a row, answered with the mouse.** Clicks skip the short delay that keys have, so a double-click might also answer the second one.
 3. **What esc does to Claude's subagents.** Known only from the adapter's code (0.118.1): stopping the agent ends the subagents it waits for, and background ones go on.
 4. **Resuming a session whose subagents were running.**
-5. **shift+→ in the grid in iTerm.**
 
 Undecided: whether a long approval must be scrolled to its end before it can be accepted.
 
