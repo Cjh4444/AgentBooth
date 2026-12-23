@@ -4,7 +4,7 @@ Done: chat, copy boxes, plan review, messages between agents, names and alerts, 
 
 Next: the status line (asked for 2026-12-22).
 
-1. **Show Gemini's 5-hour and 7-day limits.** booth reads only the form in which Claude's adapter reports them. Find out whether `agy acp` reports its limits at all, and in what form.
+1. **Show Gemini's 5-hour and 7-day limits.** The user says Gemini reports them, but booth reads only Claude's form (`_meta["_claude/rateLimit"]`, in `Reported::take_update`, `src/status.rs`). The `agy` program (1.6.1) names quota messages such as `RetrieveUserQuotaSummary`; whether any of it comes over ACP isn't known. First record what `agy acp` sends in `usage_update`, prompt responses and `_meta`, with a probe like `examples/probe_subagents.rs` (commit `bc20ab5`) that the user runs, as the sandbox hides the sign-in. Never read `agy`'s credentials or show the account email.
 
 Still to check with real agents:
 
