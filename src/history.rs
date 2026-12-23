@@ -410,7 +410,7 @@ fn forget(tx: &Transaction, session: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn read_only(path: &Path) -> rusqlite::Result<Connection> {
+pub fn read_only(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     db.busy_timeout(Duration::from_secs(5))?;
     Ok(db)

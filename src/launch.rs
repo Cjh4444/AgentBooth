@@ -138,9 +138,9 @@ fn quote(bytes: &[u8]) -> String {
 }
 
 /// What the command line asks for: the agents in order, and which of them to show.
-/// `None` if the user has yet to choose a session.
+/// `None` if the user has yet to choose: a session after a bare `--resume`, else an agent.
 pub fn read(
-    agent: &str,
+    agent: Option<&str>,
     resume: &[String],
     name: Option<&str>,
     show: Option<usize>,
@@ -153,6 +153,9 @@ pub fn read(
         return Ok(None);
     }
     ensure!(!resume.iter().any(String::is_empty), "With several sessions, --resume needs an id for each");
+    let unnamed = agent.is_none() && resume.is_empty();
+    // A session without an agent has always been Claude's.
+    let agent = agent.unwrap_or("claude");
     let mut list = resume.iter().map(|spec| Launch::parse(spec, agent, cwd)).collect::<Result<Vec<_>>>()?;
     if list.is_empty() {
         list.push(Launch { agent: agent.into(), resume: None, name: None, folder: cwd.into() });
@@ -166,7 +169,8 @@ pub fn read(
         ensure!(!twice, "The same session is listed twice");
     }
     let shown = show.unwrap_or(1).checked_sub(1).filter(|i| *i < list.len());
-    Ok(Some((list, shown.context("--show is the number of an agent to show, from 1")?)))
+    let shown = shown.context("--show is the number of an agent to show, from 1")?;
+    Ok((!unnamed).then_some((list, shown)))
 }
 
 /// The arguments `read` turns back into this, for a booth started in the folder of the one shown.
@@ -180,7 +184,7 @@ pub fn write(list: &[Launch], shown: usize) -> Result<Vec<String>> {
     }
     let specs: Vec<String> = list.iter().map(|l| l.spec(cwd)).collect();
     // Odd agent or folder names could read back as something else.
-    let same = read("", &specs, None, Some(shown + 1), cwd)?;
+    let same = read(None, &specs, None, Some(shown + 1), cwd)?;
     ensure!(same.is_some_and(|s| s.0 == list), "An agent or folder has a name booth can't pass on");
     Ok(specs.into_iter().map(|s| format!("--resume={s}")).chain([format!("--show={}", shown + 1)]).collect())
 }
@@ -201,13 +205,18 @@ mod tests {
     fn cli(args: &[&str]) -> Result<Option<(Vec<Launch>, usize)>> {
         use clap::Parser;
         let cli = crate::Cli::try_parse_from([&["booth"], args].concat())?;
-        read(&cli.agent, &cli.resume, cli.name.as_deref(), cli.show, Path::new("/here"))
+        read(cli.agent.as_deref(), &cli.resume, cli.name.as_deref(), cli.show, Path::new("/here"))
     }
 
     #[test]
     fn command_lines_for_one_agent_still_mean_the_same() {
         let one = |l: Launch| Some((vec![l], 0));
-        assert_eq!(cli(&[]).unwrap(), one(launch("claude", None, None, "/here")));
+        assert_eq!(cli(&["claude"]).unwrap(), one(launch("claude", None, None, "/here")));
+        for choose in [&[][..], &["--name", "helper"], &["--resume"], &["--resume", "--name", "helper"]] {
+            assert_eq!(cli(choose).unwrap(), None, "choose from a list: {choose:?}");
+        }
+        assert_eq!(cli(&["--resume", "a"]).unwrap(), one(launch("claude", Some("a"), None, "/here")));
+        assert_eq!(cli(&["--resume", "gemini=a"]).unwrap(), one(launch("gemini", Some("a"), None, "/here")));
         assert_eq!(cli(&["gemini", "--name", "helper"]).unwrap(), one(launch("gemini", None, Some("helper"), "/here")));
         assert_eq!(cli(&["gemini", "--resume", "a-1"]).unwrap(), one(launch("gemini", Some("a-1"), None, "/here")));
         assert_eq!(
@@ -229,7 +238,7 @@ mod tests {
             let args = write(&list, shown).unwrap();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let cli = <crate::Cli as clap::Parser>::parse_from([&["booth"], &args[..]].concat());
-            let back = read(&cli.agent, &cli.resume, None, cli.show, &list[shown].folder).unwrap();
+            let back = read(cli.agent.as_deref(), &cli.resume, None, cli.show, &list[shown].folder).unwrap();
             assert_eq!(back, Some((list.to_vec(), shown)), "{args:?}");
         }
         let mixed = cli(&["claude", "--resume", "a", "--resume", "gemini=b"]).unwrap().unwrap().0;

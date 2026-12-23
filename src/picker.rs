@@ -367,7 +367,12 @@ impl Picker {
 
     fn draw_hits(&mut self, frame: &mut Frame, list: Rect) {
         if self.hits.is_empty() {
-            let text = if self.refreshing || self.shown != self.asked { "Looking..." } else { "No sessions found" };
+            let all = self.words.text.trim().is_empty() && self.agent.is_none() && !self.here;
+            let text = match self.refreshing || self.shown != self.asked {
+                true => "Looking...",
+                false if all && self.message.is_none() => "There are no earlier sessions yet",
+                false => "No sessions found",
+            };
             frame.buffer_mut().set_stringn(list.x, list.y, text, list.width.into(), dim());
             return;
         }
@@ -528,6 +533,18 @@ pub mod tests {
         assert!(!next().here);
         p.at(MouseEventKind::Down(MouseButton::Left), 2, 0);
         assert_eq!(next().agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn an_empty_history_says_so_but_a_search_without_results_does_not() {
+        let (mut p, _asks) = fake("");
+        assert!(rows(&mut p, 60, 12).join("\n").contains("Looking..."));
+        p.learn(News::Refreshed(Ok(())));
+        p.found(Vec::new());
+        assert!(rows(&mut p, 60, 12).join("\n").contains("There are no earlier sessions yet"));
+        p.press(KeyCode::Char('x'));
+        p.found(Vec::new());
+        assert!(rows(&mut p, 60, 12).join("\n").contains("No sessions found"));
     }
 
     #[test]

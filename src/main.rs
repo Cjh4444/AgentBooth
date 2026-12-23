@@ -10,6 +10,7 @@ mod grid;
 mod history;
 mod launch;
 mod mcp;
+mod menu;
 mod panel;
 mod picker;
 mod review;
@@ -34,6 +35,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use history::Session;
 use launch::{Launch, Prepared};
+use menu::Menu;
 use picker::Picker;
 use ratatui::crossterm::{
     event::{
@@ -44,6 +46,7 @@ use ratatui::crossterm::{
     execute,
     terminal::{SetTitle, supports_keyboard_enhancement},
 };
+use ratatui::{Terminal, backend::Backend};
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
@@ -56,10 +59,11 @@ const TICK: Duration = Duration::from_millis(500);
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Agent to run: claude, gemini, or one from ~/.config/booth/config.toml
-    #[arg(default_value = "claude")]
-    agent: String,
+    /// Agent to start: claude, gemini, or one from ~/.config/booth/config.toml.
+    /// Chosen from a menu if you don't name one
+    agent: Option<String>,
     /// Pick up an earlier session, chosen from a list if you don't name one.
+    /// A session on its own is Claude's unless you name the agent.
     /// Repeat it for several, as AGENT=SESSION if they're of different kinds
     #[arg(long, value_name = "SESSION", num_args = 0..=1, default_missing_value = "")]
     resume: Vec<String>,
@@ -101,11 +105,18 @@ fn main() -> Result<()> {
         _ = stdout().write_all(history::report(&words.join(" "), stdout().is_terminal())?.as_bytes());
         return Ok(());
     }
-    config::agent(&cli.agent)?;
+    if let Some(agent) = &cli.agent {
+        config::agent(agent)?;
+    }
     // Each session loads its own; a mistake in the config is reported here.
     status::Status::load()?;
     let cwd = std::env::current_dir().context("Can't read the current folder")?;
-    let launches = launch::read(&cli.agent, &cli.resume, cli.name.as_deref(), cli.show, &cwd)?;
+    let launches = launch::read(cli.agent.as_deref(), &cli.resume, cli.name.as_deref(), cli.show, &cwd)?;
+    anyhow::ensure!(
+        launches.is_some() || (std::io::stdin().is_terminal() && stdout().is_terminal()),
+        "Choosing from a list needs a terminal. Name an agent, as in \"booth claude\", and a session after --resume."
+    );
+    let menu = (launches.is_none() && cli.resume.is_empty()).then(|| menu(&cwd)).transpose()?;
     for launch in launches.iter().flat_map(|(list, _)| list) {
         launch.config()?;
     }
@@ -124,7 +135,7 @@ fn main() -> Result<()> {
     }));
     capture(enhanced)?;
     let mut reload = None;
-    let result = runtime.block_on(run(&mut terminal, enhanced, cli, launches, cwd, &mut reload));
+    let result = runtime.block_on(run(&mut terminal, enhanced, cli, launches, menu, cwd, &mut reload));
     restore(enhanced);
     ratatui::restore();
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -135,6 +146,18 @@ fn main() -> Result<()> {
         println!("To pick up again: {command}");
     }
     failed.map_or(Ok(()), |e| Err(e).context("Can't start booth again"))
+}
+
+/// Every agent that can be started in `cwd`, with the one used last selected.
+fn menu(cwd: &Path) -> Result<Menu> {
+    let problem = |agent: String| {
+        let launch = Launch { agent, resume: None, name: None, folder: cwd.into() };
+        let problem = launch.config().err().map(|e| e.to_string());
+        (launch.agent, problem)
+    };
+    // Without the store there's nothing to go by, which is no reason not to start.
+    let used = bus::agents_used(&bus::default_path()?).unwrap_or_default();
+    Ok(Menu::new(config::names()?.into_iter().map(problem).collect(), &used))
 }
 
 /// Shows that a restart or `:reload` really picked up what was just installed.
@@ -205,6 +228,7 @@ async fn run(
     enhanced: bool,
     cli: Cli,
     launches: Option<(Vec<Launch>, usize)>,
+    menu: Option<Menu>,
     cwd: PathBuf,
     reload: &mut Option<Command>,
 ) -> Result<Vec<String>> {
@@ -238,6 +262,13 @@ async fn run(
     // Index what's new for searching. Searching reports any problem itself.
     std::thread::spawn(history::update);
     let store = bus::default_path()?;
+    let launches = match menu {
+        Some(menu) => {
+            let Some(agent) = choose(terminal, &mut input, menu).await? else { return Ok(Vec::new()) };
+            Some((vec![Launch { agent, resume: None, name: cli.name.clone(), folder: cwd.clone() }], 0))
+        }
+        None => launches,
+    };
     let (ready, shown) = match launches {
         Some((list, shown)) => {
             let list = list.into_iter().map(|l| l.config().map(|config| (l, config))).collect::<Result<Vec<_>>>()?;
@@ -254,9 +285,15 @@ async fn run(
             (ready??, shown)
         }
         None => {
-            let mut problem = None;
+            let mut problem: Option<String> = None;
             loop {
-                let Some(session) = pick(terminal, &mut input, &cli.agent, &cwd, problem.take()).await? else {
+                let (index, home) = history_paths()?;
+                let agent = cli.agent.as_deref().unwrap_or("claude");
+                let mut picker = Picker::open(index, home, cwd.clone(), agent, "");
+                if let Some(problem) = problem.take() {
+                    picker.say(&problem);
+                }
+                let Some(session) = pick(terminal, &mut input, picker, can_open).await? else {
                     return Ok(Vec::new());
                 };
                 let launch = Launch { name: cli.name.clone(), ..session.into() };
@@ -271,11 +308,10 @@ async fn run(
     session(terminal, enhanced, ready, shown, &mut input, &gate, reload).await
 }
 
-/// The agent to run for a session, if it can be opened now.
-fn can_open(session: &Session) -> Result<config::AgentConfig> {
-    let config = config::agent(&session.agent)?;
+/// Whether a session can be opened now, by an agent that is configured and installed.
+fn can_open(session: &Session) -> Result<()> {
     picker::check(session, &bus::default_path()?)?;
-    Ok(config)
+    Launch::from(session.clone()).config().map(drop)
 }
 
 /// The index of past sessions, and the home folder it covers.
@@ -283,19 +319,30 @@ fn history_paths() -> Result<(PathBuf, PathBuf)> {
     Ok((history::default_path()?, config::home()?))
 }
 
-/// Let the user choose a session while no agent runs. `None` if they'd rather quit.
-async fn pick(
-    terminal: &mut ratatui::DefaultTerminal,
+/// Let the user choose the agent for a new session. `None` if they'd rather quit.
+async fn choose<B: Backend<Error: Send + Sync + 'static>>(
+    terminal: &mut Terminal<B>,
     input: &mut UnboundedReceiver<Event>,
-    agent: &str,
-    cwd: &Path,
-    problem: Option<String>,
-) -> Result<Option<Session>> {
-    let (store, home) = history_paths()?;
-    let mut picker = Picker::open(store, home, cwd.to_owned(), agent, "");
-    if let Some(problem) = problem {
-        picker.say(&problem);
+    mut menu: Menu,
+) -> Result<Option<String>> {
+    loop {
+        terminal.draw(|frame| menu.draw(frame))?;
+        let Some(event) = input.recv().await else { return Ok(None) };
+        match menu.input(event) {
+            menu::Outcome::Open => {}
+            menu::Outcome::Close => return Ok(None),
+            menu::Outcome::Start(agent) => return Ok(Some(agent)),
+        }
     }
+}
+
+/// Let the user choose a session while no agent runs. `None` if they'd rather quit.
+async fn pick<B: Backend<Error: Send + Sync + 'static>>(
+    terminal: &mut Terminal<B>,
+    input: &mut UnboundedReceiver<Event>,
+    mut picker: Picker,
+    can_open: impl Fn(&Session) -> Result<()>,
+) -> Result<Option<Session>> {
     loop {
         terminal.draw(|frame| picker.draw(frame, false))?;
         let event = tokio::select! {
@@ -307,7 +354,7 @@ async fn pick(
             picker::Outcome::Open => {}
             picker::Outcome::Close => return Ok(None),
             picker::Outcome::Resume(session) => match can_open(&session) {
-                Ok(_) => return Ok(Some(session)),
+                Ok(()) => return Ok(Some(session)),
                 Err(e) => picker.say(&e.to_string()),
             },
         }
