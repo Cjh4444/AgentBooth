@@ -32,6 +32,11 @@ pub enum Item {
     User(String),
     /// Previews of what the message above it had attached.
     Images(Vec<Arc<Thumb>>),
+    /// When the message above it was sent. Only drawn, never copied or searched. No label, no row.
+    Time {
+        day: String,
+        label: String,
+    },
     Agent(String),
     Thought(String),
     Tool(Tool),
@@ -159,17 +164,31 @@ impl Transcript {
         self.entries.push(Entry::new(item));
     }
 
+    /// Say when the message above was sent, with the date if the last time shown was on another day.
+    pub fn push_time(&mut self, (day, time): (String, String)) {
+        let last = self.items().rev().find_map(|i| match i {
+            Item::Time { day, label } if !label.is_empty() => Some(day),
+            _ => None,
+        });
+        let label = if last.is_some_and(|last| *last != day) { format!("{day} {time}") } else { time };
+        self.push(Item::Time { day, label });
+    }
+
     /// Note that an entry must be drawn again.
     fn changed(&mut self, index: usize) {
         self.entries[index].rows = None;
         self.dirty = self.dirty.min(index);
     }
 
-    /// Put something else in the place of a message that wasn't sent after all, and of its images.
+    /// Put something else in the place of a message that wasn't sent after all, and of its images and time.
     pub fn replace(&mut self, index: usize, item: Item) {
-        if let Some(Entry { item: Item::Images(images), .. }) = self.entries.get_mut(index + 1) {
-            images.clear();
-            self.changed(index + 1);
+        for at in index + 1..self.entries.len().min(index + 3) {
+            match &mut self.entries[at].item {
+                Item::Images(images) => images.clear(),
+                Item::Time { label, .. } => label.clear(),
+                _ => break,
+            }
+            self.changed(at);
         }
         if let Some(e) = self.entries.get_mut(index) {
             e.item = item;
@@ -399,6 +418,8 @@ impl Transcript {
                 if len > 0
                     && let Some((last, ends_single)) = above
                     && !(ends_single && starts_single)
+                    // A time stays with its message.
+                    && !matches!(self.entries[i].item, Item::Time { .. })
                 {
                     self.entries[last].gap = true;
                     total += 1;
@@ -519,9 +540,14 @@ impl Transcript {
 
     /// Selected text with wrapped lines joined back together.
     pub fn selected(&self, from: Point, to: Point) -> String {
-        let mut out = String::new();
+        let (mut out, mut started) = (String::new(), false);
         for (n, row) in self.rows(from.0..to.0 + 1) {
-            if n > from.0 {
+            let e = &self.entries[self.entry_at(n)];
+            // A time is booth's, so not even its line is copied.
+            if matches!(e.item, Item::Time { .. }) && n == e.at {
+                continue;
+            }
+            if std::mem::replace(&mut started, true) {
                 out.push_str(row.join.unwrap_or("\n"));
             }
             let start = if n == from.0 { from.1 } else { 0 };
@@ -684,6 +710,12 @@ fn draw(item: &Item, open: bool, index: usize, width: usize) -> Vec<Row> {
             lead(plain(t, Style::new().add_modifier(Modifier::BOLD), inner), "❯ ", style)
         }
         Item::Images(thumbs) => lead(strip(thumbs, inner, IMAGE_ROWS), "  ", Style::new()),
+        Item::Time { label, .. } if label.is_empty() => Vec::new(),
+        Item::Time { label, .. } => {
+            let mut row = Row::new(vec![(cut(label, inner), dim())]);
+            row.content = 0..0;
+            lead(vec![row], "  ", Style::new())
+        }
         Item::Agent(t) => markdown(t, width),
         Item::Thought(t) => {
             let label = if open { "▾ Thinking" } else { "▸ Thinking" };

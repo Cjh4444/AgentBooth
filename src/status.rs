@@ -286,6 +286,15 @@ fn local(at: i64) -> Option<(String, String)> {
     Some(((*day).into(), if minute == 0 { format!("{hour}{half}") } else { format!("{hour}:{minute:02}{half}") }))
 }
 
+/// The date, as "2026-12-22", and time, as "3:04pm", on the user's clock now.
+pub fn local_now() -> Option<(String, String)> {
+    let at = crate::bus::now() / 1000;
+    let db = rusqlite::Connection::open_in_memory().ok()?;
+    let day = db.query_row("SELECT date(?1, 'unixepoch', 'localtime')", [at], |r| r.get(0)).ok()?;
+    // `local` rounds to the nearest minute; a message was sent in the one that had started.
+    Some((day, local(at - 30)?.1))
+}
+
 /// Parse an ISO-8601 date-time such as `"2026-12-27T23:11:01Z"` into Unix seconds.
 fn unix_seconds(iso: &str) -> Option<i64> {
     if iso.len() < 19 || !iso.is_ascii() {

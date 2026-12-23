@@ -25,6 +25,7 @@ impl Rig {
         });
         let mut app = App::new("mock".into(), "/".into(), None, tx, clipboard);
         app.agent_event(FromAgent::Ready { session: "s1".into(), options: Vec::new() });
+        app.clock = || Some(("2026-03-01".into(), "9:05am".into()));
         Self { app, sent, copied, screen: Terminal::new(TestBackend::new(width, height)).unwrap() }
     }
     fn draw(&mut self) -> Vec<String> {
@@ -848,8 +849,11 @@ async fn resuming_replays_and_a_crash_says_how_to_return() {
     let screen = l.see("old answer").await;
     assert!(screen.contains("❯ old question"), "{screen}");
     l.see("Auto").await;
+    let timed = |l: &Live| l.rig.app.transcript.items().filter(|i| matches!(i, Item::Time { .. })).count();
+    assert_eq!(timed(&l), 0, "a replayed message never gets the time it was loaded");
     l.prompt("crash");
     l.see("booth mock --resume mock-1").await;
+    assert_eq!(timed(&l), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3881,4 +3885,83 @@ fn a_question_from_a_subagent_says_who_asks() {
     r.app.agent_event(FromAgent::In("kid".into(), Box::new(ask)));
     let screen = draw(&mut r.app.children[0]);
     assert!(screen.contains("kid (subagent of mock) asks: Choose"), "{screen}");
+}
+
+#[test]
+fn each_exchange_gets_one_time_and_the_date_when_the_day_changes() {
+    let mut r = Rig::new(40, 60);
+    let send = |r: &mut Rig, text: &str| {
+        r.working_on(text);
+        r.say(&format!("answer to {text}\n\n"));
+        r.app.agent_event(FromAgent::Update(Box::new(
+            serde_json::from_value(
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}}),
+            )
+            .unwrap(),
+        )));
+        r.say("more");
+        r.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    };
+    send(&mut r, "one");
+    r.app.clock = || Some(("2026-03-01".into(), "9:06am".into()));
+    send(&mut r, "two");
+    r.app.clock = || Some(("2026-03-02".into(), "8:00am".into()));
+    send(&mut r, "three");
+    let screen = r.draw().join("\n");
+    assert_eq!((screen.matches("9:05am").count(), screen.matches("9:06am").count()), (1, 1), "{screen}");
+    assert!(screen.contains("2026-03-02 8:00am") && !screen.contains("2026-03-01"), "{screen}");
+
+    // Under its message, above the answer, and in neither a selection nor a search.
+    let lines = r.draw();
+    let (x, y) = find(&lines, "one");
+    let (_, time) = find(&lines, "9:05am");
+    let (_, end) = find(&lines, "answer to one");
+    assert!(time == y + 1 && end > time, "{screen}");
+    for from in [(x, y), (x, time)] {
+        r.mouse(MouseEventKind::Down(MouseButton::Left), from.0, from.1);
+        r.mouse(MouseEventKind::Drag(MouseButton::Left), 38, end);
+        r.mouse(MouseEventKind::Up(MouseButton::Left), 38, end);
+    }
+    assert_eq!(*r.copied.borrow(), ["one\n\nanswer to one", "\nanswer to one"]);
+    r.kind(":find 9:05am");
+    r.press(KeyCode::Enter);
+    assert!(r.draw().join("\n").contains("No match"));
+}
+
+#[test]
+fn a_queued_message_is_timed_when_sent_and_a_refused_one_loses_its_time() {
+    let mut r = Rig::new(80, 30);
+    r.working();
+    r.kind("later");
+    r.press(KeyCode::Enter);
+    r.app.clock = || Some(("2026-03-01".into(), "9:30am".into()));
+    assert!(!r.draw().join("\n").contains("9:30am"));
+    r.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
+    assert!(r.draw().join("\n").contains("9:30am"));
+
+    r.app.agent_event(FromAgent::Steers(true));
+    r.app.clock = || Some(("2026-03-01".into(), "9:45am".into()));
+    r.kind("steered");
+    r.press(KeyCode::Enter);
+    assert!(r.draw().join("\n").contains("9:45am"));
+    r.app.agent_event(FromAgent::Steered(Steered::Not(None)));
+    assert!(!r.draw().join("\n").contains("9:45am"));
+}
+
+#[test]
+fn a_time_fits_the_narrowest_window() {
+    for width in 1..12 {
+        let mut r = Rig::new(width, 12);
+        r.app.clock = || Some(("2026-03-02".into(), "12:00pm".into()));
+        r.working();
+        r.draw();
+    }
+}
+
+impl Rig {
+    fn working_on(&mut self, text: &str) {
+        self.kind(text);
+        self.press(KeyCode::Enter);
+        assert!(matches!(self.sent.try_recv(), Ok(ToAgent::Prompt(_))));
+    }
 }

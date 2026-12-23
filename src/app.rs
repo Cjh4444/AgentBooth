@@ -96,6 +96,8 @@ pub struct App {
     wanted_mode: Option<String>,
     commands: UnboundedSender<ToAgent>,
     clipboard: Rc<CopyText>,
+    /// The date and time a message is stamped with. Tests fix it.
+    pub clock: fn() -> Option<(String, String)>,
     /// Its subagents, in the order they were announced. They go when it does.
     pub children: Vec<App>,
     /// Set if this is a subagent.
@@ -248,6 +250,7 @@ impl App {
             wanted_mode,
             commands,
             clipboard: clipboard.into(),
+            clock: crate::status::local_now,
             children: Vec::new(),
             child: None,
             messages: HashMap::new(),
@@ -865,6 +868,9 @@ impl App {
         self.transcript.push(Item::User(text));
         if !previews.is_empty() {
             self.transcript.push(Item::Images(previews));
+        }
+        if let Some(now) = (self.clock)() {
+            self.transcript.push_time(now);
         }
         self.top = None;
     }
