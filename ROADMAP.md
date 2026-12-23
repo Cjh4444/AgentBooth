@@ -10,6 +10,5 @@ Next (asked for 2026-12-22):
 Still to check with real agents:
 
 1. **How `agy` says a usage limit was reached.** Until that's known, `:handoff` from Gemini may send the limit message as the summary.
-2. **Resuming a session whose subagents were running.**
 
 Not planned: sharp image previews in iTerm, as the block previews are good enough for now. Making the user scroll to the end of a long approval before accepting it: booth shows it all, and reading it is up to them (decided 2026-12-22).
