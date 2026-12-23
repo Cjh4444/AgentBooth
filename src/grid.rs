@@ -1,4 +1,4 @@
-//! A full-window list of cards, one per agent. It draws them and reads keys and
+//! A full-window grid of cards, one per agent. It draws them and reads keys and
 //! the mouse; what a card stands for, and what happens to it, is the caller's.
 
 use std::time::{Duration, Instant};
@@ -15,9 +15,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::text::{dim, plain};
 
-const HEIGHT: u16 = 6;
-/// Rows inside a card, below the one for its state.
-const TEXT_ROWS: usize = HEIGHT as usize - 3;
 /// How long after delete enter closes the card.
 const CONFIRM: Duration = Duration::from_secs(5);
 
@@ -85,7 +82,7 @@ pub struct Grid {
     selected: Option<Pick>,
     /// Where the selection was, for when its card goes away.
     at: usize,
-    /// The first card on screen.
+    /// The first row of cards on screen.
     top: usize,
     /// The selection and the room when it was last scrolled into view.
     revealed: Option<(usize, usize)>,
@@ -103,6 +100,11 @@ impl Grid {
     /// Start on a card.
     pub fn on(self, id: usize) -> Self {
         Self { selected: Some(Pick::Card(id)), ..self }
+    }
+
+    /// How many cards are side by side, and how high each is. Subagents come a few at a time and get more room.
+    fn shape(&self) -> (usize, u16) {
+        if self.new_card { (2, 4) } else { (1, 6) }
     }
 
     fn total(&self, cards: &[Card]) -> usize {
@@ -183,14 +185,17 @@ impl Grid {
         if self.too_small {
             return if k.code == KeyCode::Left { Outcome::Back } else { Outcome::None };
         }
-        let (at, total) = (self.at, self.total(cards));
+        let (at, total, columns) = (self.at, self.total(cards), self.shape().0);
         let card = cards.get(at);
         let parent = card.filter(|c| c.children > 0).map(|c| c.id);
         let to = match k.code {
+            KeyCode::Left if at % columns > 0 => Some(at - 1),
             KeyCode::Left => return Outcome::Back,
+            KeyCode::Right => ((at + 1) % columns > 0 && at + 1 < total).then_some(at + 1),
             KeyCode::Tab => return parent.map_or(Outcome::None, Outcome::Into),
-            KeyCode::Up => at.checked_sub(1),
-            KeyCode::Down => (at + 1 < total).then_some(at + 1),
+            KeyCode::Up => at.checked_sub(columns),
+            // Onto a last row that is one card short, too.
+            KeyCode::Down => (total > 0 && at / columns < (total - 1) / columns).then(|| (at + columns).min(total - 1)),
             KeyCode::Enter => {
                 return match self.selected {
                     Some(Pick::Card(id)) if armed.is_some_and(|(a, _)| a == id) => Outcome::Close(id),
@@ -221,19 +226,23 @@ impl Grid {
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, cards: &[Card]) {
         self.sync(cards);
         self.targets.clear();
-        self.too_small = area.width < 20 || area.height < HEIGHT;
+        let (columns, height) = self.shape();
+        self.too_small = area.width < 20 || area.height < height;
         if self.too_small {
             return frame.render_widget("Window too small", area);
         }
         let total = self.total(cards);
-        let fits = usize::from(area.height / HEIGHT);
+        let fits = usize::from(area.height / height);
         if total > 0 && self.revealed != Some((self.at, fits)) {
-            self.top = self.top.min(self.at).max((self.at + 1).saturating_sub(fits));
+            let row = self.at / columns;
+            self.top = self.top.min(row).max((row + 1).saturating_sub(fits));
             self.revealed = Some((self.at, fits));
         }
-        self.top = self.top.min(total.saturating_sub(fits));
-        for (row, i) in (self.top..total).take(fits).enumerate() {
-            let at = Rect::new(area.x, area.y + row as u16 * HEIGHT, area.width, HEIGHT);
+        self.top = self.top.min(total.div_ceil(columns).saturating_sub(fits));
+        let width = area.width / columns as u16;
+        for i in (self.top * columns..total).take(fits * columns) {
+            let (column, row) = ((i % columns) as u16, (i / columns - self.top) as u16);
+            let at = Rect::new(area.x + column * width, area.y + row * height, width - 1, height);
             self.draw_card(frame, at, cards.get(i), i == self.at, cards.len() == 1);
             self.targets.push((at, Self::pick(cards, i)));
         }
@@ -248,6 +257,8 @@ impl Grid {
             _ => Color::DarkGray,
         };
         let inner = usize::from(at.width.saturating_sub(4));
+        // Below the state.
+        let below = usize::from(at.height.saturating_sub(3));
         let current = card.is_some_and(|c| c.current);
         let title = match card {
             None => "+ new agent".to_owned(),
@@ -293,10 +304,10 @@ impl Grid {
                 }
             }
             if card.state == CardState::NeedsYou {
-                let asked = wrapped(&format!("{state}: {}", card.line), inner, TEXT_ROWS + 1);
+                let asked = wrapped(&format!("{state}: {}", card.line), inner, below + 1);
                 asked.into_iter().map(|row| (row, text)).collect()
             } else {
-                let said = ending(&card.line, inner).into_iter().map(|row| (row, dim()));
+                let said = ending(&card.line, inner, below).into_iter().map(|row| (row, dim()));
                 std::iter::once((state, text)).chain(said).collect()
             }
         };
@@ -318,13 +329,13 @@ fn wrapped(text: &str, width: usize, rows: usize) -> Vec<String> {
     out
 }
 
-/// The last line of `text`, and the lines before it that fit above in full.
-fn ending(text: &str, width: usize) -> Vec<String> {
+/// The last line of `text` in at most `rows` rows, and the lines before it that fit above in full.
+fn ending(text: &str, width: usize, rows: usize) -> Vec<String> {
     let mut lines = text.lines().rev();
-    let mut out = wrapped(lines.next().unwrap_or_default(), width, TEXT_ROWS);
+    let mut out = wrapped(lines.next().unwrap_or_default(), width, rows);
     for line in lines {
         let above = wrapped(line, width, usize::MAX);
-        if above.len() + out.len() > TEXT_ROWS {
+        if above.len() + out.len() > rows {
             break;
         }
         out.splice(0..0, above);
@@ -407,19 +418,30 @@ mod tests {
 
     #[test]
     fn arrows_move_tab_goes_into_and_left_goes_back() {
-        let mut cards = many(2);
-        cards[1].children = 2;
+        let mut cards = many(3);
+        (cards[0].children, cards[1].children) = (1, 2);
         let mut g = Grid::new(true);
-        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::None, "no children");
-        assert_eq!(press(&mut g, &cards, KeyCode::Up), Outcome::None);
-        press(&mut g, &cards, KeyCode::Down);
-        assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::None, "right never goes into a card");
+        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::Into(0));
+        for _ in 0..2 {
+            assert_eq!(press(&mut g, &cards, KeyCode::Right), Outcome::None, "right only moves, even past subagents");
+        }
         assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::Into(1));
-        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1));
-        (0..3).for_each(|_| _ = press(&mut g, &cards, KeyCode::Down));
-        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::New);
+        assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::None);
         assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::Back);
         assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::Back);
+        press(&mut g, &cards, KeyCode::Down);
+        assert_eq!(press(&mut g, &cards, KeyCode::Tab), Outcome::None, "no subagents");
+        press(&mut g, &cards, KeyCode::Right);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::New);
+        press(&mut g, &cards, KeyCode::Up);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1));
+
+        // Subagents are in one column.
+        let mut g = Grid::new(false);
+        press(&mut g, &cards, KeyCode::Down);
+        press(&mut g, &cards, KeyCode::Right);
+        assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1));
+        assert_eq!(press(&mut g, &cards, KeyCode::Left), Outcome::Back);
     }
 
     #[test]
@@ -460,7 +482,7 @@ mod tests {
         assert_eq!(press(&mut g, &cards, KeyCode::Esc), Outcome::Back);
 
         press(&mut g, &cards, KeyCode::Delete);
-        press(&mut g, &cards, KeyCode::Down);
+        press(&mut g, &cards, KeyCode::Right);
         assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(1), "moving disarms");
         press(&mut g, &cards, KeyCode::Delete);
         // The armed card goes away and another takes its place.
@@ -491,7 +513,9 @@ mod tests {
         (0..40).for_each(|_| _ = press(&mut g, &cards, KeyCode::Down));
         assert!(shown(&mut g, &cards, 60, 12).contains("+ new agent"));
         (0..40).for_each(|_| _ = press(&mut g, &cards, KeyCode::Up));
-        assert!(shown(&mut g, &cards, 60, 12).contains("agent-5."));
+        assert!(
+            shown(&mut g, &cards, 60, 12).contains("agent-5.") || shown(&mut g, &cards, 60, 12).contains("agent-6.")
+        );
         cards.truncate(1);
         assert_eq!(press(&mut g, &cards, KeyCode::Enter), Outcome::Show(5), "the neighbour of a gone card");
     }
@@ -505,9 +529,9 @@ mod tests {
         let text = shown(&mut g, &cards, 60, 12);
         assert!(text.contains("+ new agent") && !text.contains("agent-0."), "{text}");
         let down = MouseEventKind::Down(MouseButton::Left);
-        assert_eq!(mouse(&mut g, &cards, down, 31, 1), Outcome::Show(29));
+        assert_eq!(mouse(&mut g, &cards, down, 31, 1), Outcome::Show(27));
         assert_eq!(mouse(&mut g, &cards, down, 1, 9), Outcome::New);
-        assert_eq!(mouse(&mut g, &cards, down, 1, 12), Outcome::None, "below the cards");
+        assert_eq!(mouse(&mut g, &cards, down, 59, 1), Outcome::None, "between and beside cards");
         // Gone since it was drawn.
         assert_eq!(mouse(&mut g, &cards[..3], down, 1, 1), Outcome::None);
     }

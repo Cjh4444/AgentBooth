@@ -1858,7 +1858,7 @@ async fn left_on_an_empty_prompt_shows_every_agent_and_keys_stay_in_the_grid() {
     agents.input(Event::Paste("typed at the grid".into()));
     press(&mut agents, KeyCode::Char('z'));
     assert_eq!(agents.shown().composer.text, "");
-    press(&mut agents, KeyCode::Down);
+    press(&mut agents, KeyCode::Right);
     press(&mut agents, KeyCode::Enter);
     assert!(agents.grid.is_none() && agents.shown_id() == 1);
     agents.input(Event::Paste("hi".into()));
@@ -1944,15 +1944,15 @@ async fn a_new_agent_that_fails_or_is_still_opening_is_never_silently_lost() {
 #[tokio::test]
 async fn an_approval_that_came_behind_the_grid_is_not_answered_at_once() {
     for leave in [KeyCode::Enter, KeyCode::Esc] {
-        let app = Rig::new(80, 24).app;
-        let (mut agents, _events) = Agents::new(app, unbounded_channel().1, tokio::spawn(async {}));
+        let (a, b) = (Rig::new(80, 24), Rig::new(80, 24));
+        let (mut agents, _events, _senders) = together(a.app, b.app);
         press(&mut agents, KeyCode::Left);
         let (ask, answer) = permission();
         agents.shown().agent_event(ask);
         assert!(window(&mut agents).contains("needs you: Run it"));
         std::thread::sleep(Duration::from_millis(550));
         press(&mut agents, KeyCode::Char('1'));
-        for row in 12..24 {
+        for row in 8..24 {
             // Below the cards, where the options are on the screen behind.
             click_at(&mut agents, (6, row));
         }
@@ -1978,7 +1978,7 @@ async fn a_double_click_on_a_card_answers_nothing() {
         agents.input(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
     };
     let down = MouseEventKind::Down(MouseButton::Left);
-    mouse(&mut agents, down, 45, 7);
+    mouse(&mut agents, down, 45, 1);
     assert_eq!(agents.shown_id(), 1);
     let shown = window(&mut agents);
     let at = shown.chars().collect::<Vec<_>>().chunks(80).position(|r| String::from_iter(r).contains("1. Yes"));
@@ -2001,7 +2001,7 @@ async fn closing_from_the_grid_ends_only_that_agent_and_new_fills_the_prompt() {
     assert_eq!((agents.list.len(), agents.shown_id()), (1, 0));
     assert_eq!(answer.try_recv().unwrap(), None, "cancelled, never allowed");
     assert!(agents.grid.is_some() && !agents.ended);
-    press(&mut agents, KeyCode::Down);
+    press(&mut agents, KeyCode::Right);
     press(&mut agents, KeyCode::Enter);
     assert!(agents.grid.is_none());
     assert_eq!(agents.shown().composer.text, ":new ");
@@ -2034,7 +2034,7 @@ async fn closing_from_the_grid_neither_freezes_it_nor_hides_how_to_return() {
     agents.add(b.app, unbounded_channel().1, tokio::spawn(async {}));
     agents.show(1);
     press(&mut agents, KeyCode::Left);
-    press(&mut agents, KeyCode::Up);
+    press(&mut agents, KeyCode::Left);
     let start = Instant::now();
     delete_and_enter(&mut agents);
     assert!(start.elapsed() < Duration::from_secs(1), "the window froze");
@@ -2087,7 +2087,6 @@ async fn the_new_agent_card_offers_every_kind_from_the_first() {
     let (mut agents, _events, _senders) = together(a.app, Rig::new(80, 24).app);
     press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Down);
-    press(&mut agents, KeyCode::Down);
     press(&mut agents, KeyCode::Enter);
     let seen = window(&mut agents);
     assert!(seen.contains(":new mock") && seen.contains(":new claude"), "{seen}");
@@ -2109,7 +2108,7 @@ async fn a_click_on_a_card_does_not_copy_what_was_selected_there() {
     let (mut agents, _events, _senders) = together(a.app, b.app);
     press(&mut agents, KeyCode::Left);
     window(&mut agents);
-    click_at(&mut agents, (45, 7));
+    click_at(&mut agents, (45, 1));
     assert_eq!((agents.shown_id(), b.copied.borrow().len()), (1, 0));
 }
 
@@ -3025,7 +3024,7 @@ async fn the_grid_goes_into_subagents_and_back_and_a_line_opens_only_its_own() {
     // Writing `:new` needs a prompt, which only the agent has.
     press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Left);
-    press(&mut agents, KeyCode::Down);
+    press(&mut agents, KeyCode::Right);
     press(&mut agents, KeyCode::Enter);
     assert_eq!(agents.list[0].app.composer.text, ":new ");
     assert!(sent.try_recv().is_err());
@@ -3231,7 +3230,7 @@ async fn subagents_go_with_their_agent() {
     let answer = agents.shown().child_asks("kid");
     agents.show(other);
     press(&mut agents, KeyCode::Left);
-    press(&mut agents, KeyCode::Up);
+    press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Tab);
     assert!(screen_of(&mut agents, 100).contains("kid · explorer"));
     // Its agent is replaced while its subagents are listed.
@@ -3263,7 +3262,7 @@ async fn an_agent_on_screen_through_its_subagent_can_close() {
     // The other one closes behind it, and it stays.
     press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Left);
-    press(&mut agents, KeyCode::Down);
+    press(&mut agents, KeyCode::Right);
     delete_and_enter(&mut agents);
     press(&mut agents, KeyCode::Esc);
     assert!(agents.list.len() == 1 && agents.window_title() == "kid");
@@ -3316,9 +3315,11 @@ async fn review_escape_out_of_the_grid_never_stops_the_agent() {
 async fn tab_opens_the_subagents_of_an_agent_and_right_does_not() {
     let (mut agents, _sent) = with_children(&["kid"]);
     press(&mut agents, KeyCode::Left);
+    assert!(screen_of(&mut agents, 100).contains("tab shows its subagents"));
     press(&mut agents, KeyCode::Right);
     let seen = screen_of(&mut agents, 100);
-    assert!(seen.contains("tab shows its subagents") && !seen.contains("Subagents of mock"), "{seen}");
+    assert!(!seen.contains("tab shows") && !seen.contains("Subagents of mock"), "{seen}");
+    press(&mut agents, KeyCode::Left);
     press(&mut agents, KeyCode::Tab);
     assert!(screen_of(&mut agents, 100).contains("Subagents of mock"));
 }

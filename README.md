@@ -31,11 +31,11 @@ Both start in `auto` mode if the agent offers it. When you quit, booth prints th
 
 | Key | In the grid |
 |---|---|
-| up, down, wheel | move |
+| arrows, wheel | move |
 | enter, or click | show the agent |
 | tab | open its subagents, if it has any |
 | delete, then enter | stop the agent; the card says what would be lost |
-| esc or ← | go back |
+| esc, or ← in the left column | go back |
 
 Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. This needs an agent that reports its subagents, as Claude does.
 
