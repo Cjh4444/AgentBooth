@@ -1836,12 +1836,29 @@ fn new_and_close_are_offered_and_only_ask_the_window() {
     let names = |r: &Rig| r.app.completions().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
     assert_eq!(names(&r), [":new", ":new mock", ":new claude", ":new x"]);
     r.press(KeyCode::Enter);
-    assert_eq!(r.app.new.take().as_deref(), Some("mock"), "the same kind");
+    assert_eq!(r.app.new.take(), Some(("mock".into(), None)), "the same kind");
     r.kind(":new cl");
     r.press(KeyCode::Enter);
-    assert_eq!(r.app.new.take().as_deref(), Some("claude"));
-    r.run(":new rm -rf /");
-    let asked = r.app.new.take().unwrap();
+    assert_eq!(r.app.new.take(), Some(("claude".into(), None)));
+    r.run(":new gemini  reviewer");
+    assert_eq!(r.app.new.take(), Some(("gemini".into(), Some("reviewer".into()))));
+    r.kind(":new gemini rev");
+    assert!(names(&r).is_empty(), "nothing in the way of a name");
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.new.take(), Some(("gemini".into(), Some("rev".into()))));
+    let rules = "Couldn't do that: names are 1 to 24 lowercase letters, digits or dashes";
+    for (line, why) in [
+        (":new mock Reviewer", rules),
+        (":new mock \u{1b}]0;OWNED\u{7}", rules),
+        (":new mock a234567890123456789012345", rules),
+        (":new mock reviewer too", "Use :new, an agent and at most one name"),
+        (":new rm -rf /", "Use :new, an agent and at most one name"),
+    ] {
+        r.run(line);
+        assert_eq!((r.app.new.take(), r.app.toast()), (None, Some(why)), "{line:?}");
+    }
+    r.run(":new /bin/rm");
+    let (asked, _) = r.app.new.take().unwrap();
     assert!(config::agent(&asked).is_err(), "what is typed is a name to look up, never a command");
     r.run(":close");
     assert!(std::mem::take(&mut r.app.close));
@@ -2161,7 +2178,7 @@ async fn the_new_agent_card_offers_every_kind_from_the_first() {
     std::thread::sleep(Duration::from_millis(550));
     press(&mut agents, KeyCode::Enter);
     assert!(agents.shown().asked());
-    assert_eq!(agents.shown().new.as_deref(), Some("mock"));
+    assert_eq!(agents.shown().new, Some(("mock".into(), None)));
 }
 
 #[tokio::test]
