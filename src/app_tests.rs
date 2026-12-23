@@ -2221,6 +2221,25 @@ impl Rig {
     }
 }
 
+/// Both have waited long enough, but the second was behind the first.
+#[test]
+fn answering_one_approval_twice_never_answers_the_next() {
+    for clicks in [true, false] {
+        let mut r = Rig::new(100, 30);
+        let (first, second) = (r.ask("touch a"), r.ask("touch b"));
+        assert!(r.draw().join("").contains("+1 waiting"));
+        settle();
+        for _ in 0..2 {
+            if clicks { r.click("1. Yes") } else { r.press(KeyCode::Char('1')) }
+        }
+        assert_eq!(first.try_recv().unwrap().as_deref(), Some("y"));
+        assert!(second.try_recv().is_err(), "answered unread, clicks: {clicks}");
+        settle();
+        r.click("1. Yes");
+        assert_eq!(second.try_recv().unwrap().as_deref(), Some("y"));
+    }
+}
+
 /// The state at the right has a color of its own, which must not reach the rest of the row.
 #[test]
 fn the_state_leaves_the_colors_of_the_status_line_alone() {

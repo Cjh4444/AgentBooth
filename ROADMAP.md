@@ -9,8 +9,7 @@ Next: the status line (asked for 2026-12-22).
 Still to check with real agents:
 
 1. **How `agy` says a usage limit was reached.** Until that's known, `:handoff` from Gemini may send the limit message as the summary.
-2. **Two approvals in a row, answered with the mouse.** Clicks skip the short delay that keys have, so a double-click might also answer the second one.
-3. **What esc does to Claude's subagents.** Known only from the adapter's code (0.118.1): stopping the agent ends the subagents it waits for, and background ones go on. Once its turn is over, esc stops those one by one.
-4. **Resuming a session whose subagents were running.**
+2. **What esc does to Claude's subagents.** Known only from the adapter's code (0.118.1): stopping the agent ends the subagents it waits for, and background ones go on. Once its turn is over, esc stops those one by one.
+3. **Resuming a session whose subagents were running.**
 
 Not planned: sharp image previews in iTerm, as the block previews are good enough for now. Making the user scroll to the end of a long approval before accepting it: booth shows it all, and reading it is up to them (decided 2026-12-22).
