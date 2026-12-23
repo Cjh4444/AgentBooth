@@ -158,7 +158,7 @@ pub struct App {
     /// The agents the user can start, for completions and help.
     pub kinds: Vec<String>,
     /// The kind of agent the main loop should start beside this one.
-    pub new: Option<String>,
+    pub new: Option<(String, Option<String>)>,
     /// Whether the main loop should close this agent.
     pub close: bool,
     /// Whether the main loop should start booth again in this window.
@@ -1410,7 +1410,7 @@ impl App {
         match name {
             "quit" | "q" => return self.quit = true,
             "reload" => return self.reload_command(),
-            "new" => return self.new = Some(if value.is_empty() { &self.agent } else { value }.to_owned()),
+            "new" => return self.new_command(value),
             "close" => return self.close = true,
             "review" => return self.review_command(value),
             "find" => return self.find_command(value),
@@ -1436,6 +1436,20 @@ impl App {
         } else {
             self.say(&format!("\"{value}\" isn't a choice for :{name}"));
         }
+    }
+
+    /// `:new`, then an agent's name to look up, then what to call it. The window starts it.
+    fn new_command(&mut self, value: &str) {
+        let mut words = value.split_whitespace();
+        let agent = words.next().unwrap_or(&self.agent).to_owned();
+        let name = words.next();
+        if words.next().is_some() {
+            return self.say("Use :new, an agent and at most one name");
+        }
+        if let Some(Err(e)) = name.map(bus::valid_name) {
+            return self.say(&format!("Couldn't do that: {e}"));
+        }
+        self.new = Some((agent, name.map(str::to_owned)));
     }
 
     fn help(&mut self) {
@@ -2129,7 +2143,7 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
-:new <agent> starts another agent in this window, and the others go on · :close stops the one you see
+:new <agent> [name] starts another agent here, and the others go on · :close stops the one you see
 :reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 click a tool call to open or fold it · ctrl+o opens or folds them all, and new ones follow

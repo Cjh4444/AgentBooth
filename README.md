@@ -25,7 +25,7 @@ Both start in `auto` mode if the agent offers it. When you quit, booth prints th
 
 ## Several agents in one window
 
-`:new gemini` starts another agent in this window and shows it; `:new` alone starts another of the same kind. The others keep working, and the status line says when one of them needs you. `:close` stops the one on screen. Closing the last one quits booth.
+`:new gemini` starts another agent in this window and shows it; `:new` alone starts another of the same kind. `:new gemini reviewer` also names it `reviewer`, under the same rules as `:name`; if the name is taken or not allowed, nothing starts. The others keep working, and the status line says when one of them needs you. `:close` stops the one on screen. Closing the last one quits booth.
 
 ← on an empty prompt opens a grid of the agents in this window:
 
@@ -116,7 +116,7 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | `:review`, `:review <file>` | comment on the last message, or a file |
 | `:messages`, `:messages <words>` | what agents said to each other |
 | `:resume`, `:search <words>` | open an earlier session in this window |
-| `:new`, `:new <agent>` | start another agent in this window |
+| `:new`, `:new <agent>`, `:new <agent> <name>` | start another agent in this window, under a name if you give one |
 | `:close` | stop the agent on screen |
 | `:handoff <name>` | send a summary of this work to another agent |
 | `:name <name>` | rename this agent |

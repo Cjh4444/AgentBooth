@@ -935,7 +935,8 @@ mod tests {
     async fn quota_polls_from_root_respects_cooldown_and_keeps_last_limits_on_failure() {
         let room = tempfile::tempdir().unwrap();
         let count = room.path().join("count");
-        let payload = agy_sample().to_string();
+        // The sample's reset times pass, and an expired limit is fetched again at once.
+        let payload = agy_sample().to_string().replace("2026-12-2", "2099-12-2");
         // Fails unless run from `/`, increments a counter, and fails on the second run.
         let script = format!(
             "test \"$PWD\" = / || exit 2; n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; \

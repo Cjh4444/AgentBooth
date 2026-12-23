@@ -367,7 +367,7 @@ fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
     let app = agents.shown();
     let (launch, replace) = match (app.switch.take(), app.new.take()) {
         (Some(session), _) => (Launch::from(session), true),
-        (None, Some(agent)) => (Launch { agent, resume: None, name: None, folder: app.folder().into() }, false),
+        (None, Some((agent, name))) => (Launch { agent, resume: None, name, folder: app.folder().into() }, false),
         (None, None) => return,
     };
     let open = launch.resume.as_deref().and_then(|id| agents.refusal(&launch.agent, id));
@@ -382,7 +382,7 @@ fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
     let opened = opened.clone();
     tokio::task::spawn_blocking(move || {
         let store = bus::default_path();
-        let ready = launch.config().and_then(|config| launch.prepare(config, &store?));
+        let ready = launch.config().and_then(|config| launch.prepare_asked(config, &store?));
         _ = opened.send(Opened { by, replace, result: ready });
     });
 }

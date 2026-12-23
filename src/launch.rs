@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     bus::{self, Bus},
@@ -92,6 +92,16 @@ impl Launch {
             self.check(store)?;
         }
         Ok((self, config, bus.map_err(|e| e.to_string())))
+    }
+
+    /// `prepare` for what is asked of a running window. A name asked for is part of the
+    /// request, so an agent that can't have it doesn't start.
+    pub fn prepare_asked(self, config: AgentConfig, store: &Path) -> Result<Prepared> {
+        let ready = self.prepare(config, store)?;
+        if let (Some(_), Err(e)) = (&ready.0.name, &ready.2) {
+            bail!("Couldn't do that: {e}");
+        }
+        Ok(ready)
     }
 }
 
@@ -303,6 +313,26 @@ mod tests {
             "cd -- /x/y-1 && booth claude --resume a"
         );
         assert_eq!(resume_command("claude", "a; rm", Path::new("/x")), None);
+    }
+
+    #[test]
+    fn a_name_asked_for_is_had_or_nothing_starts() {
+        let room = tempfile::tempdir().unwrap();
+        let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
+        let open = |name| {
+            let config = AgentConfig { command: vec!["x".into()], mode: None };
+            launch("mock", None, name, folder).prepare_asked(config, &store)
+        };
+        let first = open(Some("reviewer")).unwrap().2.unwrap();
+        assert_eq!(first.name, "reviewer");
+        assert_eq!(
+            open(Some("reviewer")).err().unwrap().to_string(),
+            "Couldn't do that: another open agent here is already called \"reviewer\""
+        );
+        assert!(open(Some("\u{1b}[2J")).is_err());
+        assert!(Bus::by_key(&store, &first.key).is_ok_and(|b| b.name == "reviewer"), "it keeps its name");
+        assert_eq!(open(None).unwrap().2.unwrap().name, "mock", "the default, and no refused one left behind");
+        assert_eq!(open(None).unwrap().2.unwrap().name, "mock-2");
     }
 
     #[test]
