@@ -151,5 +151,6 @@ see "greetings-from-mock"
 type_in ask
 see "rm -rf ./build"
 T=main
-see "● helper"; see "needs you:"
+# A long folder name pushes the end of this off the narrow window.
+see "● helper"; see ") needs y"
 echo "smoke test passed"
