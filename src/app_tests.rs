@@ -3158,6 +3158,29 @@ fn stopping_warns_first_and_a_held_key_agrees_to_nothing() {
     assert!(matches!(r.sent.try_recv(), Ok(ToAgent::Cancel)));
 }
 
+/// A turn ends while its subagents go on, and esc then has only them to stop.
+#[test]
+fn escape_on_an_idle_agent_stops_the_subagents_that_go_on() {
+    let mut r = Rig::new(100, 24);
+    ["one", "two", "fixed", "over"].iter().for_each(|id| r.app.launch_child(id));
+    r.app.sends("s1", json!({"sessionUpdate": "subagent_update", "sessionId": "fixed", "capabilities": null}));
+    r.app.child_is("over", done());
+    let answer = r.app.child_asks("one");
+    assert!(r.draw().join("").contains("3 subagents working · esc to stop"));
+    r.press(KeyCode::Esc);
+    assert!(r.app.toast().unwrap().contains("drops the work of 2 subagents"));
+    // Held.
+    r.press(KeyCode::Esc);
+    assert!(r.sent.try_recv().is_err() && answer.try_recv().is_err(), "asks first");
+    settle();
+    r.press(KeyCode::Esc);
+    for id in ["one", "two"] {
+        assert!(matches!(r.sent.try_recv(), Ok(ToAgent::CancelChild(sent)) if sent == id), "{id}");
+    }
+    assert!(r.sent.try_recv().is_err(), "nothing for one that can't be stopped or is done, or for the agent");
+    assert_eq!(answer.try_recv().unwrap(), None, "cancelled, never allowed");
+}
+
 #[test]
 fn a_subagent_is_stopped_by_itself_only_if_it_allows_that() {
     let mut r = Rig::new(100, 24);

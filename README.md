@@ -37,7 +37,7 @@ Both start in `auto` mode if the agent offers it. When you quit, booth prints th
 | delete, then enter | stop the agent; the card says what would be lost |
 | esc, or ← in the left column | go back |
 
-Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. This needs an agent that reports its subagents, as Claude does.
+Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. If its turn is over and only subagents are still working, esc stops those, also after a second press. This needs an agent that reports its subagents, as Claude does.
 
 After switching agents, enter, esc and ctrl+c are ignored for half a second, so a key meant for one agent can't act on another.
 

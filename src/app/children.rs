@@ -381,11 +381,20 @@ impl App {
     pub(super) fn may_stop(&mut self) -> bool {
         let about: Vec<usize> = match &self.child {
             Some(_) => Vec::new(),
+            None if self.state == State::Idle => {
+                (0..self.children.len()).filter(|i| self.children[*i].can_be_stopped()).collect()
+            }
             None => (0..self.children.len()).filter(|i| self.children[*i].state == State::Working).collect(),
         };
         let warning = match (&self.child, about.len()) {
             (Some(_), _) => "This drops the subagent's work. Again within 5 seconds to stop it".to_owned(),
             (None, 0) => return true,
+            (None, 1) if self.state == State::Idle => {
+                "This drops the subagent's work. Again within 5 seconds to stop it".into()
+            }
+            (None, n) if self.state == State::Idle => {
+                format!("This drops the work of {n} subagents. Again within 5 seconds to stop them")
+            }
             (None, 1) => "Stopping can end its subagent too. Again within 5 seconds to stop".into(),
             (None, n) => format!("Stopping can end its {n} subagents too. Again within 5 seconds to stop"),
         };
@@ -414,6 +423,29 @@ impl App {
             self.park_draft();
             self.say("Stopping...");
         }
+    }
+
+    /// Whether this is a subagent at work that can be stopped by itself.
+    pub(super) fn can_be_stopped(&self) -> bool {
+        self.state == State::Working && self.child.as_ref().is_some_and(|c| c.can_cancel)
+    }
+
+    /// Stop the subagents that go on after their agent's turn.
+    pub(super) fn stop_children(&mut self) {
+        if !self.children.iter().any(App::can_be_stopped) {
+            return self.say("The subagents still working can't be stopped from here");
+        }
+        if !self.may_stop() {
+            return;
+        }
+        let mut ids = Vec::new();
+        for app in self.children.iter_mut().filter(|app| app.can_be_stopped()) {
+            app.cancel_panels();
+            app.park_draft();
+            ids.extend(app.child.as_ref().map(|c| c.id.clone()));
+        }
+        ids.into_iter().for_each(|id| self.send(ToAgent::CancelChild(id)));
+        self.say("Stopping...");
     }
 
     /// Whether what is typed goes nowhere, as nobody prompts a subagent.

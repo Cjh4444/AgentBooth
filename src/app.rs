@@ -1152,6 +1152,10 @@ impl App {
             }
             KeyCode::Esc if self.end_find() => {}
             KeyCode::Esc if self.state == State::Working => self.stop(),
+            // Its turn can end before its subagents do.
+            KeyCode::Esc if self.state == State::Idle && self.selection.is_none() && self.running() > 0 => {
+                self.stop_children();
+            }
             KeyCode::Esc => self.selection = None,
             KeyCode::Char('d') if ctrl && self.composer.text.is_empty() => self.quit = true,
             _ => {
@@ -2040,7 +2044,8 @@ impl App {
             (_, State::Idle) if self.child.is_some() => (self.card_state().label().into(), Color::Green),
             (_, State::Idle) if self.running() > 0 => {
                 let n = self.running();
-                (format!("{n} subagent{} working", if n == 1 { "" } else { "s" }), Color::Cyan)
+                let stop = if self.children.iter().any(Self::can_be_stopped) { " · esc to stop" } else { "" };
+                (format!("{n} subagent{} working{stop}", if n == 1 { "" } else { "s" }), Color::Cyan)
             }
             (_, State::Idle) => ("ready".into(), Color::Green),
             (_, State::Gone) => ("stopped".into(), Color::Red),
