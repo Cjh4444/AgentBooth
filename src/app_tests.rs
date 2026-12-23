@@ -988,6 +988,29 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
     assert!(!r.draw().join("\n").contains("Opus 5.6"), "the model may have changed");
 }
 
+#[test]
+fn an_agent_that_starts_without_models_says_so() {
+    let setting = |id: &str| {
+        json!({"id": id, "name": id, "category": id, "type": "select", "currentValue": "a",
+            "options": [{"value": "a", "name": "A"}]})
+    };
+    let start = |ids: &[&str]| {
+        let mut r = Rig::new(100, 20);
+        let options = serde_json::from_value(ids.iter().map(|id| setting(id)).collect()).unwrap();
+        r.app.agent_event(FromAgent::Ready { session: "s1".into(), options });
+        r
+    };
+    let said = |r: &mut Rig| r.draw().join("\n").matches("sent no list of models").count();
+    let mut r = start(&["mode"]);
+    assert_eq!(said(&mut r), 1);
+    r.run(":model");
+    assert_eq!(said(&mut r), 2);
+    assert!(!r.draw().join("\n").contains("There's no :model"));
+    for ids in [&["mode", "model"][..], &[]] {
+        assert_eq!(said(&mut start(ids)), 0, "{ids:?}");
+    }
+}
+
 #[tokio::test]
 async fn gemini_quota_shows_on_the_status_line_and_follows_model_changes() {
     let room = tempfile::tempdir().unwrap();

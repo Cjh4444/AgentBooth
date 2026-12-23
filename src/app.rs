@@ -543,6 +543,9 @@ impl App {
                 }
                 self.options = options;
                 self.sync_quota_model();
+                if let Some(text) = self.no_models() {
+                    self.transcript.push(Item::Notice(text));
+                }
                 self.state = State::Idle;
                 self.use_wanted_mode();
                 self.send_context();
@@ -1432,7 +1435,10 @@ impl App {
         }
         let found = self.options.iter().find(|o| setting_name(o) == name || o.id.to_string() == name);
         let Some((option, (id, choices, current))) = found.and_then(|o| Some((o, choices(o)?))) else {
-            self.say(&format!("There's no :{name} command"));
+            match self.no_models().filter(|_| name == "model") {
+                Some(text) => self.transcript.push(Item::Notice(text)),
+                None => self.say(&format!("There's no :{name} command")),
+            }
             return;
         };
         if value.is_empty() {
@@ -2042,6 +2048,18 @@ impl App {
         let label = choices.into_iter().find(|(_, v)| *v == current).map_or_else(|| current.clone(), |(l, _)| l);
         let label = label.split(" - ").next().unwrap_or_default().to_owned();
         Some((current, label))
+    }
+
+    /// What to say when the agent sent its settings but no model. `agy` does
+    /// that when Google can't be reached as it starts, and then fails every prompt.
+    fn no_models(&self) -> Option<String> {
+        let has = |c| self.options.iter().any(|o| o.category.as_ref() == Some(&c));
+        (has(SessionConfigOptionCategory::Mode) && !has(SessionConfigOptionCategory::Model)).then(|| {
+            format!(
+                "{} sent no list of models, so :model is off and prompts may fail. Its service may have been down when it started. To try again, start another with :new.",
+                self.agent
+            )
+        })
     }
 
     fn sync_quota_model(&mut self) {
