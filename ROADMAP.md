@@ -11,6 +11,4 @@ Still to check with real agents:
 3. **What esc does to Claude's subagents.** Known only from the adapter's code (0.118.1): stopping the agent ends the subagents it waits for, and background ones go on.
 4. **Resuming a session whose subagents were running.**
 
-Undecided: whether a long approval must be scrolled to its end before it can be accepted.
-
-Not planned: sharp image previews in iTerm. The block previews are good enough for now.
+Not planned: sharp image previews in iTerm, as the block previews are good enough for now. Making the user scroll to the end of a long approval before accepting it: booth shows it all, and reading it is up to them (decided 2026-12-22).
