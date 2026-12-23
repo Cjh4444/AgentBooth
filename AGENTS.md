@@ -18,4 +18,4 @@ A native Rust TUI that runs any ACP agent, showing one agent per terminal window
 
 What comes next is in `ROADMAP.md`. Update it when something ships.
 
-When a security risk comes up, log it in `~/llm-wiki/wiki/analyses/security-notes.md`, following the wiki's `AGENTS.md`.
+When a security risk comes up, log it in `~/llm-wiki/wiki/projects/booth/booth-security-notes.md`, following the wiki's `AGENTS.md`.
