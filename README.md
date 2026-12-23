@@ -27,7 +27,7 @@ Both start in `auto` mode if the agent offers it. When you quit, booth prints th
 
 `:new gemini` starts another agent in this window and shows it; `:new` alone starts another of the same kind. `:new gemini reviewer` also names it `reviewer`, under the same rules as `:name`; if the name is taken or not allowed, nothing starts. The others keep working, and the status line says when one of them needs you. `:close` stops the one on screen. Closing the last one quits booth.
 
-← on an empty prompt opens a grid of the agents in this window:
+ctrl+t opens a grid of the agents in this window, and so does ← with the cursor at the start of the prompt. Each agent keeps its own unsent prompt.
 
 | Key | In the grid |
 |---|---|
@@ -96,7 +96,7 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | enter | send |
 | shift+enter or ctrl+j | new line |
 | esc | stop the agent |
-| ← on an empty prompt | all agents in this window |
+| ctrl+t, or ← at the start of the prompt | all agents in this window |
 | ↑ on an empty prompt | take back the newest queued message, or an earlier prompt |
 | ctrl+o | open or fold all tool calls (click one to open just that) |
 | ctrl+c twice | quit |

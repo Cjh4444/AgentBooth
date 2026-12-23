@@ -20,6 +20,11 @@ pub struct Composer {
 }
 
 impl Composer {
+    /// Whether no movement goes further left, as in an empty prompt.
+    pub fn at_start(&self) -> bool {
+        self.cursor == 0
+    }
+
     pub fn set(&mut self, text: String) {
         self.cursor = text.len();
         self.text = text;

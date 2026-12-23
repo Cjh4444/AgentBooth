@@ -171,7 +171,7 @@ impl Agents {
         }
         if self.shown().typing() {
             let name = self.get(id).name().to_owned();
-            return self.shown().say(&format!("{name} has started · ← on an empty prompt shows it"));
+            return self.shown().say(&format!("{name} has started · ctrl+t shows it"));
         }
         self.show(id);
     }
@@ -190,7 +190,7 @@ impl Agents {
             if seen == old {
                 self.show_new(new);
             }
-            return self.shown().say(&format!("{name} has new work, so both stay open · ← shows all"));
+            return self.shown().say(&format!("{name} has new work, so both stay open · ctrl+t shows all"));
         }
         self.list.swap(from, to);
         let gone = self.list.remove(from);
