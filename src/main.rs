@@ -333,6 +333,7 @@ fn start(
     });
     let Launch { agent, resume, folder: cwd, .. } = launch;
     let mut app = app::App::new(agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    app.quota = status::Quota::for_agent(&config.command, &cwd);
     app.context = context.filter(|_| resume.is_none());
     app.resumed = resume.clone();
     app.attach.events = Some(event_tx.clone());

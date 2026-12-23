@@ -900,6 +900,69 @@ fn the_status_line_wraps_and_names_the_model_behind_the_default() {
     assert!(!r.draw().join("\n").contains("Opus 5.6"), "the model may have changed");
 }
 
+#[tokio::test]
+async fn gemini_quota_shows_on_the_status_line_and_follows_model_changes() {
+    let room = tempfile::tempdir().unwrap();
+    let ran = room.path().join("ran");
+    let payload = json!({
+        "status": "SUCCESS",
+        "command": {"data": {"groups": [
+            {
+                "name": "Gemini Models",
+                "description": "Models within this group: Gemini Neon",
+                "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.6},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75}
+                ]
+            },
+            {
+                "name": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus 5.5",
+                "buckets": [
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.1}
+                ]
+            }
+        ]}}
+    });
+    let script = format!("touch '{}'; printf '%s' '{}'", ran.display(), payload.to_string().replace('\'', r"'\''"));
+    let options = |current: &str| -> Vec<SessionConfigOption> {
+        serde_json::from_value(json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": current, "options": [
+                {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}]}]))
+        .unwrap()
+    };
+
+    // Without the `usage` segment, the quota command never runs.
+    let mut hidden = Rig::new(80, 10);
+    let order: Vec<crate::status::Segment> = serde_json::from_value(json!(["agent", "model"])).unwrap();
+    hidden.app.status = Status::new(&order).unwrap();
+    hidden.app.quota = Some(crate::status::Quota::new(PathBuf::from("sh"), vec!["-c".into(), script.clone()]));
+    hidden.app.agent_event(FromAgent::Ready { session: "g0".into(), options: options("gemini-4-neon") });
+    hidden.app.poll_status();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!ran.exists());
+
+    // With `usage` enabled, Ready triggers a fetch and switching models switches the shown group at once.
+    let mut r = Rig::new(90, 12);
+    r.app.quota = Some(crate::status::Quota::new(PathBuf::from("sh"), vec!["-c".into(), script]));
+    r.app.agent_event(FromAgent::Ready { session: "g1".into(), options: options("gemini-4-neon") });
+    for _ in 0..500 {
+        r.app.poll_status();
+        if r.draw().join("\n").contains("[5h:25% 7d:40%]") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let screen = r.draw().join("\n");
+    assert!(screen.contains("Gemini Neon") && screen.contains("[5h:25% 7d:40%]"), "{screen}");
+
+    r.app.agent_event(FromAgent::Options(options("claude-opus-5-5")));
+    let switched = r.draw().join("\n");
+    assert!(switched.contains("Claude Opus 5.5") && switched.contains("[5h:90% 7d:0%]"), "{switched}");
+}
+
 #[test]
 fn reloading_keeps_the_session() {
     let room = tempfile::tempdir().unwrap();

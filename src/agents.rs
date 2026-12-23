@@ -445,8 +445,8 @@ impl Agents {
     }
 
     pub fn tick(&mut self) {
-        // The user's status commands run only for the line on screen.
-        self.shown().status.poll();
+        // The user's status commands and quota queries run only for the line on screen.
+        self.shown().poll_status();
         app::tick(&mut self.apps().collect::<Vec<_>>());
     }
 

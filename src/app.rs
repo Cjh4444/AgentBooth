@@ -41,7 +41,7 @@ use crate::{
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
     run,
-    status::{Status, compact, context_level, labelled},
+    status::{Quota, Status, compact, context_level, labelled},
     text::{Action, Row, Spans, clean, dim, lines, one_line, plain},
     thumb::strip,
     transcript::{Item, Point, Transcript},
@@ -178,6 +178,7 @@ pub struct App {
     pub title: String,
     usage: Option<(u64, u64)>,
     pub status: Status,
+    pub quota: Option<Quota>,
     cache: Cache,
     toast: Option<(String, Instant)>,
     quit_armed: Option<Instant>,
@@ -298,6 +299,7 @@ impl App {
             session: None,
             usage: None,
             status: Status::default(),
+            quota: None,
             cache: Cache::default(),
             toast: None,
             quit_armed: None,
@@ -530,10 +532,14 @@ impl App {
                 }
                 self.session = Some(session);
                 self.cache.due = true;
+                if let Some(quota) = &mut self.quota {
+                    quota.due = true;
+                }
                 if let Some(text) = self.greeting.take() {
                     self.transcript.push(Item::Notice(text));
                 }
                 self.options = options;
+                self.sync_quota_model();
                 self.state = State::Idle;
                 self.use_wanted_mode();
                 self.send_context();
@@ -579,6 +585,9 @@ impl App {
                 self.state = State::Idle;
                 self.steering.closed = false;
                 self.cache.due = true;
+                if let Some(quota) = &mut self.quota {
+                    quota.due = true;
+                }
                 self.read_branch();
                 // With subagents still at work, the last of them says so.
                 if self.own_turn && !matches!(result, Ok(StopReason::Cancelled)) && self.running() == 0 {
@@ -604,6 +613,7 @@ impl App {
                 // The next reply says which model it is now.
                 self.status.reported.model = None;
                 self.options = options;
+                self.sync_quota_model();
             }
             FromAgent::Failed(message) => self.transcript.push(Item::Error(message)),
             FromAgent::Exited(reason) => {
@@ -641,7 +651,10 @@ impl App {
                     .map(|c| (format!("/{}", one_line(&c.name)), one_line(&c.description)))
                     .collect();
             }
-            SessionUpdate::ConfigOptionUpdate(u) => self.options = u.config_options,
+            SessionUpdate::ConfigOptionUpdate(u) => {
+                self.options = u.config_options;
+                self.sync_quota_model();
+            }
             SessionUpdate::CurrentModeUpdate(u) => {
                 let mode = self.options.iter_mut().find(|o| o.category == Some(SessionConfigOptionCategory::Mode));
                 if let Some(SessionConfigKind::Select(s)) = mode.map(|o| &mut o.kind) {
@@ -1979,6 +1992,34 @@ impl App {
             lines.push("✉ Agents reached the message limit · :continue lets them go on".into());
         }
         lines
+    }
+
+    /// Poll user status commands and (when enabled) Gemini quota limits.
+    pub fn poll_status(&mut self) {
+        self.status.poll();
+        if self.child.is_none() && self.state != State::Gone && self.status.shows_usage() && self.quota.is_some() {
+            let model = self.current_model();
+            let model = model.as_ref().map(|(id, label)| (id.as_str(), label.as_str()));
+            if let Some(quota) = &mut self.quota {
+                quota.poll(&mut self.status.reported, model);
+            }
+        }
+    }
+
+    fn current_model(&self) -> Option<(String, String)> {
+        let option = self.options.iter().find(|o| o.category == Some(SessionConfigOptionCategory::Model))?;
+        let (_, choices, current) = choices(option)?;
+        let label = choices.into_iter().find(|(_, v)| *v == current).map_or_else(|| current.clone(), |(l, _)| l);
+        let label = label.split(" - ").next().unwrap_or_default().to_owned();
+        Some((current, label))
+    }
+
+    fn sync_quota_model(&mut self) {
+        if let Some(quota) = &self.quota {
+            let model = self.current_model();
+            let model = model.as_ref().map(|(id, label)| (id.as_str(), label.as_str()));
+            quota.apply(&mut self.status.reported, model);
+        }
     }
 
     /// One named part of the status line, if there's something to show.
