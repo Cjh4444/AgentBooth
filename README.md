@@ -18,8 +18,10 @@ booth has two agents built in. Each needs its own program on your `PATH`, alread
 
 | Command | Agent | Program it runs |
 |---|---|---|
-| `booth` or `booth claude` | Claude | `claude-agent-acp` |
+| `booth claude` | Claude | `claude-agent-acp` |
 | `booth gemini` | Gemini | `agy acp` |
+
+`booth` on its own always starts a new session. It opens a menu of these and the agents in your config, with the one you last started a new session with selected, so enter is enough. An agent whose program is missing is listed with the reason and can't be started. esc or ctrl+c quits without starting anything.
 
 Both start in `auto` mode if the agent offers it. When you quit, booth prints the command that picks the session up again (`cd -- <folder> && booth claude --resume <session>`).
 
@@ -43,7 +45,7 @@ After switching agents, enter, esc and ctrl+c are ignored for half a second, so 
 
 ## Find an earlier session
 
-`booth claude --resume` without a session lists earlier ones to choose from. Name the agent first: in `booth --resume gemini`, `gemini` is read as a session. Inside booth, `:resume` opens the same list and `:search <words>` searches it. The chosen session replaces the one in the window. If that would drop running work, queued prompts, an unsent review or an unsent prompt, booth asks you to press enter again.
+`booth --resume` lists earlier sessions of every agent to choose from, and opens the chosen one with the agent it belongs to. To open one you know, name its agent first, as in `booth gemini --resume <session>`: without an agent, booth takes the session to be Claude's, and in `booth --resume gemini`, `gemini` is read as a session. Inside booth, `:resume` opens the same list and `:search <words>` searches it. The chosen session replaces the one in the window. If that would drop running work, queued prompts, an unsent review or an unsent prompt, booth asks you to press enter again.
 
 | Key | In the list |
 |---|---|
@@ -62,7 +64,7 @@ Type `@` and part of a name to link a project file. The agent gets a link and re
 
 ## Name and message agents
 
-Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
+Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth claude --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
 
 Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives. booth approves its own messaging tools without asking you, except for a subagent, whose messages go out under its agent's name. Everything else the receiving agent wants to do still follows its own approvals.
 

@@ -102,6 +102,13 @@ pub fn default_path() -> Result<PathBuf> {
     Ok(crate::config::home()?.join(".local/share/booth/booth.db"))
 }
 
+/// The agents that had sessions in booth, the one that last started a new session first.
+pub fn agents_used(path: &Path) -> Result<Vec<String>> {
+    let db = crate::history::read_only(path)?;
+    let mut rows = db.prepare("SELECT agent FROM sessions GROUP BY agent ORDER BY MAX(id) DESC")?;
+    Ok(rows.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The git root, or the folder itself outside a repo.
 pub fn project(cwd: &Path) -> String {
     let mut git = Command::new("git");

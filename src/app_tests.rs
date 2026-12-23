@@ -595,6 +595,90 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
     crate::close(l.rig.app, l.agent).await;
 }
 
+/// Keys pressed in a menu before any agent runs.
+fn keys(codes: &[KeyCode]) -> UnboundedReceiver<Event> {
+    let (tx, input) = unbounded_channel();
+    codes.iter().for_each(|c| tx.send(Event::Key(KeyEvent::new(*c, KeyModifiers::NONE))).unwrap());
+    // Without more keys the menu ends as if the terminal had closed, so a test can't hang.
+    input
+}
+
+/// Start what was chosen, as a window does, with the mock as every agent's program.
+fn open_chosen(launch: Launch, store: &Path) -> Live {
+    let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
+    let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
+    let mut rig = Rig::new(80, 40);
+    let (app, events, agent) = crate::start(launch.prepare(config, store).unwrap(), None);
+    rig.app = app;
+    Live { rig, events, agent }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_chosen_in_the_menu_starts_and_is_selected_next_time() {
+    let room = tempfile::tempdir().unwrap();
+    let store = room.path().join("booth.db");
+    let menu = || {
+        let agents =
+            ["claude", "gemini", "qwen"].map(|a| (a.to_owned(), (a == "gemini").then(|| "Can't find it".into())));
+        crate::menu::Menu::new(agents.to_vec(), &crate::bus::agents_used(&store).unwrap_or_default())
+    };
+    let mut screen = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    for quit in [&[KeyCode::Esc, KeyCode::Enter][..], &[KeyCode::Down, KeyCode::Enter]] {
+        let chosen = crate::choose(&mut screen, &mut keys(quit), menu()).await.unwrap();
+        assert_eq!(chosen, None, "esc, or an agent that isn't installed");
+    }
+    assert!(!store.exists(), "nothing was started, or even registered");
+
+    let down = [KeyCode::Down, KeyCode::Down, KeyCode::Enter];
+    let agent = crate::choose(&mut screen, &mut keys(&down), menu()).await.unwrap().unwrap();
+    assert_eq!(agent, "qwen");
+    let mut l = open_chosen(Launch { agent, resume: None, name: None, folder: room.path().into() }, &store);
+    l.see("Auto").await;
+    assert_eq!(l.rig.app.agent, "qwen");
+    crate::close(l.rig.app, l.agent).await;
+
+    let next = crate::choose(&mut screen, &mut keys(&[KeyCode::Enter]), menu()).await.unwrap();
+    assert_eq!(next.as_deref(), Some("qwen"), "enter is enough");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_chosen_at_the_start_resumes_with_its_own_agent() {
+    use crate::picker::tests::{fake, hit};
+    let room = tempfile::tempdir().unwrap();
+    let store = room.path().join("booth.db");
+    // Only configured agents can be started, whatever the index says.
+    let can_open = |s: &crate::history::Session| {
+        crate::picker::check(s, &store)?;
+        anyhow::ensure!(s.agent == "gemini", "No agent called \"{}\"", s.agent);
+        Ok(())
+    };
+    let picker = || {
+        let (mut picker, asks) = fake("");
+        let evil = hit("sh -c \u{1b}[2Jboo", "old-2", "Evil \u{1b}]0;OWNED\u{7}title", room.path());
+        picker.found(vec![evil, hit("gemini", "old-1", "Old", room.path())]);
+        (picker, asks)
+    };
+    let mut screen = Terminal::new(TestBackend::new(70, 12)).unwrap();
+    let (list, _asks) = picker();
+    let refused = crate::pick(&mut screen, &mut keys(&[KeyCode::Enter]), list, can_open).await.unwrap();
+    assert!(refused.is_none());
+    let shown: String = screen.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(shown.contains("No agent called") && shown.contains("Evil title"), "{shown}");
+    assert!(!shown.contains('\u{1b}') && !shown.contains("[2J") && !shown.contains("OWNED"), "{shown}");
+    let (list, _asks) = picker();
+    let quit = [KeyCode::Down, KeyCode::Esc, KeyCode::Enter];
+    assert!(crate::pick(&mut screen, &mut keys(&quit), list, can_open).await.unwrap().is_none());
+
+    let (list, _asks) = picker();
+    let down = [KeyCode::Down, KeyCode::Enter];
+    let chosen = crate::pick(&mut screen, &mut keys(&down), list, can_open).await.unwrap().unwrap();
+    let mut l = open_chosen(chosen.into(), &store);
+    l.see("old answer").await;
+    assert_eq!(l.rig.app.agent, "gemini");
+    assert!(Bus::is_open(&store, "gemini", "old-1").unwrap());
+    crate::close(l.rig.app, l.agent).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_usage_limit_on_the_wire_makes_a_handoff_use_the_fallback() {
     let (room, _a, mut b) = pair();
