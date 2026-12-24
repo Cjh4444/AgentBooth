@@ -86,7 +86,10 @@ fn find(config: Config, name: &str) -> Result<AgentConfig> {
         Some(a) => Ok(a.clone()),
         None => {
             let known: Vec<_> = config.agents.keys().map(String::as_str).collect();
-            bail!("No agent called \"{name}\". Configured agents: {}.", known.join(", "))
+            bail!(
+                "No agent called \"{name}\", and no model found by that name so far. Configured agents: {}.",
+                known.join(", ")
+            )
         }
     }
 }

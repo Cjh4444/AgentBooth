@@ -1,4 +1,4 @@
-//! The menu that chooses which agent a window starts with.
+//! The menu that chooses which agent or model a window starts with.
 
 use ratatui::{
     Frame,
@@ -8,22 +8,28 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::text::{dim, one_line};
+use crate::{
+    models::Model,
+    text::{dim, one_line},
+};
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Open,
     Close,
-    Start(String),
+    /// An agent, and the id of its model if the user chose one.
+    Start(String, Option<String>),
 }
 
 pub struct Menu {
     /// Every configured agent, and why it can't be started, if it can't.
     agents: Vec<(String, Option<String>)>,
+    /// Listed below them, in the order they were found, so that nothing moves under the pointer.
+    models: Vec<Model>,
     selected: usize,
     /// Whether the user tried to start one that can't be.
     refused: bool,
-    /// Where the list is on the screen, and the first agent in it.
+    /// Where the list is on the screen, and the first row in it.
     list: Rect,
     top: usize,
 }
@@ -33,16 +39,29 @@ impl Menu {
     pub fn new(agents: Vec<(String, Option<String>)>, used: &[String]) -> Self {
         let find = |name: &str| agents.iter().position(|(a, _)| a == name);
         let selected = used.iter().find_map(|u| find(u)).or_else(|| find("claude")).unwrap_or(0);
-        Self { agents, selected, refused: false, list: Rect::ZERO, top: 0 }
+        Self { agents, models: Vec::new(), selected, refused: false, list: Rect::ZERO, top: 0 }
+    }
+
+    /// Add the models that aren't listed yet.
+    pub fn found(&mut self, models: &[Model]) {
+        let new: Vec<Model> = models.iter().filter(|m| !self.models.contains(m)).cloned().collect();
+        self.models.extend(new);
+    }
+
+    fn len(&self) -> usize {
+        self.agents.len() + self.models.len()
     }
 
     fn step(&mut self, by: isize) {
-        self.selected = self.selected.saturating_add_signed(by).min(self.agents.len().saturating_sub(1));
+        self.selected = self.selected.saturating_add_signed(by).min(self.len().saturating_sub(1));
     }
 
     fn start(&mut self) -> Outcome {
+        if let Some(model) = self.selected.checked_sub(self.agents.len()).and_then(|i| self.models.get(i)) {
+            return Outcome::Start(model.agent.clone(), Some(model.id.clone()));
+        }
         match self.agents.get(self.selected) {
-            Some((name, None)) => Outcome::Start(name.clone()),
+            Some((name, None)) => Outcome::Start(name.clone(), None),
             _ => {
                 self.refused = true;
                 Outcome::Open
@@ -73,7 +92,7 @@ impl Menu {
                     if clicked == self.selected {
                         return self.start();
                     }
-                    if clicked < self.agents.len() {
+                    if clicked < self.len() {
                         self.selected = clicked;
                     }
                 }
@@ -91,15 +110,17 @@ impl Menu {
         self.list = list;
         self.top = (self.selected + 1).saturating_sub(list.height.into());
         frame.render_widget(Line::styled("Start a new session with", Style::new().add_modifier(Modifier::BOLD)), head);
-        for ((i, (name, problem)), y) in self.agents.iter().enumerate().skip(self.top).zip(list.y..list.bottom()) {
+        let agents = self.agents.iter().map(|(name, problem)| (name, problem.as_ref()));
+        let rows = agents.chain(self.models.iter().map(|m| (&m.name, Some(&m.agent))));
+        for ((i, (name, about)), y) in rows.enumerate().skip(self.top).zip(list.y..list.bottom()) {
             let on = i == self.selected;
-            let style = match problem {
-                Some(_) => dim(),
-                None if on => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                None => Style::new(),
+            let style = match about {
+                Some(_) if i < self.agents.len() => dim(),
+                _ if on => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                _ => Style::new(),
             };
             let mut row = vec![Span::styled(format!("{} {}", if on { "❯" } else { " " }, one_line(name)), style)];
-            row.extend(problem.as_ref().map(|p| Span::styled(format!(" · {}", one_line(p)), dim())));
+            row.extend(about.map(|p| Span::styled(format!(" · {}", one_line(p)), dim())));
             frame.render_widget(Line::from(row), Rect { y, height: 1, ..list });
         }
         let (text, style) = if self.refused {
@@ -140,9 +161,13 @@ mod tests {
     #[test]
     fn the_last_agent_used_is_selected_if_it_is_still_configured() {
         let started = |used: &[&str]| press(&mut menu(used), KeyCode::Enter);
-        assert_eq!(started(&[]), Outcome::Start("claude".into()));
-        assert_eq!(started(&["x\u{1b}[2J", "claude"]), Outcome::Start("x\u{1b}[2J".into()));
-        assert_eq!(started(&["rm -rf /", "../claude"]), Outcome::Start("claude".into()), "stored text is never run");
+        assert_eq!(started(&[]), Outcome::Start("claude".into(), None));
+        assert_eq!(started(&["x\u{1b}[2J", "claude"]), Outcome::Start("x\u{1b}[2J".into(), None));
+        assert_eq!(
+            started(&["rm -rf /", "../claude"]),
+            Outcome::Start("claude".into(), None),
+            "stored text is never run"
+        );
         assert_eq!(press(&mut Menu::new(Vec::new(), &[]), KeyCode::Enter), Outcome::Open);
         let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(menu(&[]).input(ctrl_c), Outcome::Close);
@@ -164,7 +189,24 @@ mod tests {
         assert_eq!(m.input(Event::Mouse(click(3))), Outcome::Open, "a click on it");
         assert_eq!(m.input(Event::Mouse(click(6))), Outcome::Open, "a click below the list");
         assert_eq!(m.input(Event::Mouse(click(2))), Outcome::Open, "one click selects");
-        assert_eq!(m.input(Event::Mouse(click(2))), Outcome::Start("claude".into()));
+        assert_eq!(m.input(Event::Mouse(click(2))), Outcome::Start("claude".into(), None));
+    }
+
+    #[test]
+    fn models_are_added_below_the_agents_and_start_with_their_own() {
+        let model = |agent: &str, id: &str, name: &str| Model { agent: agent.into(), id: id.into(), name: name.into() };
+        let mut m = menu(&["x\u{1b}[2J"]);
+        let mut found = vec![model("claude", "opus", "Opus")];
+        m.found(&found);
+        found.push(model("x\u{1b}[2J", "$(rm)", "Odd"));
+        m.found(&found);
+        let shown = rows(&mut m, 60, 9).join("\n");
+        assert!(shown.contains("❯ x ") && shown.contains("  Opus · claude") && !shown.contains("[2J"), "{shown}");
+        assert_eq!(shown.matches("Opus").count(), 1);
+        press(&mut m, KeyCode::Down);
+        assert_eq!(press(&mut m, KeyCode::Enter), Outcome::Start("claude".into(), Some("opus".into())));
+        (0..5).for_each(|_| _ = press(&mut m, KeyCode::Down));
+        assert_eq!(press(&mut m, KeyCode::Enter), Outcome::Start("x\u{1b}[2J".into(), Some("$(rm)".into())));
     }
 
     #[test]

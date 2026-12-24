@@ -23,6 +23,8 @@ pub struct Launch {
     pub resume: Option<String>,
     /// What to call it, instead of the name it had or a default one.
     pub name: Option<String>,
+    /// The id of the model a new session starts with, instead of the agent's default.
+    pub model: Option<String>,
     pub folder: PathBuf,
 }
 
@@ -31,31 +33,42 @@ pub type Prepared = (Launch, AgentConfig, Result<Bus, String>);
 
 impl From<Session> for Launch {
     fn from(s: Session) -> Self {
-        Self { agent: s.agent, resume: Some(s.id), name: None, folder: s.folder }
+        Self { agent: s.agent, resume: Some(s.id), name: None, model: None, folder: s.folder }
     }
 }
 
 impl Launch {
     /// `SESSION`, or `AGENT=SESSION[@FOLDER]`. With `+NAME` in place of the session, or
-    /// nothing, it starts a new one. No session id or name holds a `=`, `@` or `+`.
+    /// nothing, it starts a new one, which `+MODEL` after that sets the model of. No session
+    /// id or name holds a `=`, `@` or `+`, and no model id an `@/`.
     fn parse(spec: &str, agent: &str, cwd: &Path) -> Result<Self> {
         let Some((agent, rest)) = spec.split_once('=') else {
-            return Ok(Self { agent: agent.into(), resume: Some(spec.into()), name: None, folder: cwd.into() });
+            let resume = Some(spec.into());
+            return Ok(Self { agent: agent.into(), resume, name: None, model: None, folder: cwd.into() });
         };
-        let (what, folder) = rest.split_once('@').map_or((rest, cwd), |(what, folder)| (what, Path::new(folder)));
-        let (resume, name) = match what.strip_prefix('+') {
-            Some(name) => (None, Some(name.to_owned())),
-            None => (Some(what.to_owned()).filter(|id| !id.is_empty()), None),
+        // The folder starts with a `/`, and a model's id may hold an `@`.
+        let at = rest.find("@/").or_else(|| rest.find('@').filter(|_| !rest.starts_with('+')));
+        let (what, folder) = at.map_or((rest, cwd), |at| (&rest[..at], Path::new(&rest[at + 1..])));
+        let (resume, name, model) = match what.strip_prefix('+').map(|new| (new, new.split_once('+'))) {
+            Some((_, Some((name, model)))) => {
+                (None, Some(name.to_owned()).filter(|n| !n.is_empty()), Some(model.to_owned()))
+            }
+            Some((name, None)) => (None, Some(name.to_owned()), None),
+            None => (Some(what.to_owned()).filter(|id| !id.is_empty()), None, None),
         };
         name.as_deref().map_or(Ok(()), bus::valid_name)?;
         ensure!(resume.as_deref().is_none_or(valid_id), "\"{}\" isn't a session id", one_line(what));
         ensure!(folder.is_absolute(), "\"{}\" isn't a full path", one_line(&folder.to_string_lossy()));
-        Ok(Self { agent: agent.into(), resume, name, folder: folder.into() })
+        Ok(Self { agent: agent.into(), resume, name, model, folder: folder.into() })
     }
 
     fn spec(&self, cwd: &Path) -> String {
-        let name = self.name.as_ref().map(|n| format!("+{n}"));
-        let what = self.resume.clone().or(name).unwrap_or_default();
+        let new = match (&self.name, &self.model) {
+            (name, Some(model)) => format!("+{}+{model}", name.as_deref().unwrap_or_default()),
+            (Some(name), None) => format!("+{name}"),
+            (None, None) => String::new(),
+        };
+        let what = self.resume.clone().unwrap_or(new);
         let folder = if self.folder == cwd { String::new() } else { format!("@{}", self.folder.display()) };
         format!("{}={what}{folder}", self.agent)
     }
@@ -168,7 +181,7 @@ pub fn read(
     let agent = agent.unwrap_or("claude");
     let mut list = resume.iter().map(|spec| Launch::parse(spec, agent, cwd)).collect::<Result<Vec<_>>>()?;
     if list.is_empty() {
-        list.push(Launch { agent: agent.into(), resume: None, name: None, folder: cwd.into() });
+        list.push(Launch { agent: agent.into(), resume: None, name: None, model: None, folder: cwd.into() });
     }
     if let Some(name) = name {
         ensure!(list.len() == 1, "--name is for one agent. With several, use :name in each");
@@ -186,7 +199,9 @@ pub fn read(
 /// The arguments `read` turns back into this, for a booth started in the folder of the one shown.
 pub fn write(list: &[Launch], shown: usize) -> Result<Vec<String>> {
     let cwd = &list[shown].folder;
-    if let [one] = list {
+    if let [one] = list
+        && one.model.is_none()
+    {
         let (flag, value) = if one.resume.is_some() { ("--resume", &one.resume) } else { ("--name", &one.name) };
         let mut args = vec![one.agent.clone()];
         args.extend(value.iter().flat_map(|v| [flag.to_owned(), v.clone()]));
@@ -208,6 +223,7 @@ mod tests {
             agent: agent.into(),
             resume: resume.map(Into::into),
             name: name.map(Into::into),
+            model: None,
             folder: folder.into(),
         }
     }
@@ -238,8 +254,11 @@ mod tests {
 
     #[test]
     fn several_agents_survive_a_reload_in_order() {
+        let on = |model: &str, launch| Launch { model: Some(model.into()), ..launch };
         let list = [
             launch("claude", Some("a:1"), None, "/here"),
+            on("opus[1m]", launch("claude", None, None, "/here")),
+            on("x/y+z@2026=1 (High)", launch("gemini", None, Some("critic"), "/there")),
             launch("gemini", None, Some("helper"), "/here"),
             launch("my agent", None, None, "/a=b@c d"),
             launch("gemini", Some("a:1"), None, "/else where"),
@@ -250,6 +269,10 @@ mod tests {
             let cli = <crate::Cli as clap::Parser>::parse_from([&["booth"], &args[..]].concat());
             let back = read(cli.agent.as_deref(), &cli.resume, None, cli.show, &list[shown].folder).unwrap();
             assert_eq!(back, Some((list.to_vec(), shown)), "{args:?}");
+        }
+        for one in [launch("claude", None, Some("x"), "/here"), on("a@b", launch("claude", None, None, "/here"))] {
+            let args = write(std::slice::from_ref(&one), 0).unwrap();
+            assert_eq!(cli(&args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap(), Some((vec![one], 0)));
         }
         let mixed = cli(&["claude", "--resume", "a", "--resume", "gemini=b"]).unwrap().unwrap().0;
         assert_eq!(mixed, [launch("claude", Some("a"), None, "/here"), launch("gemini", Some("b"), None, "/here")]);

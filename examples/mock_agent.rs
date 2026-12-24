@@ -1,6 +1,7 @@
 //! A scripted ACP agent for tests. It speaks raw JSON so it can misbehave.
 //! The first word of a prompt picks what it does. With the argument `steering`, it takes
-//! messages while it works, and their first word picks how it answers.
+//! messages while it works, and their first word picks how it answers. With `models` it offers
+//! models, with `stubborn` it also refuses to change them, and with `signed-out` it starts no session.
 
 use std::{
     io::{BufRead, Write, stdin, stdout},
@@ -93,7 +94,22 @@ fn mode(current: &str) -> Value {
         {"value": "auto", "name": "Auto"}, {"value": "bypassPermissions", "name": "Bypass"}]}])
 }
 
+fn has(arg: &str) -> bool {
+    std::env::args().any(|a| a == arg)
+}
+
+fn options(current: &str, model: &str) -> Value {
+    let mut all = mode(current);
+    if let (true, Some(all)) = (has("models"), all.as_array_mut()) {
+        all.push(json!({"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+            "options": [{"value": "default", "name": "Default (recommended)", "description": "The usual one"},
+                {"value": "opus", "name": "Opus", "description": "The big one"}]}));
+    }
+    all
+}
+
 fn main() {
+    let (mut now, mut model) = ("default".to_owned(), "default".to_owned());
     // The prompt waiting for an answer or a cancel.
     let mut turn: Option<Value> = None;
     let mut server = Value::Null;
@@ -111,12 +127,16 @@ fn main() {
             Some("initialize") => {
                 kids_ok = m["params"]["clientCapabilities"]["subagents"].is_object();
                 reply(json!({"protocolVersion": 1,
-                    "_meta": {"steering": {"supported": std::env::args().any(|a| a == "steering")}},
+                    "_meta": {"steering": {"supported": has("steering")}},
                     "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}}));
+            }
+            Some("session/new") if has("signed-out") => {
+                let error = json!({"code": -32000, "message": "Authentication required for me@example.com"});
+                send(json!({"jsonrpc": "2.0", "id": m["id"], "error": error}));
             }
             Some("session/new") => {
                 server = m["params"]["mcpServers"][0].clone();
-                reply(json!({"sessionId": session(), "configOptions": mode("default")}));
+                reply(json!({"sessionId": session(), "configOptions": options(&now, &model)}));
                 update(json!({"sessionUpdate": "available_commands_update",
                     "availableCommands": [{"name": "review", "description": "Review changes"}]}));
             }
@@ -126,10 +146,20 @@ fn main() {
                     json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old question"}}),
                 );
                 say("old answer");
-                reply(json!({"configOptions": mode("default")}));
+                reply(json!({"configOptions": options(&now, &model)}));
             }
             Some("session/set_config_option") => {
-                reply(json!({"configOptions": mode(m["params"]["value"].as_str().unwrap_or("default"))}));
+                let value = m["params"]["value"].as_str().unwrap_or("default").to_owned();
+                if m["params"]["configId"] != "model" {
+                    now = value;
+                } else if has("stubborn") {
+                    let error = json!({"code": -32602, "message": "not on\u{1b}]0;OWNED\u{7} your plan"});
+                    send(json!({"jsonrpc": "2.0", "id": m["id"], "error": error}));
+                    continue;
+                } else {
+                    model = value;
+                }
+                reply(json!({"configOptions": options(&now, &model)}));
             }
             // Stops the turn and the subagents it waits for, or only the subagent it names.
             Some("session/cancel") => {
@@ -199,6 +229,10 @@ fn main() {
                         send(
                             json!({"jsonrpc": "2.0", "id": turn.take(), "result": {"stopReason": "end_turn", "usage": usage}}),
                         );
+                    }
+                    "which" => {
+                        say(&format!("this is {model}"));
+                        end(&mut turn, "end_turn");
                     }
                     // Shows what the prompt was made of.
                     "blocks" => {

@@ -122,7 +122,7 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | `:review`, `:review <file>` | comment on the last message, or a file |
 | `:messages`, `:messages <words>` | what agents said to each other |
 | `:resume`, `:search <words>` | open an earlier session in this window |
-| `:new`, `:new <agent>`, `:new <agent> <name>` | start another agent in this window, under a name if you give one |
+| `:new`, `:new <agent>`, `:new <model>`, `:new <model> <name>` | start another agent in this window, under a name if you give one |
 | `:close` | stop the agent on screen |
 | `:handoff <name>` | send a summary of this work to another agent |
 | `:name <name>` | rename this agent |
