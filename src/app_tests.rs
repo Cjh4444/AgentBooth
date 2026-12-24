@@ -7,6 +7,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::*;
 use crate::agents::{Agents, Losing, Tagged};
 
+#[path = "app/switch_tests.rs"]
+mod switch;
+
 struct Rig {
     app: App,
     sent: UnboundedReceiver<ToAgent>,
@@ -131,6 +134,78 @@ fn dragging_copies_text_without_wraps_or_borders() {
     r.mouse(MouseEventKind::Drag(MouseButton::Left), 38, end);
     r.mouse(MouseEventKind::Up(MouseButton::Left), 38, end);
     assert_eq!(*r.copied.borrow(), [format!("{long}\nlast")]);
+}
+
+#[test]
+fn the_mouse_selects_copies_and_scrolls_in_the_prompt() {
+    let mut r = Rig::new(40, 24);
+    r.say("an answer");
+    let long = "word ".repeat(12) + "end";
+    r.app.input(Event::Paste(long.clone()));
+    let screen = r.draw();
+    let ((x, y), (to, end)) = (find(&screen, "word"), find(&screen, "end"));
+    assert!(end > y, "it wraps");
+    r.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    r.mouse(MouseEventKind::Drag(MouseButton::Left), to + 2, end);
+    r.mouse(MouseEventKind::Up(MouseButton::Left), to + 2, end);
+    assert_eq!(*r.copied.borrow(), [long]);
+    assert!(r.draw().last().unwrap().contains("Copied"));
+    assert!(r.screen.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED));
+    r.kind("new");
+    assert_eq!(r.app.composer.text, "new");
+    r.click("ew");
+    r.kind("-");
+    assert_eq!((r.app.composer.text.as_str(), r.copied.borrow().len()), ("n-ew", 1));
+    // Selecting in the conversation lets go of the prompt.
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+    r.click("an answer");
+    r.kind("+");
+    assert_eq!(r.app.composer.text, "n+-ew");
+
+    r.app.composer.set((0..30).map(|n| format!("line {n}\n")).collect());
+    let (x, y) = find(&r.draw(), "line 29");
+    (0..20).for_each(|_| r.mouse(MouseEventKind::ScrollUp, x, y));
+    assert!(r.draw().join("").contains("line 0 "));
+    r.kind("!");
+    assert!(r.draw().join("").contains("line 29"), "typing shows the cursor again");
+}
+
+#[test]
+fn the_mouse_in_the_prompt_never_answers_what_is_asked() {
+    let everywhere = |r: &mut Rig, text: &str| {
+        let (_, y) = find(&r.draw(), text);
+        // Past the wait that ignores what was meant for something else.
+        std::thread::sleep(Duration::from_millis(550));
+        for (x, y) in (y - 1..=y + 1).flat_map(|y| (0..80).map(move |x| (x, y))) {
+            r.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+            r.mouse(MouseEventKind::Drag(MouseButton::Left), 79 - x, y);
+            r.mouse(MouseEventKind::Up(MouseButton::Left), 79 - x, y);
+        }
+    };
+    let mut r = Rig::new(80, 24);
+    r.kind("1 unsent");
+    let answer = r.ask("rm -rf build");
+    everywhere(&mut r, "1 unsent");
+    assert!(answer.try_recv().is_err() && r.app.panels.len() == 1);
+    assert!(r.copied.borrow().is_empty(), "keys go to the approval, so the prompt doesn't take the mouse either");
+    r.app.cancel_panels();
+
+    let answer = r.ask_plan("# Plan");
+    std::thread::sleep(Duration::from_millis(550));
+    r.press(KeyCode::Esc);
+    everywhere(&mut r, "1 unsent");
+    assert!(answer.try_recv().is_err() && r.app.panels.len() == 1);
+    r.app.cancel_panels();
+
+    let (tx, answer) = std::sync::mpsc::channel();
+    let schema = json!({"properties": {"q": {"type": "string", "title": "Which?", "enum": ["red", "blue"]}}});
+    let reply = Box::new(move |a| tx.send(a).unwrap());
+    r.app.agent_event(FromAgent::Question { message: "Which?".into(), schema, reply });
+    r.kind("mine");
+    everywhere(&mut r, "mine");
+    assert!(answer.try_recv().is_err() && r.app.panels.len() == 1);
+    assert!(r.copied.borrow().contains(&"mine".into()), "an answer can be selected");
+    assert_eq!(r.app.draft.as_deref(), Some("1 unsent"));
 }
 
 #[test]
@@ -526,7 +601,7 @@ impl Live {
         let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
         let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
         let config = crate::config::AgentConfig { command, mode: None };
-        let agent = tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, rx, tx));
+        let agent = tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, None, rx, tx));
         Self { rig, events, agent }
     }
     async fn see(&mut self, text: &str) -> String {
@@ -560,7 +635,7 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
     let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
     let open = |resume: Option<&str>| {
         let (agent, folder) = ("mock".into(), room.path().into());
-        let launch = Launch { agent, resume: resume.map(Into::into), name: None, folder };
+        let launch = Launch { agent, resume: resume.map(Into::into), name: None, model: None, folder };
         let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
         let ready = launch.prepare(config, &store).unwrap();
         // Before the agent: it could inherit the pipe of the `git` this runs, and keep it open.
@@ -622,23 +697,25 @@ async fn the_agent_chosen_in_the_menu_starts_and_is_selected_next_time() {
             ["claude", "gemini", "qwen"].map(|a| (a.to_owned(), (a == "gemini").then(|| "Can't find it".into())));
         crate::menu::Menu::new(agents.to_vec(), &crate::bus::agents_used(&store).unwrap_or_default())
     };
+    let none = || crate::models::tests::models(&[]);
     let mut screen = Terminal::new(TestBackend::new(60, 10)).unwrap();
     for quit in [&[KeyCode::Esc, KeyCode::Enter][..], &[KeyCode::Down, KeyCode::Enter]] {
-        let chosen = crate::choose(&mut screen, &mut keys(quit), menu()).await.unwrap();
+        let chosen = crate::choose(&mut screen, &mut keys(quit), menu(), &mut none()).await.unwrap();
         assert_eq!(chosen, None, "esc, or an agent that isn't installed");
     }
     assert!(!store.exists(), "nothing was started, or even registered");
 
     let down = [KeyCode::Down, KeyCode::Down, KeyCode::Enter];
-    let agent = crate::choose(&mut screen, &mut keys(&down), menu()).await.unwrap().unwrap();
-    assert_eq!(agent, "qwen");
-    let mut l = open_chosen(Launch { agent, resume: None, name: None, folder: room.path().into() }, &store);
+    let (agent, model) = crate::choose(&mut screen, &mut keys(&down), menu(), &mut none()).await.unwrap().unwrap();
+    assert_eq!((agent.as_str(), model), ("qwen", None));
+    let mut l =
+        open_chosen(Launch { agent, resume: None, name: None, model: None, folder: room.path().into() }, &store);
     l.see("Auto").await;
     assert_eq!(l.rig.app.agent, "qwen");
     crate::close(l.rig.app, l.agent).await;
 
-    let next = crate::choose(&mut screen, &mut keys(&[KeyCode::Enter]), menu()).await.unwrap();
-    assert_eq!(next.as_deref(), Some("qwen"), "enter is enough");
+    let next = crate::choose(&mut screen, &mut keys(&[KeyCode::Enter]), menu(), &mut none()).await.unwrap();
+    assert_eq!(next, Some(("qwen".into(), None)), "enter is enough");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -844,6 +921,32 @@ fn an_approval_that_was_hidden_ignores_the_first_keys_after_it_shows() {
         r.press(KeyCode::Char('1'));
         assert_eq!(answer.try_recv().unwrap().as_deref(), Some("y"), "way {way}");
     }
+}
+
+#[tokio::test]
+async fn messages_open_over_the_agent_and_never_answer_its_approval() {
+    let room = tempfile::tempdir().unwrap();
+    let path = room.path().join("booth.db");
+    let (mut a, mut b) = (Rig::new(80, 24), Rig::new(80, 24));
+    on_bus(&mut a, &path, "claude");
+    on_bus(&mut b, &path, "gemini");
+    a.app.bus.as_mut().unwrap().send("gemini", "task", "look at the parser", None).unwrap();
+    a.kind(":messages parser");
+    a.press(KeyCode::Enter);
+    let mut screen = String::new();
+    while !screen.contains("claude: look at the parser") {
+        let news = tokio::time::timeout(Duration::from_secs(10), a.app.search_results());
+        news.await.unwrap_or_else(|_| panic!("nothing came:\n{screen}"));
+        screen = a.draw().join("\n");
+    }
+    let answer = a.ask("rm -rf build");
+    std::thread::sleep(Duration::from_millis(550));
+    a.press(KeyCode::Char('1'));
+    assert!(a.draw().join("\n").contains("The agent needs an answer"));
+    a.press(KeyCode::Esc);
+    assert!(a.draw().join("\n").contains("rm -rf build"));
+    a.press(KeyCode::Char('1'));
+    assert!(answer.try_recv().is_err(), "it only just came on screen");
 }
 
 #[test]
@@ -1943,34 +2046,35 @@ async fn work_that_came_after_a_session_was_picked_keeps_the_agent_open() {
 fn new_and_close_are_offered_and_only_ask_the_window() {
     let mut r = Rig::new(100, 40);
     r.app.kinds = ["claude", "mock", "x\u{1b}[2J"].map(Into::into).to_vec();
+    let asked = |r: &mut Rig| r.app.new.take().map(|l| (l.agent, l.name));
     r.kind(":new");
     let names = |r: &Rig| r.app.completions().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
     assert_eq!(names(&r), [":new", ":new mock", ":new claude", ":new x"]);
     r.press(KeyCode::Enter);
-    assert_eq!(r.app.new.take(), Some(("mock".into(), None)), "the same kind");
+    assert_eq!(asked(&mut r), Some(("mock".into(), None)), "the same kind");
     r.kind(":new cl");
     r.press(KeyCode::Enter);
-    assert_eq!(r.app.new.take(), Some(("claude".into(), None)));
+    assert_eq!(asked(&mut r), Some(("claude".into(), None)));
     r.run(":new gemini  reviewer");
-    assert_eq!(r.app.new.take(), Some(("gemini".into(), Some("reviewer".into()))));
+    assert_eq!(asked(&mut r), Some(("gemini".into(), Some("reviewer".into()))));
     r.kind(":new gemini rev");
     assert!(names(&r).is_empty(), "nothing in the way of a name");
     r.press(KeyCode::Enter);
-    assert_eq!(r.app.new.take(), Some(("gemini".into(), Some("rev".into()))));
+    assert_eq!(asked(&mut r), Some(("gemini".into(), Some("rev".into()))));
     let rules = "Couldn't do that: names are 1 to 24 lowercase letters, digits or dashes";
     for (line, why) in [
         (":new mock Reviewer", rules),
         (":new mock \u{1b}]0;OWNED\u{7}", rules),
         (":new mock a234567890123456789012345", rules),
-        (":new mock reviewer too", "Use :new, an agent and at most one name"),
-        (":new rm -rf /", "Use :new, an agent and at most one name"),
+        (":new mock reviewer too", "Use :new, an agent or a model, and at most one name"),
+        (":new rm -rf /", "Use :new, an agent or a model, and at most one name"),
     ] {
         r.run(line);
-        assert_eq!((r.app.new.take(), r.app.toast()), (None, Some(why)), "{line:?}");
+        assert_eq!((asked(&mut r), r.app.toast()), (None, Some(why)), "{line:?}");
     }
     r.run(":new /bin/rm");
-    let (asked, _) = r.app.new.take().unwrap();
-    assert!(config::agent(&asked).is_err(), "what is typed is a name to look up, never a command");
+    let (typed, _) = asked(&mut r).unwrap();
+    assert!(config::agent(&typed).is_err(), "what is typed is a name to look up, never a command");
     r.run(":close");
     assert!(std::mem::take(&mut r.app.close));
     r.run(":help");
@@ -1980,13 +2084,112 @@ fn new_and_close_are_offered_and_only_ask_the_window() {
     assert!(r.draw().join("\n").contains("no such agent"));
 }
 
+#[test]
+fn a_model_can_be_named_wherever_an_agent_can() {
+    let mut r = Rig::new(100, 40);
+    r.app.kinds = ["claude", "gemini", "opus"].map(Into::into).to_vec();
+    r.app.models = crate::models::tests::models(&[
+        ("claude", "opus", "Opus"),
+        ("claude", "sonnet[1m]", "Sonnet 1M"),
+        ("claude", "sonnet", "Sonnet"),
+        ("gemini", "gemini 3 (High)", "Gemini 3 (High)"),
+        ("gemini", "neon", "Neon"),
+        ("claude", "n2", "Neon"),
+        ("claude", "$(touch ran)", "Odd"),
+    ])
+    .list;
+    let mut asked = |line: &str| {
+        r.run(line);
+        r.app.new.take().map(|l| (l.agent, l.model.unwrap_or_default(), l.name.unwrap_or_default()))
+    };
+    let is = |a: &str, m: &str, n: &str| Some((a.to_owned(), m.to_owned(), n.to_owned()));
+    assert_eq!(asked(":new opus"), is("opus", "", ""), "an agent's name wins");
+    assert_eq!(asked(":new gemini 3"), is("gemini", "", "3"), "as before there were models");
+    assert_eq!(asked(":new claude/opus critic"), is("claude", "opus", "critic"));
+    assert_eq!(asked(":new sonnet"), is("claude", "sonnet", ""), "enter takes the one typed in full");
+    assert_eq!(asked(":new gemini 3 (high)"), is("gemini", "gemini 3 (High)", ""));
+    assert_eq!(asked(":new Gemini 3 (High) critic"), is("gemini", "gemini 3 (High)", "critic"));
+    assert_eq!(asked(":new $(touch ran)"), is("claude", "$(touch ran)", ""), "only passed on");
+    assert_eq!(asked(":new sonnet a b"), None);
+    assert_eq!(asked(":new sonnet \u{1b}[2J"), None);
+    r.app.completion = 0;
+    r.app.composer.set(":new Neon critic".into());
+    r.press(KeyCode::Enter);
+    assert!(r.app.new.is_none() && r.draw().join("\n").contains("Choose one: gemini/neon · claude/n2"));
+    r.kind(":n");
+    assert!(!r.draw().join("\n").contains("sonnet"));
+    r.kind("ew son");
+    assert!(r.draw().join("\n").contains(":new sonnet  Sonnet · claude"));
+}
+
+/// With the mock as the program, given some arguments, and started on a model.
+fn open_on(model: &str, args: &[&str], room: &Path) -> Live {
+    let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
+    let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
+    let config = config::AgentConfig { command, mode: Some("auto".into()) };
+    let launch = Launch {
+        agent: "mock".into(),
+        resume: None,
+        name: Some("critic".into()),
+        model: Some(model.into()),
+        folder: room.into(),
+    };
+    let mut rig = Rig::new(100, 40);
+    let (app, events, agent) = crate::start(launch.prepare(config, &room.join("booth.db")).unwrap(), None);
+    rig.app = app;
+    Live { rig, events, agent }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_session_is_on_its_model_before_the_first_prompt() {
+    let room = tempfile::tempdir().unwrap();
+    let mut l = open_on("opus", &["models=default,opus"], room.path());
+    // Sent while it starts, so it goes out at once.
+    l.prompt("which");
+    l.see("this is opus").await;
+    l.see("Auto").await;
+    assert_eq!(l.rig.app.launch().model, None, "there's a session to resume now");
+    crate::close(l.rig.app, l.agent).await;
+
+    let mut l = open_on("opus", &["models=default,opus"], room.path());
+    l.see("Auto").await;
+    let again = l.rig.app.launch();
+    assert_eq!((again.model.as_deref(), again.name.as_deref()), (Some("opus"), Some("critic")), "for a reload");
+    let odd = json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": "x\u{0}@/etc", "options": []}]);
+    l.rig.app.agent_event(FromAgent::Options(serde_json::from_value(odd).unwrap()));
+    assert_eq!(l.rig.app.launch().model, None, "this could not be passed on");
+    crate::close(l.rig.app, l.agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_refuses_the_model_says_so_and_keeps_its_own() {
+    let room = tempfile::tempdir().unwrap();
+    for (model, args, why) in [
+        (
+            "opus",
+            &["models=default,opus", "stubborn"][..],
+            "It refused opus, so it uses its default model. not on your plan",
+        ),
+        ("o\u{1b}[2Jther", &["models=default,opus"], "It doesn't offer other here, so it uses its default model."),
+        ("opus", &[], "It sent no models, so it isn't using opus."),
+    ] {
+        let mut l = open_on(model, args, room.path());
+        l.see(why).await;
+        l.see("Auto").await;
+        l.prompt("which");
+        l.see("this is default").await;
+        crate::close(l.rig.app, l.agent).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_in_one_window_each_start_in_their_own_folder() {
     let room = tempfile::tempdir().unwrap();
     let folder = room.path().canonicalize().unwrap();
     let config = config::AgentConfig { command: vec!["/bin/sh".into(), "-c".into(), "pwd > here".into()], mode: None };
     let (_commands, rx) = unbounded_channel();
-    crate::agent::run(config, folder.clone(), None, None, rx, unbounded_channel().0).await;
+    crate::agent::run(config, folder.clone(), None, None, None, rx, unbounded_channel().0).await;
     assert_eq!(std::fs::read_to_string(folder.join("here")).unwrap().trim(), folder.to_str().unwrap());
 }
 
@@ -2348,7 +2551,7 @@ async fn the_new_agent_card_offers_every_kind_from_the_first() {
     std::thread::sleep(Duration::from_millis(550));
     press(&mut agents, KeyCode::Enter);
     assert!(agents.shown().asked());
-    assert_eq!(agents.shown().new, Some(("mock".into(), None)));
+    assert_eq!(agents.shown().new.as_ref().map(|l| l.agent.as_str()), Some("mock"));
 }
 
 #[tokio::test]
@@ -2423,7 +2626,7 @@ async fn exactly_the_configured_program_runs_and_dies_with_its_agent() {
     std::fs::set_permissions(folder.join("-v agent"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let config = config::AgentConfig { command: vec!["./-v agent".into(), "x=1 $(y)".into()], mode: None };
     let (commands, rx) = unbounded_channel();
-    let agent = tokio::spawn(crate::agent::run(config, folder.clone(), None, None, rx, unbounded_channel().0));
+    let agent = tokio::spawn(crate::agent::run(config, folder.clone(), None, None, None, rx, unbounded_channel().0));
     let start = Instant::now();
     let ran = loop {
         match std::fs::read_to_string(folder.join("ran")) {

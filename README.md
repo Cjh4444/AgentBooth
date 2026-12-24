@@ -66,6 +66,10 @@ Each message you send, each message from an agent and each action shows the time
 
 Type `@` and part of a name to link a project file. The agent gets a link and reads the file itself, so `@.env` works even if git ignores it. ctrl+v adds an image from the clipboard, if the agent takes images. cmd+v works too in a terminal that pastes the path of a saved PNG, such as iTerm. It appears as `[image 1]` with a small preview; delete the marker to leave the image out. ctrl+g opens the prompt in your editor.
 
+## Change the model
+
+`:model` lists the models of every installed agent, and `:model <model>` switches to one. A model of another agent starts that agent in place of this one, under the same name, and the whole conversation goes to it with your next prompt. Until it's ready, the agent you have carries on, and if anything goes wrong it stays. The new agent never starts in a looser permission mode than the old one had: unless booth knows a mode that allows no more, it starts in `default`, which asks. From `auto` that means pressing shift+tab if you want `auto` back. A conversation of more than about 300 KB is refused; use `:handoff` for those. Earlier sessions then list the conversation once, under the new model.
+
 ## Name and message agents
 
 Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth claude --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
@@ -108,12 +112,14 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | ctrl+c twice | quit |
 | shift+tab | next mode |
 | ctrl+y | copy the newest box |
-| page up, page down or wheel | scroll |
+| page up, page down or wheel | scroll; the wheel over a long prompt scrolls the prompt |
+| click, double click in the prompt | move the cursor, select and copy a word |
+| shift+arrows in the prompt | select; typing, pasting or deleting replaces the selection |
 | ctrl+f | search this conversation |
 | `@` | link a file |
 | ctrl+v | add an image from the clipboard |
 | ctrl+g | open the prompt in your editor |
-| drag | select and copy |
+| drag | select and copy, also in the prompt |
 | click `[ Copy ]` | copy the whole box |
 
 | Command | What it does |
@@ -122,7 +128,8 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | `:review`, `:review <file>` | comment on the last message, or a file |
 | `:messages`, `:messages <words>` | what agents said to each other, in every project |
 | `:resume`, `:search <words>` | open an earlier session in this window |
-| `:new`, `:new <agent>`, `:new <agent> <name>` | start another agent in this window, under a name if you give one |
+| `:new`, `:new <agent>`, `:new <model>`, `:new <model> <name>` | start another agent in this window, under a name if you give one |
+| `:model`, `:model <model>` | switch this conversation to another model, also one of another agent |
 | `:close` | stop the agent on screen |
 | `:handoff <name>` | send a summary of this work to another agent |
 | `:name <name>` | rename this agent |

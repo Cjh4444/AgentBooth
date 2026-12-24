@@ -234,7 +234,10 @@ impl Index {
     }
 
     fn title(&self, room: &Room) -> String {
-        room.agents.iter().map(|&a| self.name(a)).collect::<Vec<_>>().join(", ")
+        let mut names: Vec<&str> = room.agents.iter().map(|&a| self.name(a)).collect();
+        // Session ids would change the order when an agent switches models.
+        names.sort_unstable();
+        names.join(", ")
     }
 
     /// The copies of a message that are paused, or only unread.
@@ -1134,6 +1137,49 @@ mod tests {
         a.send("b", "note", "two", None).unwrap();
         d.see();
         assert_eq!(d.boxes(), ["a, b: 1", "a, critic: 1"]);
+    }
+
+    #[test]
+    fn an_open_room_follows_an_agent_that_switches_models() {
+        let mut d = Desk::new();
+        let (mut a, mut b) = (d.join("/p", "a"), d.join("/p", "b"));
+        a.send("b", "note", "before", None).unwrap();
+        d.see();
+        d.press(KeyCode::Enter);
+        assert!(d.see().contains("before"));
+        // As a switch does it: the name first, and the messages once the new model answers.
+        let mut new = d.join("/p", "new");
+        new.take_name(&a).unwrap();
+        d.see();
+        new.replaced(&[("mock".into(), "a".into())]).unwrap();
+        d.see();
+        b.send("a", "note", "after", None).unwrap();
+        let screen = d.see();
+        assert!(screen.contains("before") && screen.contains("after") && screen.contains("a, b · /p"), "{screen}");
+        assert_eq!(d.boxes().len(), 1, "{:?}", d.boxes());
+        assert_eq!(d.reader.index.known.len(), 2);
+    }
+
+    #[test]
+    fn the_search_box_edits_like_the_message_box() {
+        let mut d = Desk::new();
+        let (mut a, _b) = (d.join("/p", "a"), d.join("/p", "b"));
+        a.send("b", "note", "parser", None).unwrap();
+        d.rooms.input(Event::Paste("parsnip".into()));
+        assert!(d.see().contains("No messages found"));
+        for _ in 0..3 {
+            d.rooms.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+        }
+        d.press(KeyCode::Char('e'));
+        assert_eq!(d.rooms.words.text, "parse", "typing replaces the selection");
+        d.see();
+        assert_eq!(d.boxes(), ["a, b: 1"]);
+        // These are for the boxes, and the search stays.
+        d.press(KeyCode::Down);
+        d.press(KeyCode::Up);
+        assert_eq!(d.rooms.words.text, "parse");
+        d.press(KeyCode::Enter);
+        assert!(d.rooms.chat.is_some() && d.see().contains("parser"));
     }
 
     #[test]

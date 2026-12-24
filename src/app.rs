@@ -37,6 +37,7 @@ use crate::{
     history::{Session, valid_id},
     launch::{self, Launch},
     mcp,
+    models::{self, Model},
     panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
@@ -57,6 +58,7 @@ type PanelRows = Vec<(Row, Option<Target>)>;
 mod children;
 mod handoff;
 mod steer;
+pub mod switch;
 
 const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
@@ -160,14 +162,22 @@ pub struct App {
     switch_armed: Option<(Session, Instant)>,
     /// The agents the user can start, for completions and help.
     pub kinds: Vec<String>,
-    /// The kind of agent the main loop should start beside this one.
-    pub new: Option<(String, Option<String>)>,
+    /// The models found so far, of every agent the user can start.
+    pub models: Vec<Model>,
+    /// The agent the main loop should start beside this one.
+    pub new: Option<Launch>,
+    /// The model the main loop should start another agent for, to go on with this conversation.
+    pub move_to: Option<Model>,
+    /// Where this conversation came from, until the agent has it.
+    moved: Option<switch::Moved>,
     /// Whether the main loop should close this agent.
     pub close: bool,
     /// Whether the main loop should start booth again in this window.
     pub reload: bool,
     /// The session this was started with. `session` is set once the agent has it open.
     pub resumed: Option<String>,
+    /// The model this was started with, if not the agent's default.
+    pub started_on: Option<String>,
     /// Which agents behind this one need the user.
     pub waiting: Option<String>,
     /// Whether the user asked to see all the window's agents.
@@ -291,10 +301,14 @@ impl App {
             switch_work: None,
             switch_armed: None,
             kinds: Vec::new(),
+            models: Vec::new(),
             new: None,
+            move_to: None,
+            moved: None,
             close: false,
             reload: false,
             resumed: None,
+            started_on: None,
             waiting: None,
             open_grid: false,
             greeting: None,
@@ -532,6 +546,7 @@ impl App {
     }
 
     fn handle(&mut self, event: FromAgent) {
+        self.moved_on(&event);
         match event {
             FromAgent::Ready { session, options } => {
                 if let Some(e) = self.bus.as_ref().and_then(|b| b.ready(&session).err()) {
@@ -734,6 +749,7 @@ impl App {
         self.review.iter_mut().for_each(Review::unsettle);
         self.reviewing = true;
         self.selection = None;
+        self.composer.let_go();
     }
 
     /// `:review`, for a file, unfinished comments or the newest message.
@@ -945,6 +961,12 @@ impl App {
     /// What would be lost by closing this session now.
     pub fn unfinished(&self) -> Option<&'static str> {
         let mut drafts = self.draft.iter().chain(&self.searching).chain([&self.composer.text]);
+        let draft = || drafts.any(|d| !d.trim().is_empty()).then_some("Your prompt isn't sent yet");
+        self.busy().or_else(draft)
+    }
+
+    /// The same, but for the prompt being written.
+    fn busy(&self) -> Option<&'static str> {
         if self.state == State::Working || self.handoff.is_some() {
             Some("The agent is still working")
         } else if self.running() > 0 {
@@ -956,7 +978,7 @@ impl App {
         } else if self.review.as_ref().is_some_and(Review::unsent) {
             Some("Your review isn't sent yet")
         } else {
-            drafts.any(|d| !d.trim().is_empty()).then_some("Your prompt isn't sent yet")
+            None
         }
     }
 
@@ -991,6 +1013,7 @@ impl App {
         self.targets.clear();
         // The button release that follows a click on a card must not copy an old selection.
         (self.selection, self.pointer) = (None, None);
+        self.composer.let_go();
     }
 
     /// Where this agent runs.
@@ -1009,14 +1032,22 @@ impl App {
     }
 
     /// What starts this agent again where it is now. It has nothing to resume before
-    /// the first prompt, so then only the name is kept.
+    /// the first prompt, so then only the name and a model asked for are kept.
     pub fn launch(&self) -> Launch {
         // Mail may have been all it got.
-        let id = self.session.as_ref().filter(|_| self.prompts > 0).or(self.resumed.as_ref()).filter(|id| valid_id(id));
+        let id = self.session.as_ref().filter(|_| self.prompts > 0).or(self.resumed.as_ref());
+        let own = (self.agent.as_str(), id.map(String::as_str));
+        let (agent, id) = self.before_move().map_or(own, |(agent, id)| (agent, Some(id)));
+        let id = id.filter(|id| valid_id(id));
+        // It may have changed since, or been refused.
+        let now = || self.current_model().map(|(id, _)| id);
+        let model = self.started_on.as_ref().filter(|_| id.is_none()).map(|asked| now().unwrap_or(asked.clone()));
+        let model = model.filter(|id| models::valid_id(id));
         Launch {
-            agent: self.agent.clone(),
-            resume: id.cloned(),
+            agent: agent.into(),
+            resume: id.map(Into::into),
             name: self.bus.as_ref().filter(|_| id.is_none()).map(|b| b.name.clone()),
+            model,
             folder: self.cwd.clone(),
         }
     }
@@ -1043,7 +1074,7 @@ impl App {
     }
 
     pub fn resume_command(&self) -> Option<String> {
-        let (agent, id) = self.open_session()?;
+        let (agent, id) = self.before_move().or_else(|| self.open_session())?;
         launch::resume_command(agent, id, &self.cwd)
     }
 
@@ -1173,8 +1204,8 @@ impl App {
         }
         let completions = self.completions();
         match k.code {
-            KeyCode::Up if !completions.is_empty() => self.completion = self.completion.saturating_sub(1),
-            KeyCode::Down if !completions.is_empty() => {
+            KeyCode::Up if !shift && !completions.is_empty() => self.completion = self.completion.saturating_sub(1),
+            KeyCode::Down if !shift && !completions.is_empty() => {
                 self.completion = (self.completion + 1).min(completions.len() - 1);
             }
             KeyCode::Up if k.kind != KeyEventKind::Repeat && self.can_take_back() => self.take_back(),
@@ -1203,6 +1234,7 @@ impl App {
             }
             KeyCode::Esc if self.end_find() => {}
             KeyCode::Esc if self.state == State::Working => self.stop(),
+            KeyCode::Esc if self.state == State::Idle && self.composer.selection().is_some() => self.composer.let_go(),
             // Its turn can end before its subagents do.
             KeyCode::Esc if self.state == State::Idle && self.selection.is_none() && self.running() > 0 => {
                 self.stop_children();
@@ -1273,6 +1305,7 @@ impl App {
                 self.review_plan();
             }
             Outcome::Set { id, value } => self.send(ToAgent::Set { id, value }),
+            Outcome::Model(value) => self.choose_model(&value),
         }
     }
 
@@ -1450,6 +1483,7 @@ impl App {
             "resume" | "search" => return self.find_session(value),
             "name" | "continue" | "messages" => return self.bus_command(name, value),
             "help" => return self.help(),
+            "model" if self.model_command(value) => return,
             _ => {}
         }
         let found = self.options.iter().find(|o| setting_name(o) == name || o.id.to_string() == name);
@@ -1473,18 +1507,27 @@ impl App {
         }
     }
 
-    /// `:new`, then an agent's name to look up, then what to call it. The window starts it.
+    /// `:new`, then an agent or a model to look up, then what to call it. The window starts it.
     fn new_command(&mut self, value: &str) {
-        let mut words = value.split_whitespace();
-        let agent = words.next().unwrap_or(&self.agent).to_owned();
-        let name = words.next();
-        if words.next().is_some() {
-            return self.say("Use :new, an agent and at most one name");
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let known = words.first().is_none_or(|w| self.kinds.iter().any(|k| k == w));
+        // An agent wins, unless what follows can only be the rest of a model's name.
+        let model = if known && words.len() < 3 { Ok(None) } else { models::leading(&self.models, &words) };
+        let (agent, model, rest) = match model {
+            Ok(Some((m, rest))) => (m.agent.clone(), Some(m.id.clone()), rest),
+            Ok(None) => {
+                (words.first().unwrap_or(&self.agent.as_str()).to_string(), None, words.get(1..).unwrap_or(&[]))
+            }
+            Err(e) => return self.refused(&e.to_string()),
+        };
+        if rest.len() > 1 {
+            return self.say("Use :new, an agent or a model, and at most one name");
         }
+        let name = rest.first().copied();
         if let Some(Err(e)) = name.map(bus::valid_name) {
             return self.say(&format!("Couldn't do that: {e}"));
         }
-        self.new = Some((agent, name.map(str::to_owned)));
+        self.new = Some(Launch { agent, resume: None, name: name.map(str::to_owned), model, folder: self.cwd.clone() });
     }
 
     fn help(&mut self) {
@@ -1540,6 +1583,9 @@ impl App {
                 .filter(|o| choices(o).is_some())
                 .map(|o| (format!(":{}", setting_name(o)), one_line(&o.name)))
                 .collect();
+            if self.other_models().next().is_some() && !list.iter().any(|(name, _)| name == ":model") {
+                list.push((":model".into(), "Model".into()));
+            }
             list.push((":find".into(), "Search this conversation".into()));
             list.push((":review".into(), "Comment on the last message, or a file".into()));
             list.push((":resume".into(), "Open an earlier session in this window".into()));
@@ -1559,6 +1605,11 @@ impl App {
             for kind in same.into_iter().chain(others) {
                 list.push((format!(":new {}", one_line(kind)), "Start this agent too, in this window".into()));
             }
+            // Too many to list among all the commands.
+            if text.starts_with(":new ") {
+                let models = models::typed(&self.models, &self.kinds).into_iter();
+                list.extend(models.map(|(model, about)| (format!(":new {model}"), about)));
+            }
             list.push((":close".into(), "Stop this agent and show the next".into()));
             list.push((":reload".into(), "Start booth and its agents again, in these sessions".into()));
             list.push((":help".into(), "Keys and commands".into()));
@@ -1573,8 +1624,15 @@ impl App {
         let typed = text.to_lowercase();
         let (mut first, rest): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|(n, _)| n.to_lowercase().starts_with(&typed));
+        // Enter takes the first, which must not be a longer name than the one typed in full.
+        first.sort_by_key(|(n, _)| n.to_lowercase() != typed);
         first.extend(rest.into_iter().filter(|(n, _)| n.to_lowercase().contains(&typed[1..])));
         first
+    }
+
+    /// Whether the prompt takes what the user types, and so also the mouse.
+    fn typable(&self) -> bool {
+        self.panels.front().is_none_or(|p| p.takes_text()) && !self.read_only()
     }
 
     fn mouse(&mut self, m: MouseEvent) {
@@ -1582,6 +1640,9 @@ impl App {
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let down = m.kind == MouseEventKind::ScrollDown;
+                if self.typable() && self.composer.wheel(at, if down { WHEEL as isize } else { -(WHEEL as isize) }) {
+                    return;
+                }
                 if !self.view.contains(at)
                     && let Some(p) = self.panels.front_mut()
                 {
@@ -1593,6 +1654,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 let target = self.targets.iter().rev().find(|(r, _)| r.contains(at)).map(|(_, t)| t.clone());
                 self.selection = None;
+                self.composer.let_go();
+                if self.typable() && self.composer.press(at) {
+                    return;
+                }
                 if self.view.contains(at) && !matches!(target, Some(Target::Bottom)) {
                     let p = self.point(m.column, m.row);
                     self.selection = Some(Selection { from: p, to: p, target, moved: false });
@@ -1600,6 +1665,7 @@ impl App {
                     self.click(t);
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.typable() && self.composer.drag(at) => {}
             MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
                 if m.row <= self.view.y {
                     self.scroll(-1);
@@ -1613,6 +1679,9 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(text) = self.composer.release() {
+                    return self.copy(&text);
+                }
                 let Some(s) = &self.selection else { return };
                 if s.moved {
                     let text = self.transcript.selected(s.from.min(s.to), s.from.max(s.to));
@@ -1705,7 +1774,7 @@ impl App {
 
     /// Whether the user asked the window for something it hasn't done yet.
     pub fn asked(&self) -> bool {
-        let waits = self.new.is_some() || self.switch.is_some() || self.edit.is_some();
+        let waits = self.new.is_some() || self.move_to.is_some() || self.switch.is_some() || self.edit.is_some();
         waits || self.close || self.quit || self.reload
     }
 
@@ -1794,7 +1863,8 @@ impl App {
             self.draw_row(frame, row, Rect::new(composer.x + 2, composer.y + 1 + i as u16, inner as u16, 1), None);
         }
         let text_y = composer.y + 1 + previews.len() as u16;
-        let skip = (cursor.1 + 1).saturating_sub(input_height);
+        let text_area = Rect::new(composer.x + 2, text_y, inner as u16, input_height as u16);
+        let skip = self.composer.show(text_area, input.len(), cursor.1);
         for (i, row) in input.iter().skip(skip).take(input_height).enumerate() {
             let at = Rect::new(composer.x + 2, text_y + i as u16, inner as u16, 1);
             self.draw_row(frame, row, at, None);
@@ -1811,7 +1881,8 @@ impl App {
             };
             frame.buffer_mut().set_stringn(composer.x + 2, text_y, hint, inner, dim());
         }
-        if self.panels.front().is_none_or(|p| p.takes_text()) && !self.read_only() {
+        // The wheel may have moved the cursor out of view.
+        if self.typable() && (skip..skip + input_height).contains(&cursor.1) {
             frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, text_y + (cursor.1 - skip) as u16));
         }
         for (i, text) in alerts.iter().enumerate() {
@@ -2187,11 +2258,12 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
-:new <agent> [name] starts another agent here, and the others go on · :close stops the one you see
+:new <agent or model> [name] starts another agent here, and the others go on · :close stops the one you see
+:model switches this conversation to another model, also one of another agent
 :reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 click a tool call to open or fold it · ctrl+o opens or folds them all, and new ones follow
-drag to select and copy · click [ Copy ] on a box to copy all of it
+drag to select and copy, also in the prompt · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists booth's own";
 
 /// Terminals may send pasted line ends as carriage returns.
@@ -2229,7 +2301,7 @@ fn setting_name(o: &SessionConfigOption) -> String {
 }
 
 /// A setting's id, its choices as (label, value), and the current value.
-fn choices(o: &SessionConfigOption) -> Option<(String, Choices, String)> {
+pub fn choices(o: &SessionConfigOption) -> Option<(String, Choices, String)> {
     let SessionConfigKind::Select(s) = &o.kind else { return None };
     let options: Vec<_> = match &s.options {
         SessionConfigSelectOptions::Ungrouped(o) => o.iter().collect(),

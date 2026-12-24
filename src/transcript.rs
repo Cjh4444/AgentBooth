@@ -11,6 +11,7 @@ use similar::{ChangeTag, TextDiff};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    app::switch,
     grid::{CardState, cut},
     text::{Action, Row, clean, dim, lines, markdown, one_line, plain, spans_width, wrap},
     thumb::{Thumb, strip},
@@ -48,6 +49,8 @@ pub enum Item {
         head: String,
         text: String,
     },
+    /// An earlier conversation that came with a prompt when the model changed.
+    Moved(String),
     Notice(String),
     Error(String),
 }
@@ -56,7 +59,7 @@ pub struct Tool {
     /// The agent's internal name for the tool.
     name: Option<String>,
     pub title: String,
-    status: ToolCallStatus,
+    pub status: ToolCallStatus,
     pub text: String,
     pub diffs: Vec<(String, String, String)>,
     /// What it was called with, as JSON and not cleaned, for an approval to show.
@@ -202,6 +205,27 @@ impl Transcript {
         self.entries.push(Entry { time, ..Entry::new(item) });
     }
 
+    /// Put an earlier conversation ahead of this one. Its calls are another agent's, so none is known here.
+    pub fn follow(&mut self, old: Self) {
+        let new = std::mem::replace(self, old);
+        let before = self.entries.len();
+        self.tools = new.tools.into_iter().map(|(id, at)| (id, before + at)).collect();
+        self.entries.extend(new.entries);
+        self.dirty = self.dirty.min(before);
+    }
+
+    /// Fold away the conversation that a replayed prompt starts with, once all of it is there.
+    fn fold_moved(&mut self) {
+        let Some(Entry { item: Item::User(text), .. }) = self.entries.last_mut() else { return };
+        let Some(end) = switch::end(text) else { return };
+        let rest = text.split_off(end).trim_start().to_owned();
+        let moved = Item::Moved(std::mem::take(text));
+        self.replace(self.entries.len() - 1, moved);
+        if !rest.is_empty() {
+            self.push(Item::User(rest));
+        }
+    }
+
     /// Note that an entry must be drawn again.
     fn changed(&mut self, index: usize) {
         self.entries[index].rows = None;
@@ -310,7 +334,7 @@ impl Transcript {
         self.all = !self.all;
         for e in &mut self.entries {
             (e.open, e.group) = (None, None);
-            if matches!(e.item, Item::Tool(_) | Item::Thought(_)) {
+            if matches!(e.item, Item::Tool(_) | Item::Thought(_) | Item::Moved(_)) {
                 e.rows = None;
             }
         }
@@ -355,7 +379,10 @@ impl Transcript {
     /// old session loads; only then do user messages come from the agent. `clock` must tell nothing then.
     pub fn apply(&mut self, update: SessionUpdate, replay: bool, clock: Clock) {
         match update {
-            SessionUpdate::UserMessageChunk(c) if replay => self.stream(Item::User(block_text(&c.content)), clock),
+            SessionUpdate::UserMessageChunk(c) if replay => {
+                self.stream(Item::User(block_text(&c.content)), clock);
+                self.fold_moved();
+            }
             SessionUpdate::AgentMessageChunk(c) => self.stream(Item::Agent(block_text(&c.content)), clock),
             SessionUpdate::AgentThoughtChunk(c) => self.stream(Item::Thought(block_text(&c.content)), clock),
             SessionUpdate::ToolCall(c) => {
@@ -829,6 +856,15 @@ fn draw(e: &Entry, open: bool, index: usize, width: usize) -> Vec<Row> {
             let style = Style::new().fg(Color::Magenta);
             let mut rows = lead(plain(head, style, inner), "◂ ", style);
             rows.extend(lead(markdown(text, inner), "  ", Style::new()));
+            rows
+        }
+        Item::Moved(t) => {
+            let first = one_line(t.lines().next().unwrap_or(""));
+            let label = format!("{} {first} · {} before that", if open { "▾" } else { "▸" }, lines(t.lines().count()));
+            let mut rows = vec![button(cut(&label, width), Action::Toggle(index))];
+            if open {
+                rows.extend(lead(plain(t, dim(), inner), "  ", dim()));
+            }
             rows
         }
         Item::Notice(t) => lead(plain(t, dim(), inner), "· ", dim()),

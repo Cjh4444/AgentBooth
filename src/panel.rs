@@ -63,6 +63,8 @@ enum Kind {
     },
     Question(Question),
     Setting(String),
+    /// The models of every agent.
+    Model,
 }
 
 struct Question {
@@ -92,6 +94,7 @@ pub enum Outcome {
         id: String,
         value: String,
     },
+    Model(String),
 }
 
 impl Panel {
@@ -138,6 +141,10 @@ impl Panel {
         panel.selected = selected;
         panel.hint = "↑↓ enter · esc to close".into();
         panel
+    }
+
+    pub fn models(options: Vec<(String, String)>, current: &str) -> Self {
+        Self { kind: Kind::Model, ..Self::setting("Model".into(), String::new(), options, current) }
     }
 
     /// `None` when there is nothing booth knows how to ask; the request is then cancelled.
@@ -203,7 +210,7 @@ impl Panel {
     }
 
     pub fn is_setting(&self) -> bool {
-        matches!(self.kind, Kind::Setting(_))
+        matches!(self.kind, Kind::Setting(_) | Kind::Model)
     }
 
     /// Whether the prompt editor stays usable for a typed answer.
@@ -275,6 +282,7 @@ impl Panel {
                 if refused { Outcome::PlanRefused } else { Outcome::Closed }
             }
             Kind::Setting(id) => Outcome::Set { id, value },
+            Kind::Model => Outcome::Model(value),
             Kind::Question(mut q) => {
                 q.answers.insert(q.fields[q.at].key.clone(), typed(&q.fields[q.at].kind, value));
                 next(q)
@@ -316,7 +324,7 @@ impl Panel {
         match self.kind {
             Kind::Permission { reply, reject, .. } => reply(reject),
             Kind::Question(q) => (q.reply)(None),
-            Kind::Setting(_) => {}
+            Kind::Setting(_) | Kind::Model => {}
         }
     }
 

@@ -230,7 +230,7 @@ pub fn leave(buses: &[Bus]) -> Result<()> {
     let ids = ids(buses.iter());
     let tx = first.db.unchecked_transaction()?;
     tx.execute(
-        "UPDATE sessions SET seen = 0, state = 'closed', attention = NULL
+        "UPDATE sessions SET seen = 0, state = CASE state WHEN 'replaced' THEN state ELSE 'closed' END, attention = NULL
             WHERE id IN (SELECT value FROM json_each(?1))",
         [&ids],
     )?;
@@ -384,9 +384,11 @@ impl Bus {
 
     /// Take the name this would have had, if the session it replaces has it.
     pub fn replace(&mut self, old: &Self) -> Result<()> {
-        if self.wanted.as_ref() != Some(&old.name) {
-            return Ok(());
-        }
+        if self.wanted.as_ref() != Some(&old.name) { Ok(()) } else { self.take_name(old) }
+    }
+
+    /// Go by the name another session here has, which is left without one.
+    pub fn take_name(&mut self, old: &Self) -> Result<()> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("UPDATE sessions SET name = NULL WHERE id = ?1", [old.id])?;
         ensure!(claim(&tx, self.id, &self.project, &old.name)?, "another agent has the name");
@@ -418,6 +420,29 @@ impl Bus {
 
     pub fn ready(&self, acp: &str) -> Result<()> {
         self.db.execute("UPDATE sessions SET acp = ?2 WHERE id = ?1", params![self.id, acp])?;
+        Ok(())
+    }
+
+    /// This session went on with the conversation of others, given as (agent, id). It gets their
+    /// messages, and they leave the list of earlier sessions. Opening one again puts it back.
+    pub fn replaced(&mut self, sessions: &[(String, String)]) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (agent, acp) in sessions {
+            // One that ran without the store isn't in it yet. The state is any text, so older booths still read this.
+            let old: i64 = tx.query_row(
+                "INSERT INTO sessions (key, project, agent, acp, state, seen)
+                     VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, 'replaced', 0)
+                     ON CONFLICT (agent, acp) DO UPDATE SET state = 'replaced' RETURNING id",
+                params![self.project, agent, acp],
+                |r| r.get(0),
+            )?;
+            tx.execute("UPDATE messages SET sender = ?1 WHERE sender = ?2", [self.id, old])?;
+            tx.execute(
+                "UPDATE messages SET recipient = ?1, rung = rung AND read IS NOT NULL WHERE recipient = ?2",
+                [self.id, old],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
