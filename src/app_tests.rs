@@ -7,6 +7,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::*;
 use crate::agents::{Agents, Losing, Tagged};
 
+#[path = "app/switch_tests.rs"]
+mod switch;
+
 struct Rig {
     app: App,
     sent: UnboundedReceiver<ToAgent>,
@@ -2114,7 +2117,7 @@ fn open_on(model: &str, args: &[&str], room: &Path) -> Live {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_session_is_on_its_model_before_the_first_prompt() {
     let room = tempfile::tempdir().unwrap();
-    let mut l = open_on("opus", &["models"], room.path());
+    let mut l = open_on("opus", &["models=default,opus"], room.path());
     // Sent while it starts, so it goes out at once.
     l.prompt("which");
     l.see("this is opus").await;
@@ -2122,7 +2125,7 @@ async fn a_new_session_is_on_its_model_before_the_first_prompt() {
     assert_eq!(l.rig.app.launch().model, None, "there's a session to resume now");
     crate::close(l.rig.app, l.agent).await;
 
-    let mut l = open_on("opus", &["models"], room.path());
+    let mut l = open_on("opus", &["models=default,opus"], room.path());
     l.see("Auto").await;
     let again = l.rig.app.launch();
     assert_eq!((again.model.as_deref(), again.name.as_deref()), (Some("opus"), Some("critic")), "for a reload");
@@ -2137,8 +2140,12 @@ async fn a_new_session_is_on_its_model_before_the_first_prompt() {
 async fn an_agent_that_refuses_the_model_says_so_and_keeps_its_own() {
     let room = tempfile::tempdir().unwrap();
     for (model, args, why) in [
-        ("opus", &["models", "stubborn"][..], "It refused opus, so it uses its default model. not on your plan"),
-        ("o\u{1b}[2Jther", &["models"], "It doesn't offer other here, so it uses its default model."),
+        (
+            "opus",
+            &["models=default,opus", "stubborn"][..],
+            "It refused opus, so it uses its default model. not on your plan",
+        ),
+        ("o\u{1b}[2Jther", &["models=default,opus"], "It doesn't offer other here, so it uses its default model."),
         ("opus", &[], "It sent no models, so it isn't using opus."),
     ] {
         let mut l = open_on(model, args, room.path());

@@ -18,7 +18,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::text::{clean, one_line};
+use crate::{
+    app::switch,
+    text::{clean, one_line},
+};
 
 const VERSION: i64 = 1;
 /// Read this much of a transcript before saving and letting another window write.
@@ -314,7 +317,10 @@ impl Found {
     }
 
     fn prompt(&mut self, text: &str) {
-        self.titles.push((Title::Prompt, text.to_owned()));
+        // One that came from another agent keeps the title it had there.
+        let title =
+            switch::end(text.trim_start()).and_then(|_| switch::first_prompt(text.trim_start())).unwrap_or(text);
+        self.titles.push((Title::Prompt, title.to_owned()));
         self.texts.push(text.to_owned());
     }
 
@@ -729,6 +735,18 @@ impl History {
         Ok(tx.commit()?)
     }
 
+    /// The sessions that went on in another agent, as (agent, id). Only the message store knows
+    /// them, as this index can be deleted. If that can't be read, they are listed too.
+    fn replaced(&self) -> HashSet<(String, String)> {
+        let read = || {
+            let store = read_only(&self.home.join(".local/share/booth/booth.db"))?;
+            let mut rows =
+                store.prepare("SELECT agent, acp FROM sessions WHERE state = 'replaced' AND acp IS NOT NULL")?;
+            rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()
+        };
+        read().unwrap_or_default()
+    }
+
     fn wanted(&self, filter: &Filter) -> Result<Vec<(i64, Session)>> {
         let mut rows = self.db.prepare_cached(
             "SELECT id, agent, sid, title, folder, updated FROM sessions
@@ -747,6 +765,8 @@ impl History {
             Ok((r.get(0)?, session))
         })?;
         let mut sessions = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let replaced = self.replaced();
+        sessions.retain(|(_, s)| !replaced.contains(&(s.agent.clone(), s.id.clone())));
         if let Some(folder) = &filter.folder {
             sessions.retain(|(_, s)| s.folder.starts_with(folder));
         }
@@ -993,6 +1013,37 @@ mod tests {
         Bus::join(&store, "/work/app".into(), "claude", None, None).unwrap();
         h.refresh().unwrap();
         assert!(found(&h, "heron").is_empty());
+    }
+
+    #[test]
+    fn a_session_that_went_on_in_another_agent_leaves_the_list_for_good() {
+        let home = Home::new();
+        let moved = "Switched from A to B\n\nabout it\n\n=== 0123456789abcdef user\ncount herons\n\n\
+            === 0123456789abcdef end";
+        append(&home.claude("one"), &user("count herons"));
+        let input = format!("<USER_REQUEST>\n{moved}\nand storks\n</USER_REQUEST>");
+        append(&home.agy("g1"), &format!("{}\n", json!({"type": "USER_INPUT", "content": input})));
+        let store = home.0.path().join(".local/share/booth/booth.db");
+        let old = Bus::join(&store, "/work/app".into(), "claude", None, None).unwrap();
+        old.ready("one").unwrap();
+        let mut new = Bus::join(&store, "/work/app".into(), "gemini", None, None).unwrap();
+        new.ready("g1").unwrap();
+        let all = |h: &History| h.sessions(&Filter::default()).unwrap();
+        assert_eq!(all(&home.fresh()).len(), 2);
+        new.replaced(&[("claude".into(), "one".into())]).unwrap();
+        old.leave().unwrap();
+        for _ in 0..2 {
+            let h = home.fresh();
+            let [only] = &all(&h)[..] else { panic!("one entry") };
+            assert_eq!((only.id.as_str(), only.title.as_str()), ("g1", "count herons"));
+            assert_eq!(found(&h, "herons"), ["g1"]);
+            // The index can go at any time.
+            drop(h);
+            std::fs::remove_dir_all(home.index().parent().unwrap()).unwrap();
+        }
+        assert!(home.claude("one").exists(), "the agent's own file stays");
+        Bus::join(&store, "/work/app".into(), "claude", None, Some("one")).unwrap();
+        assert_eq!(all(&home.fresh()).len(), 2, "opened again on purpose");
     }
 
     #[test]

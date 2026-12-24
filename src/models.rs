@@ -359,14 +359,14 @@ pub mod tests {
     async fn installed_agents_say_their_models_and_the_rest_only_have_none() {
         let room = tempfile::tempdir().unwrap();
         let gone = AgentConfig { command: vec!["/no/such/agent".into()], mode: None };
-        let agents = [("good", mock(&["models"])), ("out", mock(&["signed-out"])), ("gone", gone)];
+        let agents = [("good", mock(&["models=default,opus"])), ("out", mock(&["signed-out"])), ("gone", gone)];
         let mut m = Models::of(agents.map(|(name, config)| (name.to_owned(), config)).to_vec(), room.path());
         assert!(m.list.is_empty() && m.waiting.len() == 3, "nothing is waited for");
         assert_eq!(m.named("opus", false).unwrap(), None, "too early to tell");
         while !m.waiting.is_empty() {
             soon(m.changed()).await;
         }
-        assert_eq!(m.list, list(&[("good", "default", "Default (recommended)"), ("good", "opus", "Opus")]));
+        assert_eq!(m.list, list(&[("good", "default", "Default"), ("good", "opus", "Opus")]));
         assert_eq!(m.named("Opus", false).unwrap().unwrap().id, "opus");
         let why = m.named("nope\u{1b}[2J", false).unwrap_err().to_string();
         assert!(why.starts_with("No agent or model called \"nope\". Agents: good, out, gone."), "{why}");

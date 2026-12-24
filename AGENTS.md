@@ -9,7 +9,7 @@ A native Rust TUI that runs any ACP agent, showing one agent per terminal window
 - `/` commands belong to the agent. booth's own commands use `:`.
 - All agent text passes through the one sanitizer before it reaches the terminal, a title, a notification or the clipboard.
 - Never launch an agent with a flag that skips permissions. Never read or store agent credentials; never show or log account emails.
-- Message bodies from other agents reach an agent only as a tool result, never as a user prompt.
+- Message bodies from other agents reach an agent only as a tool result, never as a user prompt. The one exception is the user's own conversation, moved to another model because they asked.
 - Copy actions use the original text, never what is on screen.
 - Expected load: about 6 windows, 20-30 agents running in all (one window must cope with all of them), and a few hundred past conversations. No fixed cap on agents per window.
 

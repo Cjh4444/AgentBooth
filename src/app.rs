@@ -57,6 +57,7 @@ type PanelRows = Vec<(Row, Option<Target>)>;
 mod children;
 mod handoff;
 mod steer;
+pub mod switch;
 
 const WHEEL: usize = 3;
 const COMPLETIONS: usize = 8;
@@ -162,6 +163,10 @@ pub struct App {
     pub models: Vec<Model>,
     /// The agent the main loop should start beside this one.
     pub new: Option<Launch>,
+    /// The model the main loop should start another agent for, to go on with this conversation.
+    pub move_to: Option<Model>,
+    /// Where this conversation came from, until the agent has it.
+    moved: Option<switch::Moved>,
     /// Whether the main loop should close this agent.
     pub close: bool,
     /// Whether the main loop should start booth again in this window.
@@ -294,6 +299,8 @@ impl App {
             kinds: Vec::new(),
             models: Vec::new(),
             new: None,
+            move_to: None,
+            moved: None,
             close: false,
             reload: false,
             resumed: None,
@@ -534,6 +541,7 @@ impl App {
     }
 
     fn handle(&mut self, event: FromAgent) {
+        self.moved_on(&event);
         match event {
             FromAgent::Ready { session, options } => {
                 if let Some(e) = self.bus.as_ref().and_then(|b| b.ready(&session).err()) {
@@ -948,6 +956,12 @@ impl App {
     /// What would be lost by closing this session now.
     pub fn unfinished(&self) -> Option<&'static str> {
         let mut drafts = self.draft.iter().chain(&self.searching).chain([&self.composer.text]);
+        let draft = || drafts.any(|d| !d.trim().is_empty()).then_some("Your prompt isn't sent yet");
+        self.busy().or_else(draft)
+    }
+
+    /// The same, but for the prompt being written.
+    fn busy(&self) -> Option<&'static str> {
         if self.state == State::Working || self.handoff.is_some() {
             Some("The agent is still working")
         } else if self.running() > 0 {
@@ -959,7 +973,7 @@ impl App {
         } else if self.review.as_ref().is_some_and(Review::unsent) {
             Some("Your review isn't sent yet")
         } else {
-            drafts.any(|d| !d.trim().is_empty()).then_some("Your prompt isn't sent yet")
+            None
         }
     }
 
@@ -1016,14 +1030,17 @@ impl App {
     /// the first prompt, so then only the name and a model asked for are kept.
     pub fn launch(&self) -> Launch {
         // Mail may have been all it got.
-        let id = self.session.as_ref().filter(|_| self.prompts > 0).or(self.resumed.as_ref()).filter(|id| valid_id(id));
+        let id = self.session.as_ref().filter(|_| self.prompts > 0).or(self.resumed.as_ref());
+        let own = (self.agent.as_str(), id.map(String::as_str));
+        let (agent, id) = self.before_move().map_or(own, |(agent, id)| (agent, Some(id)));
+        let id = id.filter(|id| valid_id(id));
         // It may have changed since, or been refused.
         let now = || self.current_model().map(|(id, _)| id);
         let model = self.started_on.as_ref().filter(|_| id.is_none()).map(|asked| now().unwrap_or(asked.clone()));
         let model = model.filter(|id| models::valid_id(id));
         Launch {
-            agent: self.agent.clone(),
-            resume: id.cloned(),
+            agent: agent.into(),
+            resume: id.map(Into::into),
             name: self.bus.as_ref().filter(|_| id.is_none()).map(|b| b.name.clone()),
             model,
             folder: self.cwd.clone(),
@@ -1051,7 +1068,7 @@ impl App {
     }
 
     pub fn resume_command(&self) -> Option<String> {
-        let (agent, id) = self.open_session()?;
+        let (agent, id) = self.before_move().or_else(|| self.open_session())?;
         launch::resume_command(agent, id, &self.cwd)
     }
 
@@ -1269,6 +1286,7 @@ impl App {
                 self.review_plan();
             }
             Outcome::Set { id, value } => self.send(ToAgent::Set { id, value }),
+            Outcome::Model(value) => self.choose_model(&value),
         }
     }
 
@@ -1446,6 +1464,7 @@ impl App {
             "resume" | "search" => return self.find_session(value),
             "name" | "continue" | "messages" => return self.bus_command(name, value),
             "help" => return self.help(),
+            "model" if self.model_command(value) => return,
             _ => {}
         }
         let found = self.options.iter().find(|o| setting_name(o) == name || o.id.to_string() == name);
@@ -1552,6 +1571,9 @@ impl App {
                 .filter(|o| choices(o).is_some())
                 .map(|o| (format!(":{}", setting_name(o)), one_line(&o.name)))
                 .collect();
+            if self.other_models().next().is_some() && !list.iter().any(|(name, _)| name == ":model") {
+                list.push((":model".into(), "Model".into()));
+            }
             list.push((":find".into(), "Search this conversation".into()));
             list.push((":review".into(), "Comment on the last message, or a file".into()));
             list.push((":resume".into(), "Open an earlier session in this window".into()));
@@ -1740,7 +1762,7 @@ impl App {
 
     /// Whether the user asked the window for something it hasn't done yet.
     pub fn asked(&self) -> bool {
-        let waits = self.new.is_some() || self.switch.is_some() || self.edit.is_some();
+        let waits = self.new.is_some() || self.move_to.is_some() || self.switch.is_some() || self.edit.is_some();
         waits || self.close || self.quit || self.reload
     }
 
@@ -2221,6 +2243,7 @@ plans open for comments by themselves · :review comments on the last message, :
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
 :new <agent or model> [name] starts another agent here, and the others go on · :close stops the one you see
+:model switches this conversation to another model, also one of another agent
 :reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 click a tool call to open or fold it · ctrl+o opens or folds them all, and new ones follow

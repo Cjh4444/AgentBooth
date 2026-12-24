@@ -68,6 +68,11 @@ impl Attach {
         true
     }
 
+    /// Take over the images of a prompt that moves here.
+    pub fn carry(&mut self, old: Self) {
+        (self.images, self.last_image) = (old.images, old.last_image);
+    }
+
     /// Look the files up again each time the picker opens.
     pub fn picker(&mut self, open: bool, folder: &Path) {
         if open && !self.open && !self.listing {

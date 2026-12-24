@@ -16,15 +16,18 @@ use tokio::{
 
 use crate::{
     agent::FromAgent,
-    app::{self, App, CONFIRM},
+    app::{self, App, CONFIRM, switch::Arrival},
     bus::{self, Bus},
     grid::{self, Card, Grid},
     launch::Launch,
+    models::Model,
     panel::SETTLE,
 };
 
 /// How long agents get to exit by themselves.
 const GRACE: Duration = Duration::from_secs(3);
+/// How long an agent gets to be ready to take over a conversation. `agy` once took a minute.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// An event and the `Running::id` of the agent it came from.
 pub type Tagged = (usize, FromAgent);
@@ -45,6 +48,14 @@ pub enum Losing {
     Close,
     Quit,
     Reload,
+}
+
+/// An agent getting ready to take the place of the one with the id `old`, which goes on until then.
+struct Moving {
+    old: usize,
+    new: Running,
+    arrival: Arrival,
+    since: Instant,
 }
 
 /// The subagents the grid shows instead of the window's agents.
@@ -70,6 +81,7 @@ pub struct Agents {
     pub ended: bool,
     /// Whether one more is about to be added, once it's checked.
     pub opening: bool,
+    moving: Option<Moving>,
     /// When an agent last came on screen, or a key was last ignored because one just had.
     pub switched: Option<Instant>,
     /// When ← was last pressed, if no other key was since.
@@ -100,6 +112,7 @@ impl Agents {
             level: None,
             ended: false,
             opening: false,
+            moving: None,
             switched: None,
             left: None,
             releases: false,
@@ -210,6 +223,66 @@ impl Agents {
         }
     }
 
+    /// Whether an agent is on its way that isn't in the list yet.
+    pub fn is_opening(&self) -> bool {
+        self.opening || self.moving.is_some()
+    }
+
+    /// Get a newly started agent ready to go on with the conversation of another, on the model `to`.
+    pub fn start_move(
+        &mut self,
+        old: usize,
+        app: App,
+        events: UnboundedReceiver<FromAgent>,
+        task: JoinHandle<()>,
+        to: Model,
+    ) {
+        self.add(app, events, task);
+        let Some(mut new) = self.list.pop() else { return };
+        self.get(old).say(&format!("Switching to {}. This agent goes on until that is ready", to.name));
+        let arrival = Arrival::new(&mut new.app, to);
+        self.moving = Some(Moving { old, new, arrival, since: Instant::now() });
+    }
+
+    /// An event for the agent that isn't in the list yet. Returns whether the screen changed.
+    fn arriving(&mut self, mut moving: Moving, event: FromAgent) -> bool {
+        let Some(at) = self.at(moving.old) else {
+            // Its conversation was closed.
+            self.end_one(moving.new);
+            return false;
+        };
+        let old = &mut self.list[at].app;
+        let ready = match moving.arrival.event(&mut moving.new.app, old, event) {
+            None => {
+                self.moving = Some(moving);
+                return false;
+            }
+            Some(ready) => ready,
+        };
+        let Moving { old: old_id, mut new, arrival, .. } = moving;
+        let name = arrival.to.name.clone();
+        if let Err(why) = ready.and_then(|()| new.app.take_place(old, arrival)) {
+            self.give_up(old_id, new, &name, &why);
+            return true;
+        }
+        let (seen, child, id) = (self.shown_id(), self.child, new.id);
+        new.app.focused = self.list[at].app.focused;
+        let gone = std::mem::replace(&mut self.list[at], new);
+        self.end_one(gone);
+        if seen == old_id {
+            self.show_at(id, child);
+        }
+        true
+    }
+
+    /// The conversation stays with the agent it has.
+    fn give_up(&mut self, old: usize, new: Running, name: &str, why: &str) {
+        self.end_one(new);
+        if self.at(old).is_some() {
+            self.refused(old, &format!("Couldn't switch to {name}, so nothing changed: {}", why.trim_end_matches('.')));
+        }
+    }
+
     /// Close the agent on screen and show the next. False if it's the only one, which closes with the window.
     pub fn close_shown(&mut self) -> bool {
         self.close_id(self.shown_id())
@@ -262,7 +335,7 @@ impl Agents {
     /// Whether the user accepts what would be lost. If not yet, asks once, naming the
     /// agents. The answer covers only those.
     pub fn agreed(&mut self, what: Losing) -> bool {
-        if what == Losing::Reload && self.opening {
+        if what == Losing::Reload && self.is_opening() {
             // It isn't in the list yet, so it wouldn't come back.
             self.shown().say("An agent is still opening. Try :reload again in a moment");
             return false;
@@ -410,6 +483,9 @@ impl Agents {
 
     /// Returns whether the event may have changed the screen.
     pub fn event(&mut self, (id, event): Tagged) -> bool {
+        if let Some(moving) = self.moving.take_if(|m| m.new.id == id) {
+            return self.arriving(moving, event);
+        }
         // An agent closed since then has no use for it.
         let Some(at) = self.at(id) else { return false };
         let app = &mut self.list[at].app;
@@ -470,6 +546,9 @@ impl Agents {
     }
 
     pub fn tick(&mut self) {
+        if let Some(Moving { old, new, arrival, .. }) = self.moving.take_if(|m| m.since.elapsed() >= PATIENCE) {
+            self.give_up(old, new, &arrival.to.name, "its agent took too long to start");
+        }
         // The user's status commands and quota queries run only for the line on screen.
         self.shown().poll_status();
         app::tick(&mut self.apps().collect::<Vec<_>>());
@@ -483,7 +562,11 @@ impl Agents {
     }
 
     /// End every agent. Returns how to pick up each of them again.
-    pub async fn close(self) -> Vec<String> {
+    pub async fn close(mut self) -> Vec<String> {
+        if let Some(moving) = self.moving.take() {
+            // Nothing was said to it yet.
+            self.end_one(moving.new);
+        }
         // All are told before any is waited for, so they share the time.
         let (apps, tasks): (Vec<_>, Vec<_>) = self.list.into_iter().map(|r| (r.app, r.task)).unzip();
         let (resume, buses): (Vec<_>, Vec<_>) = apps.into_iter().map(leave).unzip();
