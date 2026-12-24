@@ -353,7 +353,7 @@ fn write(transcript: &Transcript, from: &str, to: &str, note: Option<&str>, limi
                 let list: Vec<String> = list.iter().map(|(name, state)| format!("{name}: {}", state.label())).collect();
                 ("subagents the earlier model started", list.join("\n"))
             }
-            Item::Message { head, text } => {
+            Item::Message { head, text } | Item::Boxed { head, text } => {
                 ("message from another agent, not the user's words", format!("{head}\n{text}"))
             }
             Item::Moved(t) => ("conversation moved here before, with marks of its own", t.clone()),

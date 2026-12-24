@@ -274,12 +274,13 @@ impl Md {
     }
 }
 
-/// Render already cleaned markdown.
+const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
+
+/// Render already cleaned markdown. The parser turns entities such as `&#27;` into characters, so
+/// what may hold one is cleaned again. Code has none, and its copy must stay as it was.
 pub fn markdown(source: &str, width: usize) -> Vec<Row> {
     let mut m = Md { width, ..Md::default() };
-    for event in
-        Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS)
-    {
+    for event in Parser::new_ext(source, OPTIONS) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -302,7 +303,7 @@ pub fn markdown(source: &str, width: usize) -> Vec<Row> {
                 Tag::CodeBlock(kind) => {
                     m.gap();
                     let label = match kind {
-                        CodeBlockKind::Fenced(l) => l.split([' ', ',']).next().unwrap_or("").to_owned(),
+                        CodeBlockKind::Fenced(l) => one_line(l.split([' ', ',']).next().unwrap_or("")),
                         CodeBlockKind::Indented => String::new(),
                     };
                     m.code = Some((label, String::new()));
@@ -327,7 +328,7 @@ pub fn markdown(source: &str, width: usize) -> Vec<Row> {
                 Tag::Strong => m.push_style(|s| s.add_modifier(Modifier::BOLD)),
                 Tag::Strikethrough => m.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
                 Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                    m.link = Some((dest_url.to_string(), m.line.len()));
+                    m.link = Some((one_line(&dest_url), m.line.len()));
                     m.push_style(|s| s.add_modifier(Modifier::UNDERLINED));
                 }
                 Tag::Table(_) => {
@@ -395,7 +396,7 @@ pub fn markdown(source: &str, width: usize) -> Vec<Row> {
                 Some((_, code)) => code.push_str(&t),
                 None => {
                     let style = m.style();
-                    m.line.push((t.replace('\n', " ").replace('\t', "    "), style));
+                    m.line.push((clean(&t).replace('\n', " ").replace('\t', "    "), style));
                 }
             },
             Event::Code(t) => {
@@ -417,9 +418,44 @@ pub fn markdown(source: &str, width: usize) -> Vec<Row> {
     m.rows
 }
 
+/// Markdown as one clean line of plain text, for a preview.
+pub fn unmarked(source: &str) -> String {
+    let inline = |tag| matches!(tag, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link);
+    let mut out = String::new();
+    for event in Parser::new_ext(&clean(source), OPTIONS) {
+        match event {
+            // One part at a time, so a code written as an entity can't swallow what follows it.
+            Event::Text(t) | Event::Code(t) | Event::Html(t) | Event::InlineHtml(t) => out.push_str(&clean(&t)),
+            Event::Start(tag) if inline(tag.to_end()) => {}
+            Event::End(tag) if inline(tag) => {}
+            _ => out.push(' '),
+        }
+    }
+    one_line(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_has_no_marks_and_runs_no_words_together() {
+        let source = "# Title\n**Bo**ld and `co de`, [a link](http://x)\nnext\n\n- one\n  - two\n\n```sh\nls *.rs\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n\n1 < 2 * 3";
+        assert_eq!(unmarked(source), "Title Bold and co de, a link next one two ls *.rs a b 1 2 1 < 2 * 3");
+        assert_eq!(unmarked("a\u{1b}[31mb &#27;]0;x &#x202e;c **unfinished"), "ab ]0;x c **unfinished");
+    }
+
+    #[test]
+    fn codes_written_as_entities_are_cleaned_too() {
+        let source = "a&#27;[2J&#x202e;b [c](http://x/&#x202e;y&#27;)\n\n~~~ l&#x202e;&#27;\nraw &#27;\n~~~\n\n| t&#x202e; |\n|---|";
+        let rows = markdown(source, 60);
+        let text = shown(&rows).join("\n");
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+        assert!(
+            text.contains("a[2Jb c (http://x/y)") && text.contains("─ l ─") && text.contains("raw &#27;"),
+            "{text}"
+        );
+    }
 
     fn shown(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| r.spans.iter().map(|(s, _)| s.as_str()).collect()).collect()

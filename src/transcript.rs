@@ -49,6 +49,11 @@ pub enum Item {
         head: String,
         text: String,
     },
+    /// The same in a box of its own, where a conversation is only such messages.
+    Boxed {
+        head: String,
+        text: String,
+    },
     /// An earlier conversation that came with a prompt when the model changed.
     Moved(String),
     Notice(String),
@@ -281,9 +286,9 @@ impl Transcript {
         self.changed(index);
     }
 
-    /// Change the line above a message between sessions.
+    /// Change the line at the top of a message in a box.
     pub fn set_head(&mut self, index: usize, new: String) {
-        let Some(Entry { item: Item::Message { head, .. }, .. }) = self.entries.get_mut(index) else { return };
+        let Some(Entry { item: Item::Boxed { head, .. }, .. }) = self.entries.get_mut(index) else { return };
         *head = new;
         self.changed(index);
     }
@@ -858,6 +863,7 @@ fn draw(e: &Entry, open: bool, index: usize, width: usize) -> Vec<Row> {
             rows.extend(lead(markdown(text, inner), "  ", Style::new()));
             rows
         }
+        Item::Boxed { head, text } => boxed(head, text, width),
         Item::Moved(t) => {
             let first = one_line(t.lines().next().unwrap_or(""));
             let label = format!("{} {first} · {} before that", if open { "▾" } else { "▸" }, lines(t.lines().count()));
@@ -873,6 +879,28 @@ fn draw(e: &Entry, open: bool, index: usize, width: usize) -> Vec<Row> {
             lead(plain(t, red, inner), "✗ ", red)
         }
     }
+}
+
+/// A message in a box with `head` in its top border, going on inside if it's too long.
+fn boxed(head: &str, text: &str, width: usize) -> Vec<Row> {
+    // The least that a copy box in it needs.
+    let width = width.max(20);
+    let (inner, border, style) = (width - 4, dim(), Style::new().fg(Color::Magenta));
+    let mut heads = plain(head, style, width - 6).into_iter();
+    let first = heads.next().unwrap_or_default().slice(0..width);
+    let fill = "─".repeat(width - 5 - first.width());
+    let edge = |spans| Row { content: 0..0, ..Row::new(spans) };
+    let mut rows = vec![edge(vec![("╭─ ".into(), border), (first, style), (format!(" {fill}╮"), border)])];
+    for mut row in heads.chain(markdown(text, inner)) {
+        // The screen leaves tabs out, which would move the border.
+        row.spans.iter_mut().for_each(|(s, _)| *s = s.replace('\t', " "));
+        let pad = " ".repeat(inner.saturating_sub(spans_width(&row.spans)));
+        row.spans.push((format!("{pad} │"), border));
+        row.indent(vec![("│ ".into(), border)]);
+        rows.push(row);
+    }
+    rows.push(edge(vec![(format!("╰{}╯", "─".repeat(width - 2)), border)]));
+    rows
 }
 
 /// `free` columns at the end of the title are for the time.
@@ -1031,6 +1059,25 @@ mod tests {
             (0..3).for_each(|i| call(&mut t, i, title, "completed", "x"));
             assert!(shown(&mut t, width)[0].width() <= width);
         }
+    }
+
+    #[test]
+    fn a_boxed_message_fits_its_box_at_any_width() {
+        let head = "a-long-agent-name → 日本語 · 2026-12-23 10:00 · task · unread for b, c";
+        let text = "`tab\there` 日本語日本語日本語日本語\n\n> - quoted\n\n```sh\nls\t*.rs\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+        for width in 0..100 {
+            let mut t = Transcript::default();
+            t.push(Item::Boxed { head: head.into(), text: text.into() });
+            let rows = shown(&mut t, width);
+            assert!(rows[..rows.len() - 1].iter().all(|r| r.width() == width.max(20)), "{width}: {rows:#?}");
+            assert!(rows[0].starts_with("╭─ a") && rows[rows.len() - 2].starts_with('╰'));
+            assert!(rows.concat().replace(['│', ' ', '─', '╮'], "").contains("unreadforb,c"), "{width}: {rows:#?}");
+            assert_eq!(t.last_copy().as_deref(), Some("ls\t*.rs"));
+        }
+        // Messages elsewhere have none.
+        let mut t = Transcript::default();
+        t.push(Item::Message { head: "from b".into(), text: "hi".into() });
+        assert_eq!(shown(&mut t, 40), ["◂ from b", "  hi", ""]);
     }
 
     #[test]

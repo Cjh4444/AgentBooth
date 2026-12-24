@@ -191,6 +191,18 @@ fn claim(db: &Connection, id: i64, project: &str, name: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// What a tool process's session is called now, and the thread it works in. The window may have
+/// renamed or closed the session since the process started.
+fn current(db: &Connection, id: i64, key: &str) -> Result<(String, Option<i64>)> {
+    db.query_row(
+        "SELECT name, chain FROM sessions WHERE id = ?1 AND key = ?2 AND name IS NOT NULL",
+        params![id, key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .context("this booth session has ended")
+}
+
 /// The ids of some sessions, as `json_each` takes them.
 fn ids<'a>(buses: impl Iterator<Item = &'a Bus>) -> String {
     serde_json::Value::from_iter(buses.map(|b| b.id)).to_string()
@@ -499,12 +511,13 @@ impl Bus {
     // ---- For the agent ----
 
     pub fn agents(&self) -> Result<String> {
+        let (own, _) = current(&self.db, self.id, &self.key)?;
         let mut query = self.db.prepare(
             "SELECT name, agent, state, attention IS NOT NULL, seen > ?3 FROM sessions
                  WHERE project = ?1 AND id != ?2 AND name IS NOT NULL AND (seen > ?3 OR acp IS NOT NULL) ORDER BY seen DESC LIMIT 20",
         )?;
         let mut rows = query.query(params![self.project, self.id, now() - ALIVE])?;
-        let mut out = format!("You are {}.\n", self.name);
+        let mut out = format!("You are {own}.\n");
         let alone = out.len();
         while let Some(r) = rows.next()? {
             let (name, agent, state): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
@@ -533,6 +546,7 @@ impl Bus {
             .optional()?)
     }
 
+    /// Send a message to one agent, or to several with commas between their names. All of them get it, or none.
     pub fn send(&mut self, to: &str, kind: &str, body: &str, reply_to: Option<i64>) -> Result<String> {
         ensure!(["task", "reply", "note"].contains(&kind), "kind must be task, reply or note");
         ensure!(kind != "reply" || reply_to.is_some(), "a reply needs reply_to, the number of the message it answers");
@@ -540,24 +554,24 @@ impl Bus {
         ensure!(!body.trim().is_empty(), "the body is empty");
         ensure!(body.len() <= BODY_LIMIT, "the body is over 16 KB; put it in a file and send the path");
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The window may have renamed or closed this session since the tool process started.
-        let (name, chain): (String, Option<i64>) = tx
-            .query_row(
-                "SELECT name, chain FROM sessions WHERE id = ?1 AND key = ?2 AND name IS NOT NULL",
-                params![self.id, self.key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .context("this booth session has ended")?;
-        let (recipient, open): (i64, bool) = tx
-            .query_row(
-                "SELECT id, seen > ?3 FROM sessions WHERE project = ?1 AND name = ?2",
-                params![self.project, to, now() - ALIVE],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .with_context(|| format!("no agent here is called \"{}\"; use list_agents", one_line(to)))?;
-        ensure!(recipient != self.id, "that's you");
+        let (name, chain) = current(&tx, self.id, &self.key)?;
+        // As (session, name, whether it's open). A wrong name ends this before anything is stored.
+        let mut recipients: Vec<(i64, &str, bool)> = Vec::new();
+        for to in to.split(',').map(str::trim) {
+            if recipients.iter().any(|r| r.1 == to) {
+                continue;
+            }
+            let (recipient, open) = tx
+                .query_row(
+                    "SELECT id, seen > ?3 FROM sessions WHERE project = ?1 AND name = ?2",
+                    params![self.project, to, now() - ALIVE],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .with_context(|| format!("no agent here is called \"{}\"; use list_agents", one_line(to)))?;
+            ensure!(recipient != self.id, "\"{to}\" is you; name only the others");
+            recipients.push((recipient, to, open));
+        }
         let thread = match reply_to {
             Some(id) => Some(
                 tx.query_row(
@@ -578,39 +592,69 @@ impl Bus {
                 tx.last_insert_rowid()
             }
         };
+        // Every copy counts, and all of them wait if one is over the limit.
         let held: bool = tx.query_row(
-            "SELECT (SELECT count(*) FROM messages WHERE thread = ?1) >= allowed FROM threads WHERE id = ?1",
-            [thread],
+            "SELECT (SELECT count(*) FROM messages WHERE thread = ?1) + ?2 > allowed FROM threads WHERE id = ?1",
+            params![thread, recipients.len() as i64],
             |r| r.get(0),
         )?;
-        tx.execute(
-            "INSERT INTO messages (project, thread, reply_to, sender, recipient, sender_name, recipient_name, kind, body, created, held)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![self.project, thread, reply_to, self.id, recipient, name, to, kind, body, now(), held],
-        )?;
-        let id = tx.last_insert_rowid();
+        // `read` knows the copies of a message by what they share, the time included.
+        let created = now();
+        let mut sent = Vec::new();
+        for (recipient, to, _) in &recipients {
+            tx.execute(
+                "INSERT INTO messages (project, thread, reply_to, sender, recipient, sender_name, recipient_name, kind, body, created, held)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![self.project, thread, reply_to, self.id, recipient, name, to, kind, body, created, held],
+            )?;
+            let id = tx.last_insert_rowid();
+            sent.push(if recipients.len() > 1 { format!("#{id} to {to}") } else { format!("#{id}") });
+        }
         tx.commit()?;
-        Ok(match (held, open) {
-            (true, _) => format!(
-                "#{id} is paused: this thread reached its limit without the user. Stop here and tell the user; they can type :continue."
-            ),
-            (_, true) => {
-                format!("Sent #{id}. Don't wait or poll for an answer: finish your turn, and a reply will wake you.")
-            }
-            (_, false) => format!("Sent #{id}. {to} is closed, so it will get this when the user reopens it."),
-        })
+        let sent = sent.join(", ");
+        if held {
+            return Ok(format!(
+                "Not delivered yet, {sent} is paused: this thread reached its limit without the user. Stop here and tell the user; they can type :continue."
+            ));
+        }
+        let mut out = format!("Sent {sent}.");
+        let closed: Vec<&str> = recipients.iter().filter(|r| !r.2).map(|r| r.1).collect();
+        if closed.len() < recipients.len() {
+            out += " Don't wait or poll for an answer: finish your turn, and a reply will wake you.";
+        }
+        if !closed.is_empty() {
+            let are = if closed.len() == 1 { "is" } else { "are" };
+            _ = write!(out, " {} {are} closed, so this waits there until the user reopens it.", closed.join(", "));
+        }
+        Ok(out)
     }
 
     pub fn read(&mut self, thread: Option<i64>) -> Result<String> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A thread shows both sides; otherwise only what is unread.
-        let sql = "SELECT id, thread, sender_name, recipient_name, kind, body, recipient = ?1 FROM messages WHERE held = 0 AND ";
+        // The other copies `send` stored of message m.
+        let copies = "FROM messages c WHERE c.thread = m.thread AND c.created = m.created AND c.sender = m.sender
+            AND c.recipient != m.recipient AND c.kind = m.kind AND c.reply_to IS m.reply_to AND c.body = m.body";
+        // Names as they are now, as those are what an answer can go to.
+        let name = |of: &str| format!("coalesce((SELECT name FROM sessions WHERE id = {of}), {of}_name)");
+        let sql = format!(
+            "SELECT id, thread, {}, {}, kind, body, recipient = ?1,
+                 (SELECT group_concat(name, ', ') FROM (SELECT {} AS name {copies} GROUP BY c.recipient ORDER BY min(c.id)))
+                 FROM messages m WHERE held = 0 AND ",
+            name("m.sender"),
+            name("m.recipient"),
+            name("c.recipient"),
+        );
+        // A thread shows both sides, and one copy of each message; otherwise only what is unread.
         let (filter, limit) = match thread {
             Some(_) => (
-                "thread = ?2 AND EXISTS (SELECT 1 FROM messages WHERE thread = ?2 AND ?1 IN (sender, recipient)) ORDER BY id DESC",
+                format!(
+                    "thread = ?2 AND EXISTS (SELECT 1 FROM messages WHERE thread = ?2 AND ?1 IN (sender, recipient))
+                         AND (recipient = ?1 OR NOT EXISTS (SELECT 1 {copies} AND (c.recipient = ?1 OR c.id < m.id)))
+                         ORDER BY id DESC"
+                ),
                 20,
             ),
-            None => ("recipient = ?1 AND read IS NULL AND ?2 IS NULL ORDER BY id", READ_AT_ONCE),
+            None => ("recipient = ?1 AND read IS NULL AND ?2 IS NULL ORDER BY id".into(), READ_AT_ONCE),
         };
         let mut found: Vec<(i64, i64, String, bool)> = tx
             .prepare(&format!("{sql}{filter} LIMIT {limit}"))?
@@ -618,10 +662,11 @@ impl Bus {
                 let (id, thread): (i64, i64) = (r.get(0)?, r.get(1)?);
                 let (from, to, kind): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
                 let body: String = r.get(5)?;
+                let others = r.get::<_, Option<String>>(7)?.map(|o| format!(", also to {o}")).unwrap_or_default();
                 Ok((
                     id,
                     thread,
-                    format!("--- #{id} from {from} to {to} · {kind} · thread {thread}\n{body}\n"),
+                    format!("--- #{id} from {from} to {to}{others} · {kind} · thread {thread}\n{body}\n"),
                     r.get(6)?,
                 ))
             })?
@@ -706,19 +751,18 @@ impl Mail {
     }
 
     /// The first messages after one and up to another that have every word in their text, names or
-    /// project, oldest first, each with the text around the first word. None are left when it returns none.
-    pub fn search(&self, words: &[&str], after: i64, last: i64) -> Result<Vec<(i64, String)>> {
+    /// project, oldest first. None are left when it returns none.
+    pub fn search(&self, words: &[String], after: i64, last: i64) -> Result<Vec<i64>> {
         let mut query = self.0.prepare_cached(
-            "SELECT id, substr(body, max(1, instr(lower(body), lower(?2)) - 40), 400) FROM messages m
-                 WHERE id > ?3 AND id <= ?4 AND NOT EXISTS (SELECT 1 FROM json_each(?1) WHERE NOT instr(
+            "SELECT id FROM messages m
+                 WHERE id > ?2 AND id <= ?3 AND NOT EXISTS (SELECT 1 FROM json_each(?1) WHERE NOT instr(
                      lower(m.body || ' ' || m.sender_name || ' ' || m.recipient_name || ' ' || m.project || ' ' ||
                          coalesce((SELECT group_concat(name, ' ') FROM sessions WHERE id IN (m.sender, m.recipient)), '')),
                      lower(value)))
-                 ORDER BY id LIMIT ?5",
+                 ORDER BY id LIMIT ?4",
         )?;
-        let all = serde_json::Value::from(words).to_string();
-        let first = words.first().copied().unwrap_or_default();
-        let rows = query.query_map(params![all, first, after, last, AT_ONCE], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let words = serde_json::Value::from(words).to_string();
+        let rows = query.query_map(params![words, after, last, AT_ONCE], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -894,6 +938,72 @@ mod tests {
         assert!(error(c.send("gemini", "reply", "hi", Some(1))).contains("you have no message"));
         assert!(error(b.send("claude", "order", "hi", None)).contains("kind"));
         assert!(error(b.send("claude", "note", &"x".repeat(BODY_LIMIT + 1), None)).contains("16 KB"));
+    }
+
+    #[test]
+    fn a_tool_process_learns_its_new_name() {
+        let room = Room::new();
+        let (mut a, mut b) = (room.join("claude", None), room.join("gemini", None));
+        let tool = Bus::by_key(&room.path(), &a.key).unwrap();
+        a.send("gemini", "note", "hi", None).unwrap();
+        a.rename("haiku-1").unwrap();
+        assert!(tool.agents().unwrap().starts_with("You are haiku-1.\n"));
+        assert!(b.agents().unwrap().contains("- haiku-1 (claude)"));
+        assert!(b.read(None).unwrap().contains("#1 from haiku-1 to gemini · note"), "the name an answer can go to");
+    }
+
+    #[test]
+    fn a_message_to_a_group_reaches_all_of_it_or_none() {
+        let room = Room::new();
+        let (mut a, mut b, mut c) = (room.join("a", None), room.join("b", None), room.join("c", None));
+        let _far = Bus::join(&room.path(), "/elsewhere".into(), "far", None, None).unwrap();
+        let count = |bus: &Bus| -> i64 { bus.db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap() };
+        for bad in ["b, nobody", "b, far", "b, a", "b,", ",", "", "b c", "b, x\u{1b}[2J\u{202e}", "b, c' OR '1'='1"] {
+            let why = error(a.send(bad, "note", "hi", None));
+            assert!(!why.contains(['\u{1b}', '\u{202e}']), "{why:?}");
+        }
+        let threads: i64 = a.db.query_row("SELECT count(*) FROM threads", [], |r| r.get(0)).unwrap();
+        assert_eq!((count(&a), threads), (0, 0));
+
+        c.leave().unwrap();
+        let sent = a.send(" b,c , b", "task", "to both", None).unwrap();
+        assert!(sent.starts_with("Sent #1 to b, #2 to c. Don't wait") && sent.contains(" c is closed"), "{sent}");
+        b.send("a", "reply", "only a", Some(1)).unwrap();
+        // Each sees it once, as its own copy if it has one.
+        for (bus, copy) in [(&mut b, "#1 from a to b, also to c · task"), (&mut c, "#2 from a to c, also to b · task")]
+        {
+            for thread in [None, Some(1)] {
+                let text = bus.read(thread).unwrap();
+                assert!(text.contains(copy) && text.matches("to both").count() == 1, "{text}");
+            }
+            assert_eq!(bus.read(None).unwrap(), "No messages.");
+        }
+        let text = a.read(Some(1)).unwrap();
+        assert!(text.contains("#1 from a to b, also to c") && text.matches("to both").count() == 1, "{text}");
+        assert!(text.contains("#3 from b to a · reply"), "{text}");
+        // An answer to everyone, after one of them got another name.
+        b.rename("critic").unwrap();
+        c.send("a, critic", "reply", "for all", Some(2)).unwrap();
+        assert!(b.read(None).unwrap().contains("#5 from c to critic, also to a · reply · thread 1"));
+    }
+
+    #[test]
+    fn a_groups_copies_all_count_and_pause_together() {
+        let room = Room::new();
+        let (mut a, mut b, mut c) = (room.join("a", None), room.join("b", None), room.join("c", None));
+        a.send("b", "note", "first", None).unwrap();
+        for _ in 0..4 {
+            assert!(a.send("b, c", "note", "more", Some(1)).unwrap().starts_with("Sent"));
+        }
+        // One more would fit, but not two.
+        assert!(a.send("b, c", "note", "too many", Some(1)).unwrap().contains("#10 to b, #11 to c is paused"));
+        for bus in [&mut b, &mut c] {
+            while bus.read(None).unwrap() != "No messages." {}
+            assert!(!bus.read(Some(1)).unwrap().contains("too many"));
+            assert_eq!(bus.poll("idle", None).unwrap().held, 1);
+        }
+        assert_eq!(b.release().unwrap(), 1);
+        assert!(b.read(None).unwrap().contains("too many") && c.read(None).unwrap().contains("too many"));
     }
 
     #[test]

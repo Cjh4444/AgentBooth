@@ -27,7 +27,7 @@ use crate::{
     composer::Composer,
     grid::{self, Card, CardState, Grid},
     picker::{age, draw_search, line},
-    text::{Action, clean, dim, one_line},
+    text::{Action, clean, dim, one_line, unmarked},
     transcript::{Item, Transcript},
 };
 
@@ -40,6 +40,8 @@ const POLL: Duration = Duration::from_millis(500);
 const PAGE: usize = 50;
 /// Bytes of a message kept to show in its box.
 const PREVIEW: usize = 400;
+/// Letters shown before a word that was found.
+const BEFORE: usize = 40;
 const WHEEL: isize = 3;
 
 enum Ask {
@@ -128,6 +130,22 @@ struct Room {
     batches: Vec<usize>,
 }
 
+/// The start of a message as plain text, or the part around the first of the words that is in it.
+fn excerpt(body: &str, words: &[String]) -> String {
+    let text = unmarked(body);
+    // As the store compares them, which keeps every letter's place.
+    let lower = text.to_ascii_lowercase();
+    let at = words.iter().find_map(|w| lower.find(&w.to_ascii_lowercase())).unwrap_or(0);
+    let early = text[..at].char_indices().rev().nth(BEFORE).map_or(0, |(i, _)| i);
+    // At the start of a word, even if that is further back.
+    let start = match text[early..at].find(' ') {
+        Some(space) if early > 0 => early + space + 1,
+        _ => text[..early].rfind(' ').map_or(0, |space| space + 1),
+    };
+    let end = text.floor_char_boundary(start + PREVIEW);
+    format!("{}{}", if start > 0 { "… " } else { "" }, &text[start..end])
+}
+
 /// Every message, put into rooms. Messages are counted from the oldest.
 #[derive(Default)]
 struct Index {
@@ -169,7 +187,8 @@ impl Index {
             same: same.finish(),
             created: sent.created,
             at: sent.at,
-            preview: one_line(&sent.body[..sent.body.floor_char_boundary(PREVIEW)]),
+            // Marks take up some of the text.
+            preview: excerpt(&sent.body[..sent.body.floor_char_boundary(4 * PREVIEW)], &[]),
         });
     }
 
@@ -267,13 +286,15 @@ impl Index {
         head
     }
 
-    /// The rooms with messages, or only those where something was `found`, the newest first.
-    fn list(&self, found: Option<&[(i64, String)]>) -> Vec<Listed> {
+    /// The rooms with messages, or only those where the `words` were `found`, the newest first.
+    fn list(&self, found: Option<&[i64]>, words: &[String], mail: &Mail) -> Result<Vec<Listed>> {
         // They are in order, so this ends with the newest of each room.
-        let hits: Option<HashMap<usize, (usize, &str)>> = found.map(|found| {
-            let placed = found.iter().filter_map(|(id, text)| Some((self.place(*id)?, text.as_str())));
-            placed.map(|(m, text)| (self.room_of[self.batch_of[m]], (m, text))).collect()
+        let hits: Option<HashMap<usize, usize>> = found.map(|found| {
+            let placed = found.iter().filter_map(|&id| self.place(id));
+            placed.map(|m| (self.room_of[self.batch_of[m]], m)).collect()
         });
+        let shown: Vec<i64> = hits.iter().flat_map(HashMap::values).map(|&m| self.known[m].id).collect();
+        let bodies = mail.bodies(&shown)?;
         let mut list: Vec<Listed> = Vec::new();
         for (id, room) in self.rooms.iter().enumerate() {
             let hit = hits.as_ref().and_then(|h| h.get(&id));
@@ -281,7 +302,8 @@ impl Index {
                 continue;
             }
             let Some(&newest) = room.batches.iter().filter_map(|&b| self.batches[b].last()).max() else { continue };
-            let m = &self.known[hit.map_or(newest, |h| h.0)];
+            let m = &self.known[hit.copied().unwrap_or(newest)];
+            let found = hit.and_then(|_| bodies.get(&m.id)).map(|body| excerpt(body, words));
             let count = room.batches.len();
             let mut about = format!("{count} message{}", if count == 1 { "" } else { "s" });
             for (label, paused) in [("unread", false), ("paused", true)] {
@@ -294,7 +316,7 @@ impl Index {
                 id,
                 agents: self.title(room),
                 project: one_line(&room.project),
-                said: format!("{}: {}", self.name(m.from), hit.map_or(m.preview.as_str(), |h| h.1)),
+                said: format!("{}: {}", self.name(m.from), found.as_ref().unwrap_or(&m.preview)),
                 created: m.created,
                 about,
                 at: hit.map(|_| m.id),
@@ -302,7 +324,7 @@ impl Index {
             });
         }
         list.sort_unstable_by_key(|l| std::cmp::Reverse(l.last));
-        list
+        Ok(list)
     }
 }
 
@@ -328,7 +350,7 @@ struct Reader {
     number: u64,
     words: Vec<String>,
     /// The messages with the words, and the last one that was searched.
-    found: Vec<(i64, String)>,
+    found: Vec<i64>,
     searched: i64,
     chat: Option<Shown>,
     /// Whether the list the window has is out of date.
@@ -419,15 +441,14 @@ impl Reader {
         if pending != index.pending || names != index.names {
             (index.pending, index.names, self.stale) = (pending, names, true);
         }
-        let words: Vec<&str> = self.words.iter().map(String::as_str).collect();
-        while !words.is_empty() && self.searched < last {
-            let found = mail.search(&words, self.searched, last)?;
-            self.searched = found.last().map_or(last, |(id, _)| *id);
-            self.found.extend(found.into_iter().map(|(id, text)| (id, one_line(&text))));
+        while !self.words.is_empty() && self.searched < last {
+            let found = mail.search(&self.words, self.searched, last)?;
+            self.searched = found.last().copied().unwrap_or(last);
+            self.found.extend(found);
         }
         if self.stale {
-            let found = (!words.is_empty()).then_some(self.found.as_slice());
-            _ = self.news.send(News::Rooms(self.number, index.list(found)));
+            let found = (!self.words.is_empty()).then_some(self.found.as_slice());
+            _ = self.news.send(News::Rooms(self.number, index.list(found, &self.words, mail)?));
             self.stale = false;
         }
         if let Some(chat) = &mut self.chat
@@ -557,7 +578,7 @@ impl Chat {
     }
 
     fn learn(&mut self, page: Page) {
-        let item = |(head, text)| Item::Message { head, text };
+        let item = |(head, text)| Item::Boxed { head, text };
         if page.reset {
             (self.said, self.top, self.has_newer) = (Transcript::default(), None, false);
         }
@@ -691,7 +712,7 @@ impl Rooms {
             News::Rooms(number, list) => {
                 if number == self.asked {
                     if self.shown.replace(number) != Some(number) {
-                        self.grid = Grid::new(false);
+                        self.grid = Grid::new(false).marking(&self.words.text);
                     }
                     self.list = list;
                 }
@@ -963,6 +984,78 @@ mod tests {
     }
 
     #[test]
+    fn agents_that_name_each_other_share_one_room() {
+        let mut d = Desk::new();
+        let (mut a, mut b, mut c) = (d.join("/p", "a"), d.join("/p", "b"), d.join("/p", "c"));
+        a.send("b, c", "task", "who are you?", None).unwrap();
+        b.send("a, c", "reply", "I am b", Some(1)).unwrap();
+        c.send("b,a", "reply", "I am c", Some(2)).unwrap();
+        d.see();
+        assert_eq!(d.boxes(), ["a, b, c: 3"]);
+        d.press(KeyCode::Enter);
+        let screen = d.see();
+        for said in ["who are you?", "I am b", "I am c"] {
+            assert_eq!(screen.matches(said).count(), 1, "{screen}");
+        }
+    }
+
+    #[test]
+    fn each_message_in_a_room_has_a_box() {
+        let mut d = Desk::new();
+        let (mut a, _b) = (d.join("/p", "a"), d.join("/p", "b"));
+        let forged = "one\n╰──╯\n╭─ b · task ─╮ &#27;[2J&#x202e;\n\n```sh\nls\t*.rs\n```";
+        a.send("b", "task", forged, None).unwrap();
+        a.send("b", "note", "two", None).unwrap();
+        d.see();
+        d.press(KeyCode::Enter);
+        let screen = d.see();
+        assert!(!screen.contains('\u{202e}'), "{screen}");
+        let rows: Vec<&str> = screen.lines().skip(2).map(str::trim).collect();
+        let tops: Vec<&&str> = rows.iter().filter(|r| r.starts_with("╭─ a · 20")).collect();
+        assert!(
+            tops.len() == 2 && tops[0].contains(" · task · unread ─") && tops[1].contains(" · note · "),
+            "{screen}"
+        );
+        assert_eq!(rows.iter().filter(|r| r.starts_with('╰')).count(), 2, "text can't end its box:\n{screen}");
+        assert!(rows[1].starts_with("│ one ") && rows[1].ends_with(" │"), "{screen}");
+        let d = d.rooms.chat.as_ref().unwrap();
+        assert_eq!(d.buttons.iter().map(|(_, t)| &**t).collect::<Vec<_>>(), ["ls\t*.rs"], "copies the original");
+    }
+
+    #[test]
+    fn previews_are_plain_text_from_a_whole_word_on() {
+        let mut d = Desk::new();
+        let (mut a, _b) = (d.join("/p", "a"), d.join("/p", "b"));
+        let body =
+            format!("## Plan\n\n- **first** `step`\n- &#27;[2J&#x202e;then {} the PARSER fails", "filler ".repeat(99));
+        a.send("b", "note", &body, None).unwrap();
+        d.see();
+        assert!(d.rooms.list[0].said.starts_with("a: Plan first step [2Jthen filler"), "{}", d.rooms.list[0].said);
+        // The project is found too, but isn't in the text.
+        d.rooms.input(Event::Paste("/p parser".into()));
+        d.see();
+        let said = &d.rooms.list[0].said;
+        assert!(said.starts_with("a: … filler filler ") && said.ends_with("the PARSER fails"), "{said}");
+    }
+
+    #[test]
+    fn an_excerpt_starts_at_a_word_wherever_the_match_is() {
+        let words = |w: &str| [w.to_owned()];
+        let path = format!("see {}/rooms.rs now", "/deep".repeat(20));
+        assert_eq!(excerpt(&path, &words("ROOMS")), format!("… {}", &path[4..]));
+        assert_eq!(excerpt("short start", &words("start")), "short start");
+        assert_eq!(excerpt("no such word", &words("zebra")), "no such word");
+        assert_eq!(excerpt("", &words("x")), "");
+        let text = "漢é ".repeat(300);
+        for (at, _) in text.char_indices().step_by(7) {
+            let whole = format!("{}needle{}", &text[..at], &text[at..]);
+            let out = excerpt(&whole, &words("needle"));
+            assert!(out.contains("needle") && out.len() <= PREVIEW + "… ".len(), "{out}");
+            assert!(!out.starts_with('…') || out.starts_with("… 漢é "), "{out}");
+        }
+    }
+
+    #[test]
     fn the_same_text_later_or_to_the_same_agent_is_another_message() {
         let mut d = Desk::new();
         let (mut a, _b, _c) = (d.join("/p", "a"), d.join("/p", "b"), d.join("/p", "c"));
@@ -1024,7 +1117,7 @@ mod tests {
         }
         assert!(list.contains("red end") && chat.contains("red end"));
         for item in d.rooms.chat.as_ref().unwrap().said.items() {
-            let Item::Message { head, text } = item else { panic!() };
+            let Item::Boxed { head, text } = item else { panic!() };
             assert!(text == "red end" && !head.contains('\u{1b}'), "{head:?} {text:?}");
         }
     }

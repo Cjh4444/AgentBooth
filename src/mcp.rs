@@ -20,9 +20,9 @@ fn tools() -> Value {
         {"name": "list_agents", "description": "List the other agents in this project, and your own name.",
          "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
         {"name": "send_message",
-         "description": "Send a message to another agent. It can't see your conversation, so include paths, what you tried and what done means. Never include secrets. Then finish your turn: a reply wakes you.",
+         "description": "Send a message to another agent, or to several at once. They can't see your conversation, so include paths, what you tried and what done means. Never include secrets. To tell several agents the same thing, name them all in one message, not in a message each: then they share a conversation, and each sees who else got it. To answer everyone in it, name the sender and the others it went to. Each agent you name counts as one message towards the thread's limit. Then finish your turn: a reply wakes you.",
          "inputSchema": {"type": "object", "required": ["to", "kind", "body"], "properties": {
-             "to": {"type": "string", "description": "The agent's name, from list_agents"},
+             "to": {"type": "string", "description": "The agent's name, from list_agents, or several with commas between, such as: haiku-2, haiku-3"},
              "kind": {"type": "string", "enum": ["task", "reply", "note"], "description": "task: please do this. reply: answers a message. note: no answer needed"},
              "body": {"type": "string", "description": "Markdown, up to 16 KB"},
              "reply_to": {"type": "integer", "description": "The number of the message this continues"}}}},

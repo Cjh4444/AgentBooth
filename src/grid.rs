@@ -92,11 +92,18 @@ pub struct Grid {
     armed: Option<(usize, Instant)>,
     targets: Vec<(Rect, Pick)>,
     too_small: bool,
+    /// Lowercase words to mark in what the cards say.
+    marked: Vec<String>,
 }
 
 impl Grid {
     pub fn new(new_card: bool) -> Self {
         Self { new_card, ..Self::default() }
+    }
+
+    /// Mark the words of a search in what the cards say.
+    pub fn marking(self, words: &str) -> Self {
+        Self { marked: words.split_whitespace().map(str::to_ascii_lowercase).collect(), ..self }
     }
 
     /// Start on a card.
@@ -272,6 +279,10 @@ impl Grid {
             }
         };
         let mut style = Style::new();
+        if card.is_some_and(|c| c.about.is_some()) {
+            // Not the border's color, which says how an agent is doing.
+            style = style.fg(Color::Reset);
+        }
         if current {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -314,8 +325,16 @@ impl Grid {
             }
         };
         let room = at.inner(ratatui::layout::Margin::new(2, 1));
-        for ((row, style), y) in rows.iter().zip(room.y..room.bottom()) {
-            frame.buffer_mut().set_stringn(room.x, y, cut(row, inner), inner, *style);
+        let found = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD).remove_modifier(Modifier::DIM);
+        for (n, ((row, style), y)) in rows.iter().zip(room.y..room.bottom()).enumerate() {
+            let row = cut(row, inner);
+            frame.buffer_mut().set_stringn(room.x, y, &row, inner, *style);
+            // The first row is how it is doing, not what it says.
+            let lower = if n > 0 { row.to_ascii_lowercase() } else { String::new() };
+            for (at, word) in self.marked.iter().flat_map(|w| lower.match_indices(w.as_str())) {
+                let (x, width) = (row[..at].width() as u16, row[at..at + word.len()].width() as u16);
+                frame.buffer_mut().set_style(Rect::new(room.x + x, y, width, 1).intersection(room), found);
+            }
         }
     }
 }
@@ -560,6 +579,28 @@ mod tests {
     }
 
     #[test]
+    fn searched_words_are_marked_only_in_what_a_card_says() {
+        let mut cards = many(2);
+        for c in &mut cards {
+            (c.about, c.line) = (Some("1 message".into()), "漢 a Message, messages".into());
+        }
+        let marked = |g: &mut Grid| -> String {
+            let t = screen(g, &cards, 40, 12);
+            let cells = t.backend().buffer().content().iter();
+            cells.filter(|c| c.fg == Color::Yellow && !c.modifier.contains(Modifier::DIM)).map(|c| c.symbol()).collect()
+        };
+        assert_eq!(marked(&mut Grid::new(false).marking(" MESSAGE  zebra ")), "Messagemessage".repeat(2));
+        assert_eq!(marked(&mut Grid::new(false).marking("  ")), "");
+        assert_eq!(marked(&mut Grid::new(false)), "");
+        let t = screen(&mut Grid::new(false), &cards, 40, 12);
+        let b = t.backend().buffer();
+        assert_eq!((b[(0, 6)].fg, b[(2, 6)].symbol(), b[(2, 6)].fg), (Color::DarkGray, "a", Color::Reset));
+        // An agent's name keeps the color of its state.
+        let t = screen(&mut Grid::new(false), &many(2), 40, 12);
+        assert_eq!(t.backend().buffer()[(2, 6)].fg, Color::DarkGray);
+    }
+
+    #[test]
     fn odd_sizes_and_texts_do_not_crash() {
         let mut cards = many(30);
         for c in &mut cards {
@@ -575,7 +616,7 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (19, 30), (20, 5), (20, 6), (21, 7), (200, 60)] {
             for list in [&cards[..], &[]] {
                 for new_card in [false, true] {
-                    let mut g = Grid::new(new_card);
+                    let mut g = Grid::new(new_card).marking("漢 漢漢");
                     shown(&mut g, list, w, h);
                     for code in [KeyCode::Down, KeyCode::Right, KeyCode::Delete, KeyCode::Enter, KeyCode::Up] {
                         press(&mut g, list, code);
