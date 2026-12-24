@@ -2054,6 +2054,10 @@ async fn a_new_session_is_on_its_model_before_the_first_prompt() {
     l.see("Auto").await;
     let again = l.rig.app.launch();
     assert_eq!((again.model.as_deref(), again.name.as_deref()), (Some("opus"), Some("critic")), "for a reload");
+    let odd = json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": "x\u{0}@/etc", "options": []}]);
+    l.rig.app.agent_event(FromAgent::Options(serde_json::from_value(odd).unwrap()));
+    assert_eq!(l.rig.app.launch().model, None, "this could not be passed on");
     crate::close(l.rig.app, l.agent).await;
 }
 

@@ -56,7 +56,12 @@ impl Model {
     }
 }
 
-/// The models in what an agent sent. Only clean ids are kept, as an id is typed, shown and passed on.
+/// Whether a model's id can be typed, shown and passed on. `launch` takes `@/` for the start of a folder.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= LONGEST && one_line(id) == id && !id.contains("@/")
+}
+
+/// The models in what an agent sent.
 fn read(agent: &str, command: &[String], options: &[SessionConfigOption]) -> Vec<Model> {
     let option = options.iter().find(|o| o.category == Some(SessionConfigOptionCategory::Model));
     let Some((_, choices, _)) = option.and_then(choices) else { return Vec::new() };
@@ -64,11 +69,9 @@ fn read(agent: &str, command: &[String], options: &[SessionConfigOption]) -> Vec
     let mut list: Vec<Model> = Vec::new();
     for (label, id) in choices {
         let name: String = label.split(" - ").next().unwrap_or_default().chars().take(LONGEST).collect();
-        // `launch` takes `@/` for the start of a folder.
-        let clean = !id.is_empty() && id.len() <= LONGEST && one_line(&id) == id && !id.contains("@/");
         // The limits on these are too small to be of use.
         let other = |s: &str| ["claude", "gpt"].iter().any(|m| s.to_lowercase().contains(m));
-        if clean && !(agy && (other(&id) || other(&name))) && list.iter().all(|m| m.id != id) {
+        if valid_id(&id) && !(agy && (other(&id) || other(&name))) && list.iter().all(|m| m.id != id) {
             let name = if name.is_empty() { id.clone() } else { name };
             list.push(Model { agent: agent.into(), id, name });
         }
@@ -109,8 +112,8 @@ pub fn leading<'a, 'w>(models: &'a [Model], words: &'w [&'w str]) -> Result<Opti
 /// What to type for each model, and what it is. `agents` are the names that mean an agent instead.
 pub fn typed(models: &[Model], agents: &[String]) -> Vec<(String, String)> {
     let short = |m: &Model| {
-        let other = models.iter().any(|o| o.agent != m.agent && o.fits(&m.id).is_some());
-        !other && !agents.iter().any(|a| m.id.split(' ').next() == Some(a))
+        let own = matches!(find(models, &m.id), Ok(Some(found)) if found == m);
+        own && !agents.iter().any(|a| m.id.split(' ').next() == Some(a))
     };
     let text = |m: &Model| if short(m) { m.id.clone() } else { m.full() };
     models.iter().map(|m| (text(m), format!("{} · {}", m.name, one_line(&m.agent)))).collect()

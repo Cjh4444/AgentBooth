@@ -1018,6 +1018,7 @@ impl App {
         // It may have changed since, or been refused.
         let now = || self.current_model().map(|(id, _)| id);
         let model = self.started_on.as_ref().filter(|_| id.is_none()).map(|asked| now().unwrap_or(asked.clone()));
+        let model = model.filter(|id| models::valid_id(id));
         Launch {
             agent: self.agent.clone(),
             resume: id.cloned(),
