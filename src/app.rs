@@ -37,6 +37,7 @@ use crate::{
     history::{Session, valid_id},
     launch::{self, Launch},
     mcp,
+    models::{self, Model},
     panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
@@ -157,14 +158,18 @@ pub struct App {
     switch_armed: Option<(Session, Instant)>,
     /// The agents the user can start, for completions and help.
     pub kinds: Vec<String>,
-    /// The kind of agent the main loop should start beside this one.
-    pub new: Option<(String, Option<String>)>,
+    /// The models found so far, of every agent the user can start.
+    pub models: Vec<Model>,
+    /// The agent the main loop should start beside this one.
+    pub new: Option<Launch>,
     /// Whether the main loop should close this agent.
     pub close: bool,
     /// Whether the main loop should start booth again in this window.
     pub reload: bool,
     /// The session this was started with. `session` is set once the agent has it open.
     pub resumed: Option<String>,
+    /// The model this was started with, if not the agent's default.
+    pub started_on: Option<String>,
     /// Which agents behind this one need the user.
     pub waiting: Option<String>,
     /// Whether the user asked to see all the window's agents.
@@ -287,10 +292,12 @@ impl App {
             switch_work: None,
             switch_armed: None,
             kinds: Vec::new(),
+            models: Vec::new(),
             new: None,
             close: false,
             reload: false,
             resumed: None,
+            started_on: None,
             waiting: None,
             open_grid: false,
             greeting: None,
@@ -1006,14 +1013,19 @@ impl App {
     }
 
     /// What starts this agent again where it is now. It has nothing to resume before
-    /// the first prompt, so then only the name is kept.
+    /// the first prompt, so then only the name and a model asked for are kept.
     pub fn launch(&self) -> Launch {
         // Mail may have been all it got.
         let id = self.session.as_ref().filter(|_| self.prompts > 0).or(self.resumed.as_ref()).filter(|id| valid_id(id));
+        // It may have changed since, or been refused.
+        let now = || self.current_model().map(|(id, _)| id);
+        let model = self.started_on.as_ref().filter(|_| id.is_none()).map(|asked| now().unwrap_or(asked.clone()));
+        let model = model.filter(|id| models::valid_id(id));
         Launch {
             agent: self.agent.clone(),
             resume: id.cloned(),
             name: self.bus.as_ref().filter(|_| id.is_none()).map(|b| b.name.clone()),
+            model,
             folder: self.cwd.clone(),
         }
     }
@@ -1457,18 +1469,27 @@ impl App {
         }
     }
 
-    /// `:new`, then an agent's name to look up, then what to call it. The window starts it.
+    /// `:new`, then an agent or a model to look up, then what to call it. The window starts it.
     fn new_command(&mut self, value: &str) {
-        let mut words = value.split_whitespace();
-        let agent = words.next().unwrap_or(&self.agent).to_owned();
-        let name = words.next();
-        if words.next().is_some() {
-            return self.say("Use :new, an agent and at most one name");
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let known = words.first().is_none_or(|w| self.kinds.iter().any(|k| k == w));
+        // An agent wins, unless what follows can only be the rest of a model's name.
+        let model = if known && words.len() < 3 { Ok(None) } else { models::leading(&self.models, &words) };
+        let (agent, model, rest) = match model {
+            Ok(Some((m, rest))) => (m.agent.clone(), Some(m.id.clone()), rest),
+            Ok(None) => {
+                (words.first().unwrap_or(&self.agent.as_str()).to_string(), None, words.get(1..).unwrap_or(&[]))
+            }
+            Err(e) => return self.refused(&e.to_string()),
+        };
+        if rest.len() > 1 {
+            return self.say("Use :new, an agent or a model, and at most one name");
         }
+        let name = rest.first().copied();
         if let Some(Err(e)) = name.map(bus::valid_name) {
             return self.say(&format!("Couldn't do that: {e}"));
         }
-        self.new = Some((agent, name.map(str::to_owned)));
+        self.new = Some(Launch { agent, resume: None, name: name.map(str::to_owned), model, folder: self.cwd.clone() });
     }
 
     fn help(&mut self) {
@@ -1550,6 +1571,11 @@ impl App {
             for kind in same.into_iter().chain(others) {
                 list.push((format!(":new {}", one_line(kind)), "Start this agent too, in this window".into()));
             }
+            // Too many to list among all the commands.
+            if text.starts_with(":new ") {
+                let models = models::typed(&self.models, &self.kinds).into_iter();
+                list.extend(models.map(|(model, about)| (format!(":new {model}"), about)));
+            }
             list.push((":close".into(), "Stop this agent and show the next".into()));
             list.push((":reload".into(), "Start booth and its agents again, in these sessions".into()));
             list.push((":help".into(), "Keys and commands".into()));
@@ -1564,6 +1590,8 @@ impl App {
         let typed = text.to_lowercase();
         let (mut first, rest): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|(n, _)| n.to_lowercase().starts_with(&typed));
+        // Enter takes the first, which must not be a longer name than the one typed in full.
+        first.sort_by_key(|(n, _)| n.to_lowercase() != typed);
         first.extend(rest.into_iter().filter(|(n, _)| n.to_lowercase().contains(&typed[1..])));
         first
     }
@@ -2192,7 +2220,7 @@ plans open for comments by themselves · :review comments on the last message, :
 :messages what agents said to each other · :name renames this agent · :continue lets paused messages go on
 ctrl+f or :find <words> searches this conversation, :find again goes older
 :handoff <name> sends a summary of this work to another agent
-:new <agent> [name] starts another agent here, and the others go on · :close stops the one you see
+:new <agent or model> [name] starts another agent here, and the others go on · :close stops the one you see
 :reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 click a tool call to open or fold it · ctrl+o opens or folds them all, and new ones follow
@@ -2234,7 +2262,7 @@ fn setting_name(o: &SessionConfigOption) -> String {
 }
 
 /// A setting's id, its choices as (label, value), and the current value.
-fn choices(o: &SessionConfigOption) -> Option<(String, Choices, String)> {
+pub fn choices(o: &SessionConfigOption) -> Option<(String, Choices, String)> {
     let SessionConfigKind::Select(s) = &o.kind else { return None };
     let options: Vec<_> = match &s.options {
         SessionConfigSelectOptions::Ungrouped(o) => o.iter().collect(),

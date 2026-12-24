@@ -11,6 +11,7 @@ mod history;
 mod launch;
 mod mcp;
 mod menu;
+mod models;
 mod panel;
 mod picker;
 mod review;
@@ -36,17 +37,23 @@ use clap::Parser;
 use history::Session;
 use launch::{Launch, Prepared};
 use menu::Menu;
+use models::{Model, Models};
 use picker::Picker;
 use ratatui::crossterm::{
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-        EnableMouseCapture, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-        poll, read,
+        EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll, read,
     },
     execute,
     terminal::{SetTitle, supports_keyboard_enhancement},
 };
-use ratatui::{Terminal, backend::Backend};
+use ratatui::{
+    Terminal,
+    backend::Backend,
+    widgets::{Paragraph, Wrap},
+};
+use text::one_line;
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
@@ -54,12 +61,15 @@ use tokio::{
 
 /// How often a window checks for messages and alerts.
 const TICK: Duration = Duration::from_millis(500);
+/// How long to look for a model named on the command line.
+const LOOK: Duration = Duration::from_secs(30);
 
 /// Run a coding agent in the terminal.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     /// Agent to start: claude, gemini, or one from ~/.config/booth/config.toml.
+    /// Or a model one of them offers, as MODEL or AGENT/MODEL.
     /// Chosen from a menu if you don't name one
     agent: Option<String>,
     /// Pick up an earlier session, chosen from a list if you don't name one.
@@ -105,18 +115,21 @@ fn main() -> Result<()> {
         _ = stdout().write_all(history::report(&words.join(" "), stdout().is_terminal())?.as_bytes());
         return Ok(());
     }
-    if let Some(agent) = &cli.agent {
+    // What isn't an agent may be a model, which only the agents can tell.
+    let names = config::names()?;
+    let agent = cli.agent.as_deref().filter(|a| !cli.resume.is_empty() || names.iter().any(|n| n == a));
+    if let Some(agent) = agent {
         config::agent(agent)?;
     }
     // Each session loads its own; a mistake in the config is reported here.
     status::Status::load()?;
     let cwd = std::env::current_dir().context("Can't read the current folder")?;
-    let launches = launch::read(cli.agent.as_deref(), &cli.resume, cli.name.as_deref(), cli.show, &cwd)?;
+    let launches = launch::read(agent, &cli.resume, cli.name.as_deref(), cli.show, &cwd)?;
     anyhow::ensure!(
         launches.is_some() || (std::io::stdin().is_terminal() && stdout().is_terminal()),
         "Choosing from a list needs a terminal. Name an agent, as in \"booth claude\", and a session after --resume."
     );
-    let menu = (launches.is_none() && cli.resume.is_empty()).then(|| menu(&cwd)).transpose()?;
+    let menu = (launches.is_none() && cli.resume.is_empty() && cli.agent.is_none()).then(|| menu(&cwd)).transpose()?;
     for launch in launches.iter().flat_map(|(list, _)| list) {
         launch.config()?;
     }
@@ -151,7 +164,7 @@ fn main() -> Result<()> {
 /// Every agent that can be started in `cwd`, with the one used last selected.
 fn menu(cwd: &Path) -> Result<Menu> {
     let problem = |agent: String| {
-        let launch = Launch { agent, resume: None, name: None, folder: cwd.into() };
+        let launch = Launch { agent, resume: None, name: None, model: None, folder: cwd.into() };
         let problem = launch.config().err().map(|e| e.to_string());
         (launch.agent, problem)
     };
@@ -264,14 +277,23 @@ async fn run(
     // Index what's new for searching. Searching reports any problem itself.
     std::thread::spawn(history::update);
     let store = bus::default_path()?;
-    let launches = match menu {
-        Some(menu) => {
-            let Some(agent) = choose(terminal, &mut input, menu).await? else { return Ok(Vec::new()) };
-            Some((vec![Launch { agent, resume: None, name: cli.name.clone(), folder: cwd.clone() }], 0))
+    let mut models = Models::start();
+    let chosen = match (menu, &cli.agent) {
+        (Some(menu), _) => Some(choose(terminal, &mut input, menu, &mut models).await?),
+        (None, Some(text)) if launches.is_none() && cli.resume.is_empty() => {
+            let model = look_up(terminal, &mut input, text, &mut models, LOOK).await?;
+            Some(model.map(|m| (m.agent, Some(m.id))))
         }
+        _ => None,
+    };
+    let launches = match chosen {
+        Some(Some((agent, model))) => {
+            Some((vec![Launch { agent, resume: None, name: cli.name.clone(), model, folder: cwd.clone() }], 0))
+        }
+        Some(None) => return Ok(Vec::new()),
         None => launches,
     };
-    let (ready, shown) = match launches {
+    let ready = match launches {
         Some((list, shown)) => {
             let list = list.into_iter().map(|l| l.config().map(|config| (l, config))).collect::<Result<Vec<_>>>()?;
             // The booth that `:reload` replaced may still be letting go of the sessions.
@@ -307,7 +329,7 @@ async fn run(
             }
         }
     };
-    session(terminal, enhanced, ready, shown, &mut input, &gate, reload).await
+    session(terminal, enhanced, ready, models, &mut input, &gate, reload).await
 }
 
 /// Whether a session can be opened now, by an agent that is configured and installed.
@@ -321,19 +343,60 @@ fn history_paths() -> Result<(PathBuf, PathBuf)> {
     Ok((history::default_path()?, config::home()?))
 }
 
-/// Let the user choose the agent for a new session. `None` if they'd rather quit.
+/// Let the user choose the agent for a new session, and maybe its model. `None` if they'd rather quit.
 async fn choose<B: Backend<Error: Send + Sync + 'static>>(
     terminal: &mut Terminal<B>,
     input: &mut UnboundedReceiver<Event>,
     mut menu: Menu,
-) -> Result<Option<String>> {
+    models: &mut Models,
+) -> Result<Option<(String, Option<String>)>> {
     loop {
+        menu.found(&models.list);
         terminal.draw(|frame| menu.draw(frame))?;
-        let Some(event) = input.recv().await else { return Ok(None) };
+        let event = tokio::select! {
+            event = input.recv() => event,
+            () = models.changed() => continue,
+        };
+        let Some(event) = event else { return Ok(None) };
         match menu.input(event) {
             menu::Outcome::Open => {}
             menu::Outcome::Close => return Ok(None),
-            menu::Outcome::Start(agent) => return Ok(Some(agent)),
+            menu::Outcome::Start(agent, model) => return Ok(Some((agent, model))),
+        }
+    }
+}
+
+/// Find the model named on the command line once the agents have answered. `None` if the user would
+/// rather quit.
+async fn look_up<B: Backend<Error: Send + Sync + 'static>>(
+    terminal: &mut Terminal<B>,
+    input: &mut UnboundedReceiver<Event>,
+    text: &str,
+    models: &mut Models,
+    limit: Duration,
+) -> Result<Option<Model>> {
+    let end = tokio::time::Instant::now() + limit;
+    let mut late = false;
+    loop {
+        if let Some(model) = models.named(text, late)? {
+            return Ok(Some(model));
+        }
+        let asked = models.waiting.iter().map(|a| one_line(a)).collect::<Vec<_>>().join(", ");
+        let what = format!("Looking for {}. Asking {asked} for models... · esc quit", one_line(text));
+        terminal.draw(|frame| frame.render_widget(Paragraph::new(what).wrap(Wrap { trim: true }), frame.area()))?;
+        tokio::select! {
+            event = input.recv() => match event {
+                Some(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                    let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if ctrl_c || k.code == KeyCode::Esc {
+                        return Ok(None);
+                    }
+                }
+                Some(_) => {}
+                None => return Ok(None),
+            },
+            () = models.changed() => {}
+            () = tokio::time::sleep_until(end) => late = true,
         }
     }
 }
@@ -380,14 +443,15 @@ fn start(
         let args = ["mcp", "--session", &bus.key].map(String::from).to_vec();
         Some(McpServer::Stdio(McpServerStdio::new("booth", std::env::current_exe().ok()?).args(args)))
     });
-    let Launch { agent, resume, folder: cwd, .. } = launch;
+    let Launch { agent, resume, model, folder: cwd, .. } = launch;
     let mut app = app::App::new(agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
     app.quota = status::Quota::for_agent(&config.command, &cwd);
     app.context = context.filter(|_| resume.is_none());
     app.resumed = resume.clone();
+    app.started_on = model.clone();
     app.attach.events = Some(event_tx.clone());
     app.read_branch();
-    let agent = tokio::spawn(agent::run(config, cwd, resume, tools, command_rx, event_tx));
+    let agent = tokio::spawn(agent::run(config, cwd, resume, model, tools, command_rx, event_tx));
     app.use_bus(bus);
     (app, events, agent)
 }
@@ -416,7 +480,7 @@ fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
     let app = agents.shown();
     let (launch, replace) = match (app.switch.take(), app.new.take()) {
         (Some(session), _) => (Launch::from(session), true),
-        (None, Some((agent, name))) => (Launch { agent, resume: None, name, folder: app.folder().into() }, false),
+        (None, Some(launch)) => (launch, false),
         (None, None) => return,
     };
     let open = launch.resume.as_deref().and_then(|id| agents.refusal(&launch.agent, id));
@@ -440,8 +504,8 @@ fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
 async fn session(
     terminal: &mut ratatui::DefaultTerminal,
     enhanced: bool,
-    ready: Vec<Prepared>,
-    shown: usize,
+    (ready, shown): (Vec<Prepared>, usize),
+    mut models: Models,
     input: &mut UnboundedReceiver<Event>,
     gate: &Mutex<()>,
     reload: &mut Option<Command>,
@@ -453,6 +517,7 @@ async fn session(
         agents.add(app, events, agent);
     }
     agents.show(agents.list[shown].id);
+    agents.apps().for_each(|app| app.models = models.list.clone());
     // Nothing was on screen before it.
     agents.switched = None;
     let age = std::env::current_exe().and_then(|p| p.metadata()?.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -532,7 +597,8 @@ async fn session(
                 (agents.opening, stale) = (false, true);
                 match result {
                     Ok(ready) => {
-                        let (app, events, agent) = open(ready);
+                        let (mut app, events, agent) = open(ready);
+                        app.models = models.list.clone();
                         let new = agents.add(app, events, agent);
                         if replace { agents.replace(by, new) } else { agents.show_new(new) }
                     }
@@ -540,6 +606,10 @@ async fn session(
                 }
             }
             () = app.search_results() => stale = true,
+            () = models.changed() => {
+                agents.apps().for_each(|app| app.models = models.list.clone());
+                stale = true;
+            }
             () = tokio::time::sleep(wait) => stale = true,
         }
         // Handle everything that arrived meanwhile before drawing again.

@@ -14,14 +14,15 @@ use agent_client_protocol::{
             ElicitationFormCapabilities, ElicitationMode, ElicitationScope, Implementation, InitializeRequest,
             LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, PromptResponse, RequestPermissionOutcome,
             RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigOption,
-            SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-            StopReason, SubagentCapabilities,
+            SessionConfigOptionCategory, SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
+            SetSessionConfigOptionRequest, StopReason, SubagentCapabilities,
         },
     },
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
+    app::choices,
     attach::Found,
     config::AgentConfig,
     text::{clean, one_line},
@@ -29,6 +30,8 @@ use crate::{
 
 /// How long the agent gets to say that it has a message sent while it works.
 const STEER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+/// How long it gets to change to the model the user started it with.
+const MODEL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 
 pub enum ToAgent {
     Prompt(Vec<ContentBlock>),
@@ -114,23 +117,51 @@ fn explain(e: &Error) -> String {
     })
 }
 
-/// Runs until the UI drops `commands` or the agent exits.
+/// Change a new session to the model with this id. Returns its settings then, or why it keeps its own.
+async fn use_model(
+    cx: &ConnectionTo<Agent>,
+    session: &SessionId,
+    options: &[SessionConfigOption],
+    model: String,
+) -> Result<Vec<SessionConfigOption>, String> {
+    let shown = one_line(&model);
+    let option = options.iter().find(|o| o.category == Some(SessionConfigOptionCategory::Model));
+    let Some((id, choices, current)) = option.and_then(choices) else {
+        return Err(format!("It sent no models, so it isn't using {shown}."));
+    };
+    if current == model {
+        return Ok(options.to_vec());
+    }
+    if !choices.iter().any(|(_, id)| *id == model) {
+        return Err(format!("It doesn't offer {shown} here, so it uses its default model."));
+    }
+    let value = SessionConfigOptionValue::ValueId { value: model.into() };
+    let request = cx.send_request(SetSessionConfigOptionRequest::new(session.clone(), id, value));
+    match tokio::time::timeout(MODEL_WAIT, request.block_task()).await {
+        Ok(Ok(r)) => Ok(r.config_options),
+        Ok(Err(e)) => Err(format!("It refused {shown}, so it uses its default model. {}", explain(&e))),
+        Err(_) => Err(format!("It didn't answer when told to use {shown}, so it may use its default model.")),
+    }
+}
+
+/// Runs until the UI drops `commands` or the agent exits. Only a new session gets the `model`.
 pub async fn run(
     config: AgentConfig,
     cwd: PathBuf,
     resume: Option<String>,
+    model: Option<String>,
     tools: Option<McpServer>,
     commands: UnboundedReceiver<ToAgent>,
     events: UnboundedSender<FromAgent>,
 ) {
-    let result = connect(config, cwd, resume, tools, commands, events.clone()).await;
+    let result = connect(config, cwd, (resume, model), tools, commands, events.clone()).await;
     _ = events.send(FromAgent::Exited(result.err().map(|e| explain(&e))));
 }
 
 async fn connect(
     config: AgentConfig,
     cwd: PathBuf,
-    resume: Option<String>,
+    (resume, model): (Option<String>, Option<String>),
     tools: Option<McpServer>,
     mut commands: UnboundedReceiver<ToAgent>,
     events: UnboundedSender<FromAgent>,
@@ -215,7 +246,15 @@ async fn connect(
                 }
                 None => {
                     let r = cx.send_request(NewSessionRequest::new(cwd).mcp_servers(tools)).block_task().await?;
-                    (r.session_id, r.config_options)
+                    let mut options = r.config_options;
+                    if let Some(model) = model {
+                        // Waited for, so that the first prompt can't go to another model.
+                        match use_model(&cx, &r.session_id, options.as_deref().unwrap_or_default(), model).await {
+                            Ok(new) => options = Some(new),
+                            Err(why) => _ = events.send(FromAgent::Failed(why)),
+                        }
+                    }
+                    (r.session_id, options)
                 }
             };
             _ = events.send(FromAgent::Ready { session: session.to_string(), options: options.unwrap_or_default() });
