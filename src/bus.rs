@@ -715,13 +715,20 @@ impl Mail {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// What some sessions are called now. A closed one may have given up its name.
-    pub fn names(&self, sessions: &[i64]) -> Result<HashMap<i64, String>> {
+    /// What some sessions are called now, unless they gave up their names, and whether
+    /// another session took over the messages of each.
+    pub fn sessions(&self, ids: &[i64]) -> Result<Vec<(i64, Option<String>, bool)>> {
         let mut query = self.0.prepare_cached(
-            "SELECT id, name FROM sessions WHERE name IS NOT NULL AND id IN (SELECT value FROM json_each(?1))",
+            "SELECT id, name, state = 'replaced' FROM sessions WHERE id IN (SELECT value FROM json_each(?1))",
         )?;
-        let rows = query.query_map([serde_json::Value::from(sessions).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let ids = serde_json::Value::from(ids).to_string();
+        let rows = query.query_map([ids], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[cfg(test)]
+    pub fn refuses_writes(&self) -> bool {
+        self.0.execute("UPDATE messages SET read = 1", []).is_err()
     }
 }
 

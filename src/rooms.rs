@@ -145,6 +145,8 @@ struct Index {
     names: HashMap<i64, String>,
     /// Unread messages, and whether each is paused.
     pending: HashMap<i64, bool>,
+    /// Sessions here whose messages another has taken over.
+    replaced: Vec<i64>,
 }
 
 impl Index {
@@ -388,6 +390,14 @@ impl Reader {
             none => none.insert(Mail::open(&self.path)?),
         };
         let index = &mut self.index;
+        let sessions = mail.sessions(&index.called.keys().copied().collect::<Vec<_>>())?;
+        let replaced: Vec<i64> = sessions.iter().filter(|s| s.2).map(|s| s.0).collect();
+        if replaced.iter().any(|id| !index.replaced.contains(id)) {
+            // Old messages now belong to another session, so read them all again. That is rare,
+            // and the rooms keep their ids.
+            (index.known, index.batch_of, index.called) = (Vec::new(), Vec::new(), HashMap::new());
+        }
+        index.replaced = replaced;
         let last = loop {
             let last = index.known.last().map_or(0, |m| m.id);
             let new = mail.after(last)?;
@@ -401,8 +411,8 @@ impl Reader {
             self.stale = true;
         }
         let pending = mail.pending()?;
-        let mut names = mail.names(&index.called.keys().copied().collect::<Vec<_>>())?;
-        names.values_mut().for_each(|name| *name = one_line(name));
+        let sessions = mail.sessions(&index.called.keys().copied().collect::<Vec<_>>())?;
+        let names = sessions.into_iter().filter_map(|(id, name, _)| Some((id, one_line(&name?)))).collect();
         if pending != index.pending || names != index.names {
             (index.pending, index.names, self.stale) = (pending, names, true);
         }
@@ -832,5 +842,345 @@ impl Rooms {
         };
         let width = usize::from(area.width).saturating_sub(1);
         frame.buffer_mut().set_stringn(area.x + 1, area.bottom() - 1, text, width, style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+    use rusqlite::{Connection, params};
+
+    use super::*;
+    use crate::bus::{self, Bus};
+
+    /// A store, and the screen with its reading thread played by the test.
+    struct Desk {
+        folder: tempfile::TempDir,
+        rooms: Rooms,
+        reader: Reader,
+        asks: Receiver<Ask>,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let (asks, questions) = channel();
+            let (answers, news) = unbounded_channel();
+            let reader = Reader::new(folder.path().join("booth.db"), answers);
+            Self { folder, rooms: Rooms::new(asks, news, ""), reader, asks: questions }
+        }
+        fn path(&self) -> PathBuf {
+            self.folder.path().join("booth.db")
+        }
+        fn join(&self, project: &str, name: &str) -> Bus {
+            let bus = Bus::join(&self.path(), project.into(), "mock", Some(name), None).unwrap();
+            bus.ready(name).unwrap();
+            bus
+        }
+        fn db(&self) -> Connection {
+            Connection::open(self.path()).unwrap()
+        }
+        /// Let the thread and the screen catch up, and return the screen.
+        fn see(&mut self) -> String {
+            // Drawing can ask for more.
+            for _ in 0..3 {
+                self.asks.try_iter().for_each(|ask| self.reader.take(ask));
+                self.reader.look().unwrap();
+                while let Ok(news) = self.rooms.news.try_recv() {
+                    self.rooms.learn(news);
+                }
+                self.draw();
+            }
+            self.draw()
+        }
+        fn draw(&mut self) -> String {
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| self.rooms.draw(f, false, None)).unwrap();
+            let b = t.backend().buffer();
+            (0..24).map(|y| (0..80).map(|x| b[(x, y)].symbol()).collect::<String>() + "\n").collect()
+        }
+        fn press(&mut self, code: KeyCode) -> Outcome {
+            self.rooms.input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        }
+        /// Each box, as "agents: messages".
+        fn boxes(&self) -> Vec<String> {
+            let count = |l: &Listed| l.about.split(' ').next().unwrap().to_owned();
+            self.rooms.list.iter().map(|l| format!("{}: {}", l.agents, count(l))).collect()
+        }
+        fn loaded(&self) -> usize {
+            self.rooms.chat.as_ref().unwrap().said.len()
+        }
+        /// Numbered messages between the first two agents, already read.
+        fn many(&self, range: Range<usize>) {
+            let mut db = self.db();
+            let tx = db.transaction().unwrap();
+            for i in range {
+                tx.execute(
+                    "INSERT INTO messages (project, thread, sender, recipient, sender_name, recipient_name, kind, body, created, read)
+                         VALUES ('/p', 1, 1, 2, 'a', 'b', 'note', ?1, ?2, 1)",
+                    params![format!("said-{i}."), bus::now()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_message_to_several_is_one_in_the_groups_room() {
+        let mut d = Desk::new();
+        let (mut a, mut b, mut c) = (d.join("/p", "a"), d.join("/p", "b"), d.join("/p", "c"));
+        let _d = d.join("/p", "d");
+        a.send("b", "task", "same for all", None).unwrap();
+        d.see();
+        assert_eq!(d.boxes(), ["a, b: 1"]);
+        d.press(KeyCode::Enter);
+        assert!(d.see().contains("same for all"));
+        // The copy to another makes it a group's, and the open chat goes along.
+        a.send("c", "task", "same for all", None).unwrap();
+        let screen = d.see();
+        assert!(screen.contains("a, b, c · /p") && screen.matches("same for all").count() == 1, "{screen}");
+        assert_eq!(d.boxes(), ["a, b, c: 1"]);
+
+        b.send("a", "reply", "from b", Some(1)).unwrap();
+        // The same agents, whoever writes.
+        c.send("a", "note", "to both", None).unwrap();
+        c.send("b", "note", "to both", None).unwrap();
+        let screen = d.see();
+        assert!(screen.contains("b → a ·") && screen.contains("from b") && screen.contains("to both"), "{screen}");
+        assert_eq!(d.boxes(), ["a, b, c: 3"]);
+
+        // Separate messages, an answer to an answer, and an answer to one outside the group.
+        a.send("b", "note", "only b", None).unwrap();
+        a.send("c", "note", "only c", None).unwrap();
+        a.send("b", "reply", "back to b", Some(3)).unwrap();
+        b.send("d", "note", "look at this", Some(1)).unwrap();
+        d.see();
+        assert_eq!(d.boxes(), ["b, d: 1", "a, b: 2", "a, c: 1", "a, b, c: 3"]);
+    }
+
+    #[test]
+    fn the_same_text_later_or_to_the_same_agent_is_another_message() {
+        let mut d = Desk::new();
+        let (mut a, _b, _c) = (d.join("/p", "a"), d.join("/p", "b"), d.join("/p", "c"));
+        for to in ["b", "b", "c"] {
+            a.send(to, "note", "ping", None).unwrap();
+        }
+        d.db().execute("UPDATE messages SET created = created + ?1 WHERE id = 3", [TOGETHER * 2]).unwrap();
+        d.see();
+        assert_eq!(d.boxes(), ["a, c: 1", "a, b: 2"]);
+    }
+
+    #[test]
+    fn looking_marks_nothing_as_read_released_or_rung() {
+        let mut d = Desk::new();
+        let (mut a, b) = (d.join("/p", "a"), d.join("/p", "b"));
+        a.send("b", "task", "one", None).unwrap();
+        a.send("b", "task", "two", None).unwrap();
+        d.db().execute("UPDATE messages SET held = 1 WHERE id = 2", []).unwrap();
+        let state = |d: &Desk| -> Vec<(bool, bool, Option<i64>)> {
+            let db = d.db();
+            let mut rows = db.prepare("SELECT held, rung, read FROM messages ORDER BY id").unwrap();
+            rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let screen = d.see();
+        assert!(screen.contains("2 messages · 1 unread · 1 paused"), "{screen}");
+        d.press(KeyCode::Char('o'));
+        d.see();
+        d.press(KeyCode::Enter);
+        let screen = d.see();
+        assert!(screen.contains("task · unread") && screen.contains("task · paused"), "{screen}");
+        assert_eq!(state(&d), [(false, false, None), (true, false, None)]);
+        assert!(d.reader.mail.as_ref().unwrap().refuses_writes());
+
+        // What the agent reads later shows.
+        Bus::by_key(&d.path(), &b.key).unwrap().read(None).unwrap();
+        let screen = d.see();
+        assert!(!screen.contains("unread") && screen.contains("paused"), "{screen}");
+    }
+
+    #[test]
+    fn escape_codes_never_reach_the_screen() {
+        let mut d = Desk::new();
+        let (mut a, _b) = (d.join("/p", "a"), d.join("/p", "b"));
+        a.send("b", "note", "x", None).unwrap();
+        let (body, name) = ("red\u{1b}[31m \u{1b}]52;c;aGk=\u{7}\u{202e}end", "ev\u{1b}[2J\nil");
+        let db = d.db();
+        db.execute("UPDATE messages SET body = ?1, project = ?2, kind = ?2, sender_name = ?2", [body, name]).unwrap();
+        db.execute("UPDATE sessions SET name = ?1 WHERE name = 'a'", [name]).unwrap();
+        let list = d.see();
+        d.press(KeyCode::Enter);
+        let chat = d.see();
+        // The screen drops some codes by itself, so look at what it was given too.
+        let l = &d.rooms.list[0];
+        for text in [&l.agents, &l.project, &l.said, &d.rooms.chat.as_ref().unwrap().title, &list, &chat] {
+            assert!(text.contains("ev il"), "{text}");
+            for bad in ["\u{1b}", "\u{202e}", "\u{7}", "[31m", "[2J", "52;c"] {
+                assert!(!text.contains(bad), "{bad:?}: {text}");
+            }
+        }
+        assert!(list.contains("red end") && chat.contains("red end"));
+        for item in d.rooms.chat.as_ref().unwrap().said.items() {
+            let Item::Message { head, text } = item else { panic!() };
+            assert!(text == "red end" && !head.contains('\u{1b}'), "{head:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_chat_loads_in_pages_and_new_messages_appear() {
+        let mut d = Desk::new();
+        let (mut a, _b) = (d.join("/p", "a"), d.join("/p", "b"));
+        a.send("b", "note", "said-0.", None).unwrap();
+        d.many(1..700);
+        d.see();
+        assert_eq!(d.boxes(), ["a, b: 700"], "more than one query returns");
+        d.press(KeyCode::Enter);
+        assert!(d.see().contains("said-699."));
+        assert_eq!(d.loaded(), PAGE);
+        d.many(700..701);
+        assert!(d.see().contains("said-700."), "it follows the newest");
+
+        // Going up skips none.
+        let mut next = 701;
+        for _ in 0..500 {
+            let screen = d.see();
+            while next > 0 && screen.contains(&format!("said-{}.", next - 1)) {
+                next -= 1;
+            }
+            d.press(KeyCode::PageUp);
+        }
+        assert_eq!((next, d.loaded()), (0, 701));
+        let before = d.see();
+        d.many(701..702);
+        assert_eq!(d.see(), before, "a new message doesn't move what is being read");
+        d.press(KeyCode::End);
+        assert!(d.see().contains("said-701."));
+    }
+
+    #[test]
+    fn search_covers_every_project_and_opens_at_the_match() {
+        let mut d = Desk::new();
+        let (mut a, _b) = (d.join("/p", "a"), d.join("/p", "b"));
+        let (mut x, _y) = (d.join("/other", "x"), d.join("/other", "y"));
+        a.send("b", "note", "Look at the PARSER bug", None).unwrap();
+        d.many(0..300);
+        x.send("y", "note", "nothing", None).unwrap();
+        d.see();
+        assert_eq!(d.boxes(), ["x, y: 1", "a, b: 301"]);
+        d.rooms.input(Event::Paste("bug parser".into()));
+        let screen = d.see();
+        assert_eq!(d.boxes(), ["a, b: 301"]);
+        assert!(screen.contains("PARSER bug"), "{screen}");
+        d.press(KeyCode::Enter);
+        let screen = d.see();
+        assert!(screen.contains("PARSER bug") && screen.contains("said-0."), "{screen}");
+        assert!(d.loaded() <= 2 * PAGE);
+        // Down through all that came after it.
+        let mut next = 0;
+        for _ in 0..300 {
+            let screen = d.see();
+            while screen.contains(&format!("said-{next}.")) {
+                next += 1;
+            }
+            d.press(KeyCode::PageDown);
+        }
+        assert_eq!(next, 300);
+
+        assert!(matches!(d.press(KeyCode::Esc), Outcome::Open), "back to the boxes");
+        for _ in 0..10 {
+            d.press(KeyCode::Backspace);
+        }
+        d.rooms.input(Event::Paste("OTHER".into()));
+        d.see();
+        assert_eq!(d.boxes(), ["x, y: 1"], "by project");
+        d.rooms.input(Event::Paste(" zebra".into()));
+        assert!(d.see().contains("No messages found"));
+        let held = KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(d.rooms.input(Event::Key(held)), Outcome::Open));
+        assert!(matches!(d.press(KeyCode::Esc), Outcome::Close));
+    }
+
+    #[test]
+    fn an_empty_view_says_so_and_stays() {
+        let mut d = Desk::new();
+        assert!(d.reader.look().is_err(), "no store yet");
+        d.rooms.learn(News::Failed("disk\u{1b}[2J is gone".into()));
+        assert!(d.draw().contains("Couldn't read the messages: disk is gone"));
+        let mut a = d.join("/p", "a");
+        d.reader.stale = true;
+        let screen = d.see();
+        assert!(screen.contains("No agent has sent another a message yet") && !screen.contains("Couldn't"), "{screen}");
+        assert!(matches!(d.press(KeyCode::Enter), Outcome::Open));
+        assert!(d.see().contains("No agent has sent"));
+
+        let _b = d.join("/p", "b");
+        a.send("b", "note", "```sh\nls\n```", None).unwrap();
+        assert!(d.see().contains("a, b"));
+        d.press(KeyCode::Enter);
+        d.see();
+        let at = d.rooms.chat.as_ref().unwrap().buttons[0].0;
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        let click = MouseEvent { kind, column: at.x, row: at.y, modifiers: KeyModifiers::NONE };
+        assert!(matches!(d.rooms.input(Event::Mouse(click)), Outcome::Copy(t) if &*t == "ls"));
+    }
+
+    #[test]
+    fn rooms_go_by_session_and_show_its_latest_name() {
+        let mut d = Desk::new();
+        let (mut a, mut b) = (d.join("/p", "a"), d.join("/p", "b"));
+        a.send("b", "note", "one", None).unwrap();
+        b.rename("critic").unwrap();
+        let _new = Bus::join(&d.path(), "/p".into(), "mock", Some("b"), None).unwrap();
+        a.send("b", "note", "two", None).unwrap();
+        d.see();
+        assert_eq!(d.boxes(), ["a, b: 1", "a, critic: 1"]);
+    }
+
+    #[test]
+    #[ignore = "measures time; run with: cargo test --release -- --ignored --nocapture opening_10000"]
+    fn opening_10000_messages() {
+        let mut d = Desk::new();
+        let agents: Vec<Bus> = (0..30).map(|i| d.join("/p", &format!("agent-{i}"))).collect();
+        let mut db = d.db();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO threads (allowed) VALUES (10)", []).unwrap();
+        for i in 0..10_000_i64 {
+            let (from, to) = (1 + i % 29, 1 + i % 29 + 1 + i % (29 - i % 29));
+            tx.execute(
+                "INSERT INTO messages (project, thread, sender, recipient, sender_name, recipient_name, kind, body, created)
+                     VALUES ('/p', 1, ?1, ?2, 'a', 'b', 'note', ?3, ?4)",
+                params![from, to, format!("{i} {}", "some words of a **message** \n".repeat(70)), bus::now()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let time = |what: &str, start: std::time::Instant| println!("{what}: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        d.reader.look().unwrap();
+        time("reading and grouping, off the UI thread", start);
+        let start = std::time::Instant::now();
+        d.reader.look().unwrap();
+        time("a look with nothing new", start);
+        d.see();
+        println!("{} rooms", d.rooms.list.len());
+        let start = std::time::Instant::now();
+        d.draw();
+        time("drawing the boxes", start);
+        d.press(KeyCode::Enter);
+        d.asks.try_iter().for_each(|ask| d.reader.take(ask));
+        d.reader.look().unwrap();
+        let start = std::time::Instant::now();
+        while let Ok(news) = d.rooms.news.try_recv() {
+            d.rooms.learn(news);
+        }
+        d.draw();
+        time("laying out and drawing a chat", start);
+        d.press(KeyCode::Esc);
+        d.rooms.input(Event::Paste("words zebra".into()));
+        d.asks.try_iter().for_each(|ask| d.reader.take(ask));
+        let start = std::time::Instant::now();
+        d.reader.look().unwrap();
+        time("a search that finds nothing, off the UI thread", start);
+        drop(agents);
     }
 }
