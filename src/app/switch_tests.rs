@@ -177,6 +177,29 @@ async fn a_first_prompt_that_fails_sends_the_conversation_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_default_model_is_named_by_its_agent() {
+    let mut w = Window::new().await;
+    w.agents.shown().models.push(model("gemini", "default"));
+    w.run("hello");
+    w.see("[ Copy ]").await;
+    w.see("ready").await;
+    w.run(":model gemini/default");
+    w.start(&["models=default,flash"]);
+    w.see("Switched from Opus to gemini's default model.").await;
+    w.run("blocks");
+    w.see("+ blocks").await;
+    w.see("ready").await;
+    // The new agent is told the same, and so is the one after it.
+    let app = w.agents.shown();
+    assert!(app.transcript.last_message().unwrap().contains("Switched from Opus to gemini's default model"));
+    app.models = vec![model("claude", "haiku")];
+    w.run(":model haiku");
+    w.start(&CLAUDE);
+    w.see("Switched from gemini's default model to HAIKU.").await;
+    w.agents.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_model_switched_to_before_the_first_prompt_survives_a_reload() {
     let mut w = Window::new().await;
     w.run(":model flash");

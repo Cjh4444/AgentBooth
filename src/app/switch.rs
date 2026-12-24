@@ -114,6 +114,11 @@ fn key(agent: &str, id: &str) -> String {
     format!("{agent}/{id}")
 }
 
+/// What to call a model outside its agent's own list, where "Default (recommended)" says nothing.
+fn called(agent: &str, id: &str, name: &str) -> String {
+    if id == "default" { format!("{agent}'s default model") } else { name.to_owned() }
+}
+
 /// How much text may move to a model with this many tokens of context. Half of it stays free
 /// for the agent's own instructions and the work, and a token is counted as 3 bytes, though
 /// it's nearer 4 in English and in code.
@@ -128,6 +133,10 @@ impl App {
 
     pub(super) fn mode(&self) -> Option<String> {
         self.setting(Category::Mode).map(|(.., current)| current)
+    }
+
+    fn model_called(&self) -> String {
+        self.current_model().map_or_else(|| self.agent.clone(), |(id, label)| called(&self.agent, &id, &label))
     }
 
     /// The models that need another agent. What this one has, it says itself.
@@ -176,7 +185,7 @@ impl App {
             Some(model) => vec![model],
             None => self.other_models().filter(|m| m.id == value || m.name.eq_ignore_ascii_case(value)).collect(),
         };
-        let model = match found[..] {
+        let mut model = match found[..] {
             [] => return self.say(&format!("\"{value}\" isn't a choice for :model")),
             [model] => model.clone(),
             _ => {
@@ -184,6 +193,7 @@ impl App {
                 return self.say(&format!("Several agents have that. Use :model and one of {}", all.join(", ")));
             }
         };
+        model.name = called(&model.agent, &model.id, &model.name);
         if let Err(why) = self.may_move().and_then(|()| self.conversation(&model.name, None, None).map(drop)) {
             return self.transcript.push(Item::Error(format!("Can't switch to {}: {why}.", one_line(&model.name))));
         }
@@ -212,7 +222,7 @@ impl App {
         if !self.has_conversation() {
             return Ok(None);
         }
-        let from = self.current_model().map_or_else(|| self.agent.clone(), |(_, label)| label);
+        let from = self.model_called();
         let limit = room(window);
         let text = write(&self.transcript, &one_line(&from), &one_line(to), note, limit);
         text.map(Some).ok_or_else(|| {
@@ -240,7 +250,7 @@ impl App {
         }
 
         let was = old.mode();
-        let from = old.current_model().map_or_else(|| old.agent.clone(), |(_, label)| label);
+        let from = old.model_called();
         let own = old.session.clone().or(old.resumed.clone()).filter(|_| old.prompts > 0 || old.resumed.is_some());
         let own = own.map(|id| (old.agent.clone(), id));
         let from_sessions = match old.moved.take() {
