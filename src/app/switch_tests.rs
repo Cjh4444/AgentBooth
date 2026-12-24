@@ -95,13 +95,13 @@ async fn a_conversation_goes_on_in_another_agent_under_the_same_name() {
     w.see("ready").await;
     let old = w.session();
     w.run(":model flash");
-    w.start(&["models=pro,flash", "modes=default,accept-edits,plan,auto"]);
+    w.start(&["models=pro,flash", "modes=auto,accept-edits,default,plan"]);
     w.agents.shown().composer.set("blocks unsent".into());
     let screen = w.see("Switched from Opus to FLASH").await;
     assert!(screen.contains("outcome:") && screen.contains("blocks unsent"), "{screen}");
     let new = w.session();
     let app = w.agents.shown();
-    assert_eq!((app.name(), app.agent.as_str(), app.mode().as_deref()), ("critic", "gemini", Some("auto")));
+    assert_eq!((app.name(), app.agent.as_str(), app.mode().as_deref()), ("critic", "gemini", Some("default")));
     assert_eq!(app.current_model().unwrap().0, "flash");
     // The new agent has nothing yet, so a restart opens the old session.
     assert_eq!(app.launch().resume.as_ref(), Some(&old.1));
@@ -174,11 +174,31 @@ async fn a_first_prompt_that_fails_sends_the_conversation_again() {
     w.agents.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_while_another_agent_gets_ready_ends_both() {
+    let mut w = Window::new().await;
+    w.run("hello");
+    w.see("[ Copy ]").await;
+    w.see("ready").await;
+    let old = w.session().1;
+    w.run(":model flash");
+    w.start(&["models=flash"]);
+    assert!(!w.agents.agreed(Losing::Reload), "it wouldn't come back");
+    let resume = w.agents.close().await;
+    assert!(resume.len() == 1 && resume[0].contains(&old), "{resume:?}");
+}
+
 /// An idle agent with models of its own and another's, and something said.
 fn talked() -> Rig {
     let mut r = Rig::new(100, 40);
     r.app.agent_event(FromAgent::Options(settings("default", "m1")));
-    r.app.models = vec![model("mock", "m1"), model("gemini", "flash"), model("other", "flash"), model("other", "x")];
+    r.app.models = vec![
+        model("mock", "m1"),
+        model("mock", "m2"),
+        model("gemini", "flash"),
+        model("other", "flash"),
+        model("other", "x"),
+    ];
     r.run("first question");
     r.sent.try_recv().unwrap();
     r.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
@@ -203,6 +223,11 @@ fn every_model_is_listed_and_an_own_one_switches_in_place() {
     r.run(":model");
     r.press(KeyCode::Char('3'));
     assert_eq!(r.app.move_to.take(), Some(model("gemini", "flash")));
+    r.app.models.remove(1);
+    r.run(":model");
+    let screen = r.draw().join("\n");
+    assert!(!screen.contains("m2 · mock") && screen.contains("2. FLASH"), "left out of the list: {screen}");
+    r.press(KeyCode::Esc);
     r.app.models.truncate(1);
     r.run(":model");
     assert!(!r.draw().join("\n").contains("· mock"), "nothing changes while no others are known");
@@ -210,7 +235,8 @@ fn every_model_is_listed_and_an_own_one_switches_in_place() {
 
 #[test]
 fn a_switch_is_refused_while_anything_is_outstanding() {
-    let happens: [(fn(&mut Rig), &str); 4] = [
+    type Happens = fn(&mut Rig);
+    let happens: [(Happens, &str); 4] = [
         (|r| r.run("work"), "still working"),
         (|r| _ = r.ask("ls"), "your answer"),
         (|r| r.app.queue.push_back("more".into()), "queued prompt"),
@@ -273,16 +299,18 @@ fn switch_arrival(app: &mut App) -> crate::app::switch::Arrival {
 #[test]
 fn permissions_never_get_looser() {
     for (from, was, to, now) in [
-        ("claude", "auto", "gemini", "auto"),
         ("claude", "acceptEdits", "gemini", "accept-edits"),
-        ("claude", "plan", "gemini", "plan"),
+        ("gemini", "accept-edits", "claude", "default"),
+        ("gemini", "plan", "claude", "plan"),
+        ("claude", "plan", "gemini", "default"),
+        ("claude", "auto", "gemini", "default"),
+        ("gemini", "auto", "claude", "default"),
         ("claude", "default", "gemini", "default"),
         ("claude", "dontAsk", "gemini", "default"),
         ("claude", "bypassPermissions", "gemini", "default"),
-        // The same word may mean something else in an agent booth doesn't know.
-        ("claude", "auto", "other", "default"),
-        ("other", "auto", "gemini", "default"),
-        ("other", "plan", "gemini", "plan"),
+        // Nothing is known of the modes of any other agent.
+        ("claude", "acceptEdits", "other", "default"),
+        ("other", "plan", "claude", "default"),
     ] {
         let mut old = Rig::new(80, 24);
         old.app.agent = from.into();

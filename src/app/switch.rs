@@ -24,10 +24,13 @@ const START: &str = "Switched from ";
 /// Starts each line that says what follows.
 const MARK: &str = "\n=== ";
 const CODE: usize = 16;
-/// Modes that mean the same in the agents booth knows.
-const SAME: [&[&str]; 4] = [&["default"], &["plan"], &["acceptEdits", "accept-edits"], &["auto"]];
-/// The agents those were checked for. In any other, `auto` could mean that it never asks.
-const KNOWN: [&str; 2] = ["claude", "gemini"];
+/// Modes known to allow no more than another agent's, as (agent, mode, new agent, its mode).
+/// Names alone don't show it: Claude's `acceptEdits` takes edits anywhere, `agy`'s only in the
+/// workspace, `agy`'s `plan` doesn't say that it changes nothing, and each `auto` draws its own line.
+const NO_LOOSER: [(&str, &str, &str, &str); 2] =
+    [("claude", "acceptEdits", "gemini", "accept-edits"), ("gemini", "plan", "claude", "plan")];
+/// The mode that asks before every change, in both of them.
+const ASKS: &str = "default";
 
 /// A conversation that came from another agent's session.
 pub(super) struct Moved {
@@ -97,14 +100,11 @@ impl Arrival {
     }
 }
 
-/// The mode among `choices` that asks as often as `was`, or else one that asks before every change.
+/// The mode among `choices` for a conversation that was in `was`: one known to allow no more, or else the one that asks.
 fn mode_for(choices: &Choices, agent: &str, before: &str, was: Option<&str>) -> Option<String> {
-    let known = KNOWN.contains(&agent) && KNOWN.contains(&before);
-    let same = SAME.iter().find(|ids| was.is_some_and(|was| ids.contains(&was)));
-    // What these two do hardly differs between agents.
-    let same = same.filter(|ids| known || ids.iter().any(|id| ["default", "plan"].contains(id)));
-    let wanted = same.into_iter().copied().flatten().chain(&["default", "plan"]);
-    wanted.copied().find(|id| choices.iter().any(|(_, v)| v == id)).map(Into::into)
+    let known = NO_LOOSER.iter().find(|(a, mode, b, _)| (*a, Some(*mode), *b) == (before, was, agent));
+    let wanted = known.map(|(.., mode)| *mode).into_iter().chain([ASKS]);
+    wanted.into_iter().find(|id| choices.iter().any(|(_, v)| v == id)).map(Into::into)
 }
 
 /// What the user types or picks for a model.
@@ -146,7 +146,11 @@ impl App {
             self.choose_model(value);
             return true;
         }
-        let (_, own, current) = own.unwrap_or_default();
+        let (_, mut own, current) = own.unwrap_or_default();
+        // Some of what an agent offers isn't worth listing, which `models` leaves out.
+        if self.models.iter().any(|m| m.agent == self.agent) {
+            own.retain(|(_, id)| *id == current || self.models.iter().any(|m| m.agent == self.agent && m.id == *id));
+        }
         let mut list: Choices =
             own.into_iter().map(|(label, id)| (format!("{label} · {}", self.agent), key(&self.agent, &id))).collect();
         list.extend(self.other_models().map(|m| (format!("{} · {}", m.name, m.agent), key(&m.agent, &m.id))));

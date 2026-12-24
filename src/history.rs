@@ -318,7 +318,8 @@ impl Found {
 
     fn prompt(&mut self, text: &str) {
         // One that came from another agent keeps the title it had there.
-        let title = switch::end(text).and_then(|end| switch::first_prompt(&text[..end])).unwrap_or(text);
+        let title =
+            switch::end(text.trim_start()).and_then(|_| switch::first_prompt(text.trim_start())).unwrap_or(text);
         self.titles.push((Title::Prompt, title.to_owned()));
         self.texts.push(text.to_owned());
     }
@@ -1012,6 +1013,37 @@ mod tests {
         Bus::join(&store, "/work/app".into(), "claude", None, None).unwrap();
         h.refresh().unwrap();
         assert!(found(&h, "heron").is_empty());
+    }
+
+    #[test]
+    fn a_session_that_went_on_in_another_agent_leaves_the_list_for_good() {
+        let home = Home::new();
+        let moved = "Switched from A to B\n\nabout it\n\n=== 0123456789abcdef user\ncount herons\n\n\
+            === 0123456789abcdef end";
+        append(&home.claude("one"), &user("count herons"));
+        let input = format!("<USER_REQUEST>\n{moved}\nand storks\n</USER_REQUEST>");
+        append(&home.agy("g1"), &format!("{}\n", json!({"type": "USER_INPUT", "content": input})));
+        let store = home.0.path().join(".local/share/booth/booth.db");
+        let old = Bus::join(&store, "/work/app".into(), "claude", None, None).unwrap();
+        old.ready("one").unwrap();
+        let mut new = Bus::join(&store, "/work/app".into(), "gemini", None, None).unwrap();
+        new.ready("g1").unwrap();
+        let all = |h: &History| h.sessions(&Filter::default()).unwrap();
+        assert_eq!(all(&home.fresh()).len(), 2);
+        new.replaced(&[("claude".into(), "one".into())]).unwrap();
+        old.leave().unwrap();
+        for _ in 0..2 {
+            let h = home.fresh();
+            let [only] = &all(&h)[..] else { panic!("one entry") };
+            assert_eq!((only.id.as_str(), only.title.as_str()), ("g1", "count herons"));
+            assert_eq!(found(&h, "herons"), ["g1"]);
+            // The index can go at any time.
+            drop(h);
+            std::fs::remove_dir_all(home.index().parent().unwrap()).unwrap();
+        }
+        assert!(home.claude("one").exists(), "the agent's own file stays");
+        Bus::join(&store, "/work/app".into(), "claude", None, Some("one")).unwrap();
+        assert_eq!(all(&home.fresh()).len(), 2, "opened again on purpose");
     }
 
     #[test]
