@@ -108,12 +108,14 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 | ctrl+c twice | quit |
 | shift+tab | next mode |
 | ctrl+y | copy the newest box |
-| page up, page down or wheel | scroll |
+| page up, page down or wheel | scroll; the wheel over a long prompt scrolls the prompt |
+| click, double click in the prompt | move the cursor, select and copy a word |
+| shift+arrows in the prompt | select; typing, pasting or deleting replaces the selection |
 | ctrl+f | search this conversation |
 | `@` | link a file |
 | ctrl+v | add an image from the clipboard |
 | ctrl+g | open the prompt in your editor |
-| drag | select and copy |
+| drag | select and copy, also in the prompt |
 | click `[ Copy ]` | copy the whole box |
 
 | Command | What it does |

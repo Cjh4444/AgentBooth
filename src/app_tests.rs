@@ -134,6 +134,78 @@ fn dragging_copies_text_without_wraps_or_borders() {
 }
 
 #[test]
+fn the_mouse_selects_copies_and_scrolls_in_the_prompt() {
+    let mut r = Rig::new(40, 24);
+    r.say("an answer");
+    let long = "word ".repeat(12) + "end";
+    r.app.input(Event::Paste(long.clone()));
+    let screen = r.draw();
+    let ((x, y), (to, end)) = (find(&screen, "word"), find(&screen, "end"));
+    assert!(end > y, "it wraps");
+    r.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    r.mouse(MouseEventKind::Drag(MouseButton::Left), to + 2, end);
+    r.mouse(MouseEventKind::Up(MouseButton::Left), to + 2, end);
+    assert_eq!(*r.copied.borrow(), [long]);
+    assert!(r.draw().last().unwrap().contains("Copied"));
+    assert!(r.screen.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED));
+    r.kind("new");
+    assert_eq!(r.app.composer.text, "new");
+    r.click("ew");
+    r.kind("-");
+    assert_eq!((r.app.composer.text.as_str(), r.copied.borrow().len()), ("n-ew", 1));
+    // Selecting in the conversation lets go of the prompt.
+    r.app.input(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+    r.click("an answer");
+    r.kind("+");
+    assert_eq!(r.app.composer.text, "n+-ew");
+
+    r.app.composer.set((0..30).map(|n| format!("line {n}\n")).collect());
+    let (x, y) = find(&r.draw(), "line 29");
+    (0..20).for_each(|_| r.mouse(MouseEventKind::ScrollUp, x, y));
+    assert!(r.draw().join("").contains("line 0 "));
+    r.kind("!");
+    assert!(r.draw().join("").contains("line 29"), "typing shows the cursor again");
+}
+
+#[test]
+fn the_mouse_in_the_prompt_never_answers_what_is_asked() {
+    let everywhere = |r: &mut Rig, text: &str| {
+        let (_, y) = find(&r.draw(), text);
+        // Past the wait that ignores what was meant for something else.
+        std::thread::sleep(Duration::from_millis(550));
+        for (x, y) in (y - 1..=y + 1).flat_map(|y| (0..80).map(move |x| (x, y))) {
+            r.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+            r.mouse(MouseEventKind::Drag(MouseButton::Left), 79 - x, y);
+            r.mouse(MouseEventKind::Up(MouseButton::Left), 79 - x, y);
+        }
+    };
+    let mut r = Rig::new(80, 24);
+    r.kind("1 unsent");
+    let answer = r.ask("rm -rf build");
+    everywhere(&mut r, "1 unsent");
+    assert!(answer.try_recv().is_err() && r.app.panels.len() == 1);
+    assert!(r.copied.borrow().is_empty(), "keys go to the approval, so the prompt doesn't take the mouse either");
+    r.app.cancel_panels();
+
+    let answer = r.ask_plan("# Plan");
+    std::thread::sleep(Duration::from_millis(550));
+    r.press(KeyCode::Esc);
+    everywhere(&mut r, "1 unsent");
+    assert!(answer.try_recv().is_err() && r.app.panels.len() == 1);
+    r.app.cancel_panels();
+
+    let (tx, answer) = std::sync::mpsc::channel();
+    let schema = json!({"properties": {"q": {"type": "string", "title": "Which?", "enum": ["red", "blue"]}}});
+    let reply = Box::new(move |a| tx.send(a).unwrap());
+    r.app.agent_event(FromAgent::Question { message: "Which?".into(), schema, reply });
+    r.kind("mine");
+    everywhere(&mut r, "mine");
+    assert!(answer.try_recv().is_err() && r.app.panels.len() == 1);
+    assert!(r.copied.borrow().contains(&"mine".into()), "an answer can be selected");
+    assert_eq!(r.app.draft.as_deref(), Some("1 unsent"));
+}
+
+#[test]
 fn keys_typed_as_an_approval_appears_do_not_answer_it() {
     let mut r = Rig::new(80, 24);
     let answer = r.ask("rm -rf build");

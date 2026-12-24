@@ -729,6 +729,7 @@ impl App {
         self.review.iter_mut().for_each(Review::unsettle);
         self.reviewing = true;
         self.selection = None;
+        self.composer.let_go();
     }
 
     /// `:review`, for a file, unfinished comments or the newest message.
@@ -986,6 +987,7 @@ impl App {
         self.targets.clear();
         // The button release that follows a click on a card must not copy an old selection.
         (self.selection, self.pointer) = (None, None);
+        self.composer.let_go();
     }
 
     /// Where this agent runs.
@@ -1154,8 +1156,8 @@ impl App {
         }
         let completions = self.completions();
         match k.code {
-            KeyCode::Up if !completions.is_empty() => self.completion = self.completion.saturating_sub(1),
-            KeyCode::Down if !completions.is_empty() => {
+            KeyCode::Up if !shift && !completions.is_empty() => self.completion = self.completion.saturating_sub(1),
+            KeyCode::Down if !shift && !completions.is_empty() => {
                 self.completion = (self.completion + 1).min(completions.len() - 1);
             }
             KeyCode::Up if k.kind != KeyEventKind::Repeat && self.can_take_back() => self.take_back(),
@@ -1184,6 +1186,7 @@ impl App {
             }
             KeyCode::Esc if self.end_find() => {}
             KeyCode::Esc if self.state == State::Working => self.stop(),
+            KeyCode::Esc if self.state == State::Idle && self.composer.selection().is_some() => self.composer.let_go(),
             // Its turn can end before its subagents do.
             KeyCode::Esc if self.state == State::Idle && self.selection.is_none() && self.running() > 0 => {
                 self.stop_children();
@@ -1565,11 +1568,19 @@ impl App {
         first
     }
 
+    /// Whether the prompt takes what the user types, and so also the mouse.
+    fn typable(&self) -> bool {
+        self.panels.front().is_none_or(|p| p.takes_text()) && !self.read_only()
+    }
+
     fn mouse(&mut self, m: MouseEvent) {
         let at = (m.column, m.row).into();
         match m.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let down = m.kind == MouseEventKind::ScrollDown;
+                if self.typable() && self.composer.wheel(at, if down { WHEEL as isize } else { -(WHEEL as isize) }) {
+                    return;
+                }
                 if !self.view.contains(at)
                     && let Some(p) = self.panels.front_mut()
                 {
@@ -1581,6 +1592,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 let target = self.targets.iter().rev().find(|(r, _)| r.contains(at)).map(|(_, t)| t.clone());
                 self.selection = None;
+                self.composer.let_go();
+                if self.typable() && self.composer.press(at) {
+                    return;
+                }
                 if self.view.contains(at) && !matches!(target, Some(Target::Bottom)) {
                     let p = self.point(m.column, m.row);
                     self.selection = Some(Selection { from: p, to: p, target, moved: false });
@@ -1588,6 +1603,7 @@ impl App {
                     self.click(t);
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.typable() && self.composer.drag(at) => {}
             MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
                 if m.row <= self.view.y {
                     self.scroll(-1);
@@ -1601,6 +1617,9 @@ impl App {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(text) = self.composer.release() {
+                    return self.copy(&text);
+                }
                 let Some(s) = &self.selection else { return };
                 if s.moved {
                     let text = self.transcript.selected(s.from.min(s.to), s.from.max(s.to));
@@ -1778,7 +1797,8 @@ impl App {
             self.draw_row(frame, row, Rect::new(composer.x + 2, composer.y + 1 + i as u16, inner as u16, 1), None);
         }
         let text_y = composer.y + 1 + previews.len() as u16;
-        let skip = (cursor.1 + 1).saturating_sub(input_height);
+        let text_area = Rect::new(composer.x + 2, text_y, inner as u16, input_height as u16);
+        let skip = self.composer.show(text_area, input.len(), cursor.1);
         for (i, row) in input.iter().skip(skip).take(input_height).enumerate() {
             let at = Rect::new(composer.x + 2, text_y + i as u16, inner as u16, 1);
             self.draw_row(frame, row, at, None);
@@ -1795,7 +1815,8 @@ impl App {
             };
             frame.buffer_mut().set_stringn(composer.x + 2, text_y, hint, inner, dim());
         }
-        if self.panels.front().is_none_or(|p| p.takes_text()) && !self.read_only() {
+        // The wheel may have moved the cursor out of view.
+        if self.typable() && (skip..skip + input_height).contains(&cursor.1) {
             frame.set_cursor_position((composer.x + 2 + cursor.0 as u16, text_y + (cursor.1 - skip) as u16));
         }
         for (i, text) in alerts.iter().enumerate() {
@@ -2175,7 +2196,7 @@ ctrl+f or :find <words> searches this conversation, :find again goes older
 :reload starts booth and its agents again in these sessions, with new versions and settings
 :resume opens an earlier session in this window · :search <words> finds one by what was said
 click a tool call to open or fold it · ctrl+o opens or folds them all, and new ones follow
-drag to select and copy · click [ Copy ] on a box to copy all of it
+drag to select and copy, also in the prompt · click [ Copy ] on a box to copy all of it
 / lists the agent's commands · : lists booth's own";
 
 /// Terminals may send pasted line ends as carriage returns.
