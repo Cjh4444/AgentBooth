@@ -14,6 +14,7 @@ mod menu;
 mod panel;
 mod picker;
 mod review;
+mod rooms;
 mod run;
 mod status;
 mod text;

@@ -46,6 +46,8 @@ pub struct Card {
     pub title: String,
     pub kind: String,
     pub state: CardState,
+    /// What to say in place of the state, for a card that isn't an agent.
+    pub about: Option<String>,
     /// The end of the last agent text, or what is being asked when it needs you.
     pub line: String,
     /// How long it has been working.
@@ -290,7 +292,7 @@ impl Grid {
             let what = if last { "enter quits booth · esc keeps it" } else { "enter closes it · esc keeps it" };
             vec![(what.to_owned(), red), (card.unfinished.unwrap_or_default().to_owned(), red)]
         } else {
-            let mut state = card.state.label().to_owned();
+            let mut state = card.about.clone().unwrap_or_else(|| card.state.label().to_owned());
             if let (CardState::Working, Some(since)) = (card.state, card.since) {
                 state += &format!(" {}", short(since));
             }
@@ -382,6 +384,7 @@ mod tests {
             title: format!("agent-{id}."),
             kind: "claude".into(),
             state: CardState::Idle,
+            about: None,
             line: String::new(),
             since: None,
             unread: 0,

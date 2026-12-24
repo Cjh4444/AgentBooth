@@ -257,6 +257,24 @@ impl Transcript {
         self.changed(index);
     }
 
+    /// Change the line above a message between sessions.
+    pub fn set_head(&mut self, index: usize, new: String) {
+        let Some(Entry { item: Item::Message { head, .. }, .. }) = self.entries.get_mut(index) else { return };
+        *head = new;
+        self.changed(index);
+    }
+
+    /// Put earlier messages above everything. Only for a transcript without tool calls, which are known by place.
+    pub fn prepend(&mut self, items: Vec<Item>) {
+        self.entries.splice(0..0, items.into_iter().map(Entry::new));
+        self.dirty = 0;
+    }
+
+    /// An entry's first row. Rows must be laid out.
+    pub fn row(&self, index: usize) -> usize {
+        self.entries.get(index).map_or(self.total, |e| e.at)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

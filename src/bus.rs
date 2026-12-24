@@ -29,7 +29,10 @@ const ALIVE: i64 = 6_000;
 pub const LET_GO: Duration = Duration::from_millis(ALIVE as u64 + 500);
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const READ_AT_ONCE: usize = 5;
-const HISTORY: i64 = 200;
+/// Messages one query of `Mail` returns at most.
+const AT_ONCE: i64 = 500;
+/// Unread messages `Mail` tells apart from read ones, the newest first.
+const PENDING: i64 = 5_000;
 
 const SCHEMA: &str = "
 CREATE TABLE sessions (
@@ -458,28 +461,9 @@ impl Bus {
         Ok(threads.len())
     }
 
-    /// The project's newest messages as text, optionally only those containing some words.
-    pub fn history(&self, words: &str) -> Result<String> {
-        let mut query = self.db.prepare(
-            "SELECT * FROM (SELECT id, thread, sender_name, recipient_name, kind, held, read, body,
-                 strftime('%Y-%m-%d %H:%M', created / 1000, 'unixepoch', 'localtime') FROM messages
-                 WHERE project = ?1 AND (?2 = '' OR instr(lower(body || ' ' || sender_name || ' ' || recipient_name), lower(?2)))
-                 ORDER BY id DESC LIMIT ?3) ORDER BY id",
-        )?;
-        let mut rows = query.query(params![self.project, words, HISTORY])?;
-        let mut out = String::new();
-        while let Some(r) = rows.next()? {
-            let state = match (r.get::<_, bool>(5)?, r.get::<_, Option<i64>>(6)?) {
-                (true, _) => " · paused",
-                (_, None) => " · unread",
-                _ => "",
-            };
-            let (id, thread): (i64, i64) = (r.get(0)?, r.get(1)?);
-            let (from, to, kind): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
-            let (body, at): (String, String) = (r.get(7)?, r.get(8)?);
-            _ = writeln!(out, "## #{id} {from} → {to} · {kind} · thread {thread} · {at}{state}\n{body}\n");
-        }
-        Ok(out.trim_end().to_owned())
+    /// Where the store is, to open `Mail`.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.db.path().map(PathBuf::from)
     }
 
     #[cfg(test)]
@@ -644,6 +628,103 @@ impl Bus {
     }
 }
 
+/// A message as stored, so its text and names are not cleaned.
+pub struct Sent {
+    pub id: i64,
+    pub project: String,
+    /// The sessions it is between.
+    pub from: i64,
+    pub to: i64,
+    /// What they were called then.
+    pub from_name: String,
+    pub to_name: String,
+    pub reply_to: Option<i64>,
+    pub kind: String,
+    pub body: String,
+    pub created: i64,
+    /// The local date and time.
+    pub at: String,
+}
+
+/// Every project's messages, for the user only: no agent's tool may use this. It can't
+/// change the store, so looking marks nothing as read, lets nothing go on and wakes no one.
+pub struct Mail(Connection);
+
+impl Mail {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self(crate::history::read_only(path)?))
+    }
+
+    /// The first messages after one, oldest first. None are left when it returns none.
+    pub fn after(&self, id: i64) -> Result<Vec<Sent>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT id, project, sender, recipient, sender_name, recipient_name, reply_to, kind, body, created,
+                 strftime('%Y-%m-%d %H:%M', created / 1000, 'unixepoch', 'localtime')
+                 FROM messages WHERE id > ?1 ORDER BY id LIMIT ?2",
+        )?;
+        let rows = query.query_map([id, AT_ONCE], |r| {
+            Ok(Sent {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                from: r.get(2)?,
+                to: r.get(3)?,
+                from_name: r.get(4)?,
+                to_name: r.get(5)?,
+                reply_to: r.get(6)?,
+                kind: r.get(7)?,
+                body: r.get(8)?,
+                created: r.get(9)?,
+                at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The first messages after one and up to another that have every word in their text, names or
+    /// project, oldest first, each with the text around the first word. None are left when it returns none.
+    pub fn search(&self, words: &[&str], after: i64, last: i64) -> Result<Vec<(i64, String)>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT id, substr(body, max(1, instr(lower(body), lower(?2)) - 40), 400) FROM messages m
+                 WHERE id > ?3 AND id <= ?4 AND NOT EXISTS (SELECT 1 FROM json_each(?1) WHERE NOT instr(
+                     lower(m.body || ' ' || m.sender_name || ' ' || m.recipient_name || ' ' || m.project || ' ' ||
+                         coalesce((SELECT group_concat(name, ' ') FROM sessions WHERE id IN (m.sender, m.recipient)), '')),
+                     lower(value)))
+                 ORDER BY id LIMIT ?5",
+        )?;
+        let all = serde_json::Value::from(words).to_string();
+        let first = words.first().copied().unwrap_or_default();
+        let rows = query.query_map(params![all, first, after, last, AT_ONCE], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The text of some messages, by id.
+    pub fn bodies(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        let mut query =
+            self.0.prepare_cached("SELECT id, body FROM messages WHERE id IN (SELECT value FROM json_each(?1))")?;
+        let rows = query.query_map([serde_json::Value::from(ids).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The messages nobody has read yet, and whether each is paused.
+    pub fn pending(&self) -> Result<HashMap<i64, bool>> {
+        // Without the index, sorting by id would go through every message and its text.
+        let mut query = self.0.prepare_cached(
+            "SELECT id, held FROM messages INDEXED BY messages_unread WHERE read IS NULL ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([PENDING], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What some sessions are called now. A closed one may have given up its name.
+    pub fn names(&self, sessions: &[i64]) -> Result<HashMap<i64, String>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT id, name FROM sessions WHERE name IS NOT NULL AND id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = query.query_map([serde_json::Value::from(sessions).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,7 +773,7 @@ mod tests {
         assert_eq!(b.poll("idle", None).unwrap().unread, 0);
         b.send("claude", "reply", "done", Some(1)).unwrap();
         assert_eq!(a.poll("idle", None).unwrap().ring, ["gemini"]);
-        assert!(a.history("DONE").unwrap().contains("gemini → claude"));
+        assert!(a.read(None).unwrap().contains("from gemini to claude"));
     }
 
     #[test]
@@ -715,7 +796,7 @@ mod tests {
         assert_eq!(b.poll("idle", None).unwrap().ring, ["claude"]);
         a.user_spoke().unwrap();
         a.send("gemini", "task", "new work", None).unwrap();
-        assert!(a.history("new work").unwrap().contains("thread 2"));
+        assert!(b.read(None).unwrap().contains("thread 2\nnew work"));
     }
 
     #[test]

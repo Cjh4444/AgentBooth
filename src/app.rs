@@ -40,6 +40,7 @@ use crate::{
     panel::{Outcome, Panel},
     picker::{self, Picker},
     review::{Origin, Review, Verdict},
+    rooms::{self, Rooms},
     run,
     status::{Quota, Status, compact, context_level, labelled},
     text::{Action, Row, Spans, clean, dim, lines, one_line, plain},
@@ -149,6 +150,8 @@ pub struct App {
     /// The index of past sessions and the home folder it covers, if they can be searched.
     pub history: Option<(PathBuf, PathBuf)>,
     pub picker: Option<Picker>,
+    /// The messages between agents, over everything else while open.
+    rooms: Option<Rooms>,
     /// A session for the main loop to open in place of this one.
     pub switch: Option<Session>,
     /// What went on here when the user chose it, as `work` says.
@@ -283,6 +286,7 @@ impl App {
             attach: Attach::default(),
             history: None,
             picker: None,
+            rooms: None,
             switch: None,
             switch_work: None,
             switch_armed: None,
@@ -364,6 +368,7 @@ impl App {
                 None => one_line(&self.agent),
             },
             state,
+            about: None,
             line,
             since: (state == CardState::Working && self.state != State::Idle).then(|| self.since.elapsed()),
             unread: self.news.unread,
@@ -1016,11 +1021,12 @@ impl App {
         }
     }
 
-    /// Wait for search results, forever if nobody is searching.
+    /// Wait for search results or messages, forever if neither is on screen.
     pub async fn search_results(&mut self) {
-        match &mut self.picker {
-            Some(picker) => picker.changed().await,
-            None => std::future::pending().await,
+        match (&mut self.rooms, &mut self.picker) {
+            (Some(rooms), _) => rooms.changed().await,
+            (None, Some(picker)) => picker.changed().await,
+            (None, None) => std::future::pending().await,
         }
     }
 
@@ -1043,13 +1049,18 @@ impl App {
 
     // ---- From the user ----
 
-    /// Whether the picker or a review hides the panels.
+    /// Whether the picker, the messages or a review hides the panels.
     fn covered(&self) -> bool {
-        self.picker.is_some() || (self.reviewing && self.review.is_some())
+        self.over_review() || (self.reviewing && self.review.is_some())
+    }
+
+    /// Whether something hides even a review.
+    fn over_review(&self) -> bool {
+        self.picker.is_some() || self.rooms.is_some()
     }
 
     pub fn input(&mut self, event: Event) {
-        let (covered, waiting, searching) = (self.covered(), self.panels.len(), self.picker.is_some());
+        let (covered, waiting, searching) = (self.covered(), self.panels.len(), self.over_review());
         match event {
             Event::FocusGained => self.focused = true,
             Event::FocusLost => (self.focused, self.pointer) = (false, None),
@@ -1063,8 +1074,8 @@ impl App {
         {
             panel.unsettle();
         }
-        // So does a plan that opened behind the list of sessions.
-        if searching && self.picker.is_none() {
+        // So does a plan that opened behind the list of sessions or the messages.
+        if searching && !self.over_review() {
             self.review.iter_mut().for_each(Review::unsettle);
         }
         self.park_draft();
@@ -1073,6 +1084,14 @@ impl App {
     }
 
     fn user_event(&mut self, event: Event) {
+        if let Some(rooms) = &mut self.rooms {
+            match rooms.input(event) {
+                rooms::Outcome::Open => {}
+                rooms::Outcome::Close => self.rooms = None,
+                rooms::Outcome::Copy(text) => self.copy(&text),
+            }
+            return;
+        }
         if let Some(picker) = &mut self.picker {
             let outcome = picker.input(event);
             return self.picked(outcome);
@@ -1482,16 +1501,9 @@ impl App {
                 0 => "Nothing is paused".to_owned(),
                 _ => "Going on".into(),
             }),
-            _ => match bus.history(value) {
-                Ok(text) if text.is_empty() => Ok("No messages found".into()),
-                Ok(text) => {
-                    self.open_review(Origin::Other, "agent messages".into(), text);
-                    if let Some(review) = &mut self.review {
-                        review.go(usize::MAX);
-                    }
-                    return;
-                }
-                Err(e) => Err(e),
+            _ => match bus.path() {
+                Some(path) => return self.rooms = Some(Rooms::open(path, value)),
+                None => Ok("Messages can't be shown here".into()),
             },
         };
         self.say(&result.unwrap_or_else(|e| format!("Couldn't do that: {e}")));
@@ -1535,7 +1547,7 @@ impl App {
             if self.bus.is_some() {
                 list.push((
                     ":messages".into(),
-                    "What agents said to each other, or :messages and words to find".into(),
+                    "What agents said to each other in every project, or :messages and words to find".into(),
                 ));
                 list.push((":handoff".into(), "Send a summary to another agent".into()));
                 list.push((":name".into(), "Rename this agent".into()));
@@ -1725,6 +1737,10 @@ impl App {
             self.toast = None;
         }
         let waiting = self.needs_you();
+        if let Some(rooms) = &mut self.rooms {
+            let toast = self.toast.as_ref().map(|(text, _)| text.as_str());
+            return rooms.draw(frame, waiting, toast);
+        }
         if let Some(picker) = &mut self.picker {
             return picker.draw(frame, waiting);
         }

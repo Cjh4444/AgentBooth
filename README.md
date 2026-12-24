@@ -72,7 +72,7 @@ Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose on
 
 Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives. booth approves its own messaging tools without asking you, except for a subagent, whose messages go out under its agent's name. Everything else the receiving agent wants to do still follows its own approvals.
 
-`:messages` shows what the agents said to each other, and `:messages <words>` searches it. A thread pauses after 10 messages until you type `:continue`. Messages are kept in `~/.local/share/booth/booth.db`.
+`:messages` shows what the agents said to each other in every project, one box for each group of agents, newest first. Type to search, or start with `:messages <words>`. Enter or a click opens a box as a chat, where new messages appear as they arrive, and esc goes back. A message sent to several agents within a minute of each other is one message in one chat. You can only read here, and looking marks nothing as read. A thread pauses after 10 messages until you type `:continue`. Messages are kept in `~/.local/share/booth/booth.db`.
 
 `:handoff <name>` asks this agent for a summary of the work and sends it to another agent in the project. If the agent can't write one, for example at a usage limit, booth sends your last five prompts and the names of the changed files instead. Either way you see exactly what was sent. The other agent may belong to another company.
 
@@ -120,7 +120,7 @@ While the agent waits on a plan, `r` at the approval box reopens it.
 |---|---|
 | `:find <words>` | jump to the newest match; `:find` again goes to an older one |
 | `:review`, `:review <file>` | comment on the last message, or a file |
-| `:messages`, `:messages <words>` | what agents said to each other |
+| `:messages`, `:messages <words>` | what agents said to each other, in every project |
 | `:resume`, `:search <words>` | open an earlier session in this window |
 | `:new`, `:new <agent>`, `:new <agent> <name>` | start another agent in this window, under a name if you give one |
 | `:close` | stop the agent on screen |

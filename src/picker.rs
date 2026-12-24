@@ -340,19 +340,7 @@ impl Picker {
             x += label.width() as u16 + 1;
         }
 
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(dim()).title(" Find a session ");
-        frame.render_widget(block, search);
-        let field = search.inner(Margin::new(2, 1));
-        // The box is one row high, so show the part of a long search the cursor is in.
-        let (rows, (column, row)) = self.words.layout(field.width.into());
-        if let Some(row) = rows.get(row) {
-            frame.buffer_mut().set_line(field.x, field.y, &line(&row.spans), field.width);
-        }
-        if self.words.text.is_empty() {
-            frame.buffer_mut().set_stringn(field.x, field.y, "Type to search", field.width.into(), dim());
-        }
-        frame.set_cursor_position((field.x + column as u16, field.y));
-
+        draw_search(frame, search, " Find a session ", &self.words);
         self.draw_hits(frame, list.inner(Margin::new(1, 0)));
 
         let yellow = Style::new().fg(Color::Yellow);
@@ -408,11 +396,27 @@ impl Picker {
     }
 }
 
-fn line(spans: &Spans) -> Line<'_> {
+/// A box, three rows high, with the words to search for.
+pub fn draw_search(frame: &mut Frame, area: Rect, title: &str, words: &Composer) {
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(dim()).title(title);
+    frame.render_widget(block, area);
+    let field = area.inner(Margin::new(2, 1));
+    // The box is one row high, so show the part of a long search the cursor is in.
+    let (rows, (column, row)) = words.layout(field.width.into());
+    if let Some(row) = rows.get(row) {
+        frame.buffer_mut().set_line(field.x, field.y, &line(&row.spans), field.width);
+    }
+    if words.text.is_empty() {
+        frame.buffer_mut().set_stringn(field.x, field.y, "Type to search", field.width.into(), dim());
+    }
+    frame.set_cursor_position((field.x + column as u16, field.y));
+}
+
+pub fn line(spans: &Spans) -> Line<'_> {
     Line::from_iter(spans.iter().map(|(s, style)| Span::styled(s.as_str(), *style)))
 }
 
-fn age(updated: i64) -> String {
+pub fn age(updated: i64) -> String {
     match (bus::now() - updated).max(0) / 60_000 {
         0 => "just now".into(),
         m @ 1..60 => format!("{m}m ago"),
