@@ -1,6 +1,7 @@
 //! A scripted ACP agent for tests. It speaks raw JSON so it can misbehave.
 //! The first word of a prompt picks what it does. With the argument `steering`, it takes
-//! messages while it works, and their first word picks how it answers.
+//! messages while it works, and their first word picks how it answers. `models=a,b` and
+//! `modes=a,b` set what it offers; it starts in the first of each and refuses the model `broken`.
 
 use std::{
     io::{BufRead, Write, stdin, stdout},
@@ -51,7 +52,10 @@ fn start_kids() {
             "content": [{"type": "text", "text": format!("please do {name}")}]});
         update(told.clone());
         update_in(&kid(name), told);
-        update_in(&kid(name), json!({"sessionUpdate": "config_option_update", "configOptions": mode("plan")}));
+        update_in(
+            &kid(name),
+            json!({"sessionUpdate": "config_option_update", "configOptions": settings(&["plan".into(), String::new()])}),
+        );
     }
     for step in 0..2 {
         for name in ["api-fix", "tests"] {
@@ -87,16 +91,31 @@ fn call_tool(server: &Value, name: &str, arguments: Value) -> String {
     reply["result"]["content"][0]["text"].as_str().unwrap_or("no text").to_owned()
 }
 
-fn mode(current: &str) -> Value {
-    json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": current, "options": [
-        {"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"},
-        {"value": "auto", "name": "Auto"}, {"value": "bypassPermissions", "name": "Bypass"}]}])
+/// The choices given as an argument, such as `models=a,b`.
+fn offered(kind: &str) -> Vec<String> {
+    let given = std::env::args().find_map(|a| Some(a.strip_prefix(kind)?.strip_prefix("s=")?.to_owned()));
+    let given = given.or_else(|| (kind == "mode").then(|| "default,plan,auto,bypassPermissions".into()));
+    given.iter().flat_map(|g| g.split(',')).map(Into::into).collect()
+}
+
+/// The current mode and model. Like real agents, it leaves out a setting it has no choices for.
+fn settings(current: &[String; 2]) -> Value {
+    let one = |kind: &str, current: &String| {
+        let name = |v: &str| v[..1].to_uppercase() + &v[1..];
+        let choices: Vec<Value> = offered(kind).iter().map(|v| json!({"value": v, "name": name(v)})).collect();
+        (!choices.is_empty()).then(|| {
+            json!({"id": kind, "name": name(kind), "category": kind, "type": "select", "currentValue": current,
+                "options": choices})
+        })
+    };
+    [one("mode", &current[0]), one("model", &current[1])].into_iter().flatten().collect()
 }
 
 fn main() {
     // The prompt waiting for an answer or a cancel.
     let mut turn: Option<Value> = None;
     let mut server = Value::Null;
+    let mut current = ["mode", "model"].map(|kind| offered(kind).into_iter().next().unwrap_or_default());
     // Whether the client knows subagents, and whether the turn waits for them.
     let (mut kids_ok, mut waits) = (false, false);
     let end = |turn: &mut Option<Value>, reason: &str| {
@@ -116,7 +135,7 @@ fn main() {
             }
             Some("session/new") => {
                 server = m["params"]["mcpServers"][0].clone();
-                reply(json!({"sessionId": session(), "configOptions": mode("default")}));
+                reply(json!({"sessionId": session(), "configOptions": settings(&current)}));
                 update(json!({"sessionUpdate": "available_commands_update",
                     "availableCommands": [{"name": "review", "description": "Review changes"}]}));
             }
@@ -126,10 +145,17 @@ fn main() {
                     json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old question"}}),
                 );
                 say("old answer");
-                reply(json!({"configOptions": mode("default")}));
+                reply(json!({"configOptions": settings(&current)}));
             }
             Some("session/set_config_option") => {
-                reply(json!({"configOptions": mode(m["params"]["value"].as_str().unwrap_or("default"))}));
+                let value = m["params"]["value"].as_str().unwrap_or("default");
+                if value == "broken" {
+                    let error = json!({"code": -32602, "message": "that model is down"});
+                    send(json!({"jsonrpc": "2.0", "id": m["id"], "error": error}));
+                    continue;
+                }
+                current[usize::from(m["params"]["configId"] == "model")] = value.to_owned();
+                reply(json!({"configOptions": settings(&current)}));
             }
             // Stops the turn and the subagents it waits for, or only the subagent it names.
             Some("session/cancel") => {
@@ -200,8 +226,12 @@ fn main() {
                             json!({"jsonrpc": "2.0", "id": turn.take(), "result": {"stopReason": "end_turn", "usage": usage}}),
                         );
                     }
+                    "Switched" if m["params"]["prompt"][1]["text"] == "fail" => {
+                        let error = json!({"code": -32603, "message": "overloaded"});
+                        send(json!({"jsonrpc": "2.0", "id": turn.take(), "error": error}));
+                    }
                     // Shows what the prompt was made of.
-                    "blocks" => {
+                    "blocks" | "Switched" => {
                         let blocks = m["params"]["prompt"].as_array().into_iter().flatten();
                         let kinds: Vec<&str> = blocks.clone().filter_map(|b| b["type"].as_str()).collect();
                         let texts: Vec<&str> = blocks.filter_map(|b| b["text"].as_str()).collect();

@@ -7,6 +7,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::*;
 use crate::agents::{Agents, Losing, Tagged};
 
+#[path = "app/switch_tests.rs"]
+mod switch;
+
 struct Rig {
     app: App,
     sent: UnboundedReceiver<ToAgent>,

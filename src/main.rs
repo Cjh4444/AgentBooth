@@ -11,6 +11,7 @@ mod history;
 mod launch;
 mod mcp;
 mod menu;
+mod models;
 mod panel;
 mod picker;
 mod review;
@@ -36,6 +37,7 @@ use clap::Parser;
 use history::Session;
 use launch::{Launch, Prepared};
 use menu::Menu;
+use models::Model;
 use picker::Picker;
 use ratatui::crossterm::{
     event::{
@@ -406,21 +408,25 @@ fn open(ready: Prepared) -> (app::App, UnboundedReceiver<FromAgent>, JoinHandle<
 struct Opened {
     by: usize,
     replace: bool,
+    /// The model the conversation of `by` moves to.
+    to: Option<Model>,
     result: Result<Prepared>,
 }
 
-/// Do what the user asked for with `:new` or `:resume`. Checking takes a while, so the
+/// Do what the user asked for with `:new`, `:resume` or `:model`. Checking takes a while, so the
 /// result comes later.
 fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
     let by = agents.shown_id();
     let app = agents.shown();
-    let (launch, replace) = match (app.switch.take(), app.new.take()) {
+    let to = app.move_to.take();
+    let new = to.as_ref().map(|model| (model.agent.clone(), None)).or_else(|| app.new.take());
+    let (launch, replace) = match (app.switch.take(), new) {
         (Some(session), _) => (Launch::from(session), true),
         (None, Some((agent, name))) => (Launch { agent, resume: None, name, folder: app.folder().into() }, false),
         (None, None) => return,
     };
     let open = launch.resume.as_deref().and_then(|id| agents.refusal(&launch.agent, id));
-    if let Some(why) = open.or_else(|| agents.opening.then(|| "Wait for the last one to open".into())) {
+    if let Some(why) = open.or_else(|| agents.is_opening().then(|| "Wait for the last one to open".into())) {
         return agents.shown().refused(&why);
     }
     agents.opening = true;
@@ -432,7 +438,7 @@ fn open_asked(agents: &mut Agents, opened: &UnboundedSender<Opened>) {
     tokio::task::spawn_blocking(move || {
         let store = bus::default_path();
         let ready = launch.config().and_then(|config| launch.prepare_asked(config, &store?));
-        _ = opened.send(Opened { by, replace, result: ready });
+        _ = opened.send(Opened { by, replace, to, result: ready });
     });
 }
 
@@ -528,13 +534,17 @@ async fn session(
                 None => break,
             },
             Some(event) = events.recv() => stale |= agents.event(event),
-            Some(Opened { by, replace, result }) = opened.recv() => {
+            Some(Opened { by, replace, to, result }) = opened.recv() => {
                 (agents.opening, stale) = (false, true);
                 match result {
                     Ok(ready) => {
                         let (app, events, agent) = open(ready);
-                        let new = agents.add(app, events, agent);
-                        if replace { agents.replace(by, new) } else { agents.show_new(new) }
+                        if let Some(to) = to {
+                            agents.start_move(by, app, events, agent, to);
+                        } else {
+                            let new = agents.add(app, events, agent);
+                            if replace { agents.replace(by, new) } else { agents.show_new(new) }
+                        }
                     }
                     Err(e) => agents.refused(by, &format!("{e:#}")),
                 }
