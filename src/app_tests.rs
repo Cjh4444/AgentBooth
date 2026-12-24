@@ -389,6 +389,7 @@ fn mail_wakes_an_idle_agent_but_never_carries_the_message() {
     b.app.tick();
     let text = b.prompted();
     assert!(text.contains("from claude") && !text.contains("SECRET"), "{text}");
+    assert!(text.contains("answer with send_message") && text.contains("before replying"), "{text}");
     b.app.agent_event(FromAgent::Turn(Ok(StopReason::EndTurn)));
     b.app.tick();
     assert!(b.sent.try_recv().is_err(), "rings once per message");

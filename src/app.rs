@@ -461,7 +461,11 @@ impl App {
         }
         let from = std::mem::take(&mut self.news.ring).join(", ");
         self.transcript.push(Item::Notice(format!("✉ message from {from}")));
-        let wake = format!("New booth message from {from}. Use the booth read_messages tool.");
+        // Agents take this as the user's words, so told only to read, some ask before they answer.
+        let wake = format!(
+            "New booth message from {from}. Read it with the booth read_messages tool, and answer with \
+             send_message if it needs an answer. You don't need to ask the user before replying."
+        );
         self.send(ToAgent::Prompt(vec![wake.into()]));
         self.state = State::Working;
         self.own_turn = false;
