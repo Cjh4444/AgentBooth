@@ -2057,17 +2057,20 @@ fn new_and_close_are_offered_and_only_ask_the_window() {
     r.kind(":new cl");
     r.press(KeyCode::Enter);
     assert_eq!(asked(&mut r), Some(("claude".into(), None)));
+    let longest = "a".repeat(64);
+    r.run(&format!(":new gemini {longest}"));
+    assert_eq!(asked(&mut r), Some(("gemini".into(), Some(longest))));
     r.run(":new gemini  reviewer");
     assert_eq!(asked(&mut r), Some(("gemini".into(), Some("reviewer".into()))));
     r.kind(":new gemini rev");
     assert!(names(&r).is_empty(), "nothing in the way of a name");
     r.press(KeyCode::Enter);
     assert_eq!(asked(&mut r), Some(("gemini".into(), Some("rev".into()))));
-    let rules = "Couldn't do that: names are 1 to 24 lowercase letters, digits or dashes";
+    let rules = "Couldn't do that: names are 1 to 64 lowercase letters, digits or dashes";
     for (line, why) in [
         (":new mock Reviewer", rules),
         (":new mock \u{1b}]0;OWNED\u{7}", rules),
-        (":new mock a234567890123456789012345", rules),
+        (&format!(":new mock {}", "a".repeat(65)), rules),
         (":new mock reviewer too", "Use :new, an agent or a model, and at most one name"),
         (":new rm -rf /", "Use :new, an agent or a model, and at most one name"),
     ] {

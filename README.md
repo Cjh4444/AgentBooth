@@ -72,7 +72,7 @@ Type `@` and part of a name to link a project file. The agent gets a link and re
 
 ## Name and message agents
 
-Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth claude --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 24 lowercase letters, digits or dashes.
+Each agent gets a name: `claude`, `gemini`, then `claude-2` and so on. Choose one with `booth claude --name reviewer`, or rename it later with `:name reviewer`. A name is 1 to 64 lowercase letters, digits or dashes.
 
 Agents open in the same project (the same git repository, or the same folder outside one) can message each other. Ask in plain words, for example "ask reviewer to check this diff". An idle agent is woken when mail arrives, and told it may reply without asking you. booth approves its own messaging tools without asking you, except for a subagent, whose messages go out under its agent's name. Everything else the receiving agent wants to do still follows its own approvals.
 

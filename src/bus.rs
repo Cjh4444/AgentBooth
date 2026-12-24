@@ -168,9 +168,9 @@ fn open(path: &Path, wait: Duration) -> Result<Connection> {
 }
 
 pub fn valid_name(name: &str) -> Result<()> {
-    let ok = (1..=24).contains(&name.len())
+    let ok = (1..=64).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    ensure!(ok, "names are 1 to 24 lowercase letters, digits or dashes");
+    ensure!(ok, "names are 1 to 64 lowercase letters, digits or dashes");
     Ok(())
 }
 
