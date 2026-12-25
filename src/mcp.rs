@@ -38,8 +38,12 @@ const NAMES: [&str; 3] = ["list_agents", "send_message", "read_messages"];
 /// Whether a permission request is for one of booth's own tools and nothing else.
 /// `name` is the agent's internal tool name, if it gave one. Anything unfamiliar is false.
 pub fn is_own_tool(name: Option<&str>, title: &str, input: Option<&Value>) -> bool {
-    // Claude names each server's tools.
+    // Claude names each server's tools `mcp__<server>__<tool>`.
     if let Some(tool) = name.and_then(|n| n.strip_prefix("mcp__booth__")) {
+        return NAMES.contains(&tool);
+    }
+    // OpenCode and other ACP agents name MCP tools `<server>_<tool>`.
+    if let Some(tool) = name.and_then(|n| n.strip_prefix("booth_")) {
         return NAMES.contains(&tool);
     }
     // agy has one tool that calls any server. Its input must have exactly these parts.
@@ -110,11 +114,24 @@ mod tests {
         let title = "MCP Tool read_messages";
         let own = agy("booth", "read_messages");
         assert!(is_own_tool(Some("mcp__booth__send_message"), "", None));
+        assert!(is_own_tool(Some("booth_list_agents"), "", None));
+        assert!(is_own_tool(Some("booth_send_message"), "", None));
+        assert!(is_own_tool(Some("booth_read_messages"), "", None));
         assert!(is_own_tool(Some("call_mcp_tool"), title, Some(&own)));
         assert!(is_own_tool(None, title, Some(&own)));
 
         assert!(!is_own_tool(Some("mcp__booth__delete"), "", None));
         assert!(!is_own_tool(Some("mcp__booth_evil__send_message"), "", None));
+        assert!(!is_own_tool(Some("booth_delete"), "", None));
+        assert!(!is_own_tool(Some("booth_evil_send_message"), "", None));
+        // Generic script/code-mode runners must never be auto-approved.
+        assert!(!is_own_tool(
+            Some("execute"),
+            "execute",
+            Some(
+                &json!({"code": "return await tools.booth.send_message({ to: 'claude', kind: 'note', body: 'hi' });"})
+            )
+        ));
         assert!(!is_own_tool(Some("call_mcp_tool"), title, Some(&agy("other", "read_messages"))));
         assert!(!is_own_tool(Some("call_mcp_tool"), "MCP Tool run", Some(&agy("booth", "run"))));
         assert!(!is_own_tool(Some("run_command"), title, Some(&own)), "another tool with a matching input");

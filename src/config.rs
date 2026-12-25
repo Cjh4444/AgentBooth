@@ -25,6 +25,8 @@ pub struct AgentConfig {
     pub command: Vec<String>,
     /// Mode to switch to at the start, if the agent offers it.
     pub mode: Option<String>,
+    /// Mode that asks for permission before changes, used when switching a conversation to this agent.
+    pub ask_mode: Option<String>,
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -70,6 +72,7 @@ fn with_built_in(mut config: Config) -> Config {
         config.agents.entry(slug.into()).or_insert_with(|| AgentConfig {
             command: command.into_iter().map(Into::into).collect(),
             mode: Some("auto".into()),
+            ask_mode: None,
         });
     }
     config
@@ -82,6 +85,20 @@ fn find(config: Config, name: &str) -> Result<AgentConfig> {
         // `env`, which starts agents, would set a variable and run the next word instead.
         Some(a) if a.command[0].contains('=') => {
             bail!("The program for agent \"{name}\" has a = in its path, which booth can't start. Use a link to it.")
+        }
+        Some(a) if a.ask_mode.as_deref().is_some_and(|m| m.trim().is_empty()) => {
+            bail!("Agent \"{name}\" has an empty ask_mode in config.toml.")
+        }
+        Some(a)
+            if a.ask_mode.as_deref().is_some_and(|m| {
+                let lower = m.to_lowercase();
+                ["bypass", "yolo", "dontask"].iter().any(|bad| lower.contains(bad))
+            }) =>
+        {
+            bail!(
+                "ask_mode for agent \"{name}\" must be a mode that asks for permission, not \"{}\".",
+                a.ask_mode.as_deref().unwrap_or_default()
+            )
         }
         Some(a) => Ok(a.clone()),
         None => {
@@ -123,13 +140,20 @@ mod tests {
     #[test]
     fn built_in_agents_can_be_replaced_and_added_to() {
         let config = || {
-            toml::from_str("[agents.gemini]\ncommand = [\"x\"]\n[agents.qwen]\ncommand = [\"qwen\", \"--acp\"]")
-                .unwrap()
+            toml::from_str(
+                "[agents.gemini]\ncommand = [\"x\"]\n[agents.qwen]\ncommand = [\"qwen\", \"--acp\"]\nask_mode = \"build\"",
+            )
+            .unwrap()
         };
         let odd: Config = toml::from_str("[agents.odd]\ncommand = [\"/opt/a=b/agent\", \"rm\"]").unwrap();
         assert!(find(odd, "odd").err().unwrap().to_string().contains("="), "env would run rm");
         assert_eq!(find(config(), "gemini").unwrap().command, ["x"]);
+        assert_eq!(find(config(), "qwen").unwrap().ask_mode.as_deref(), Some("build"));
         assert_eq!(find(config(), "claude").unwrap().command, ["claude-agent-acp"]);
         assert!(find(config(), "nope").err().unwrap().to_string().contains("claude, gemini, qwen"));
+        for bad in ["", "  ", "yolo", "bypassPermissions", "dontAsk"] {
+            let cfg: Config = toml::from_str(&format!("[agents.x]\ncommand = [\"a\"]\nask_mode = \"{bad}\"")).unwrap();
+            assert!(find(cfg, "x").is_err(), "{bad:?}");
+        }
     }
 }

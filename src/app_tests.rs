@@ -605,7 +605,7 @@ impl Live {
         let exe = std::env::current_exe().unwrap();
         let agent = exe.parent().unwrap().parent().unwrap().join("examples").join(name);
         let command = [agent.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
-        let config = crate::config::AgentConfig { command, mode: None };
+        let config = crate::config::AgentConfig { command, mode: None, ask_mode: None };
         let agent = tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, None, rx, tx));
         Self { rig, events, agent }
     }
@@ -690,7 +690,11 @@ async fn switching_sessions_closes_one_agent_then_resumes_the_other_without_the_
     let open = |resume: Option<&str>| {
         let (agent, folder) = ("mock".into(), room.path().into());
         let launch = Launch { agent, resume: resume.map(Into::into), name: None, model: None, folder };
-        let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
+        let config = config::AgentConfig {
+            command: vec![mock.to_string_lossy().into()],
+            mode: Some("auto".into()),
+            ask_mode: None,
+        };
         let ready = launch.prepare(config, &store).unwrap();
         // Before the agent: it could inherit the pipe of the `git` this runs, and keep it open.
         let mut rig = Rig::new(80, 40);
@@ -735,7 +739,8 @@ fn keys(codes: &[KeyCode]) -> UnboundedReceiver<Event> {
 /// Start what was chosen, as a window does, with the mock as every agent's program.
 fn open_chosen(launch: Launch, store: &Path) -> Live {
     let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
-    let config = config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()) };
+    let config =
+        config::AgentConfig { command: vec![mock.to_string_lossy().into()], mode: Some("auto".into()), ask_mode: None };
     let mut rig = Rig::new(80, 40);
     let (app, events, agent) = crate::start(launch.prepare(config, store).unwrap(), None);
     rig.app = app;
@@ -2183,7 +2188,7 @@ fn a_model_can_be_named_wherever_an_agent_can() {
 fn open_on(model: &str, args: &[&str], room: &Path) -> Live {
     let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
     let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
-    let config = config::AgentConfig { command, mode: Some("auto".into()) };
+    let config = config::AgentConfig { command, mode: Some("auto".into()), ask_mode: None };
     let launch = Launch {
         agent: "mock".into(),
         resume: None,
@@ -2244,7 +2249,11 @@ async fn an_agent_that_refuses_the_model_says_so_and_keeps_its_own() {
 async fn agents_in_one_window_each_start_in_their_own_folder() {
     let room = tempfile::tempdir().unwrap();
     let folder = room.path().canonicalize().unwrap();
-    let config = config::AgentConfig { command: vec!["/bin/sh".into(), "-c".into(), "pwd > here".into()], mode: None };
+    let config = config::AgentConfig {
+        command: vec!["/bin/sh".into(), "-c".into(), "pwd > here".into()],
+        mode: None,
+        ask_mode: None,
+    };
     let (_commands, rx) = unbounded_channel();
     crate::agent::run(config, folder.clone(), None, None, None, rx, unbounded_channel().0).await;
     assert_eq!(std::fs::read_to_string(folder.join("here")).unwrap().trim(), folder.to_str().unwrap());
@@ -2681,7 +2690,8 @@ async fn exactly_the_configured_program_runs_and_dies_with_its_agent() {
     let script = "#!/bin/sh\ntrap '' TERM\necho \"$$ $1\" > ran\nwhile :; do sleep 1; done\n";
     std::fs::write(folder.join("-v agent"), script).unwrap();
     std::fs::set_permissions(folder.join("-v agent"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let config = config::AgentConfig { command: vec!["./-v agent".into(), "x=1 $(y)".into()], mode: None };
+    let config =
+        config::AgentConfig { command: vec!["./-v agent".into(), "x=1 $(y)".into()], mode: None, ask_mode: None };
     let (commands, rx) = unbounded_channel();
     let agent = tokio::spawn(crate::agent::run(config, folder.clone(), None, None, None, rx, unbounded_channel().0));
     let start = Instant::now();

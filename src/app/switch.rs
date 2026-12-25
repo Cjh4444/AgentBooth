@@ -96,16 +96,21 @@ impl Arrival {
             return Ok(Some((id, self.to.id.clone())));
         }
         let (id, choices, current) = app.setting(Category::Mode).ok_or("it doesn't say when it asks for permission")?;
-        let mode = mode_for(&choices, &app.agent, &old.agent, old.mode().as_deref())
-            .ok_or("booth can't tell which of its modes asks for permission")?;
+        let ask = app.ask_mode.as_deref().unwrap_or(ASKS);
+        let mode = mode_for(&choices, &app.agent, &old.agent, old.mode().as_deref(), ask).ok_or_else(|| match &app
+            .ask_mode
+        {
+            Some(m) => format!("it doesn't offer the ask_mode \"{}\" from config.toml", one_line(m)),
+            None => "booth can't tell which of its modes asks for permission".into(),
+        })?;
         Ok((mode != current).then_some((id, mode)))
     }
 }
 
 /// The mode among `choices` for a conversation that was in `was`: one known to allow no more, or else the one that asks.
-fn mode_for(choices: &Choices, agent: &str, before: &str, was: Option<&str>) -> Option<String> {
+fn mode_for(choices: &Choices, agent: &str, before: &str, was: Option<&str>, ask: &str) -> Option<String> {
     let known = NO_LOOSER.iter().find(|(a, mode, b, _)| (*a, Some(*mode), *b) == (before, was, agent));
-    let wanted = known.map(|(.., mode)| *mode).into_iter().chain([ASKS]);
+    let wanted = known.map(|(.., mode)| *mode).into_iter().chain([ask]);
     wanted.into_iter().find(|id| choices.iter().any(|(_, v)| v == id)).map(Into::into)
 }
 

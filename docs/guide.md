@@ -73,7 +73,7 @@ Agents open in the same project (the same git repository, or the same folder out
 
 ## Change the model
 
-`:model` lists the models of every installed agent, and `:model <model>` switches to one. A model of another agent starts that agent in place of this one, under the same name, and the whole conversation goes to it with your next prompt. Until it's ready, the agent you have carries on, and if anything goes wrong it stays. The new agent never starts in a looser permission mode than the old one had: unless booth knows a mode that allows no more, it starts in `default`, which asks. From `auto` that means pressing shift+tab if you want `auto` back. A conversation of more than about 300 KB is refused; use `:handoff` for those. Earlier sessions then list the conversation once, under the new model.
+`:model` lists the models of every installed agent, and `:model <model>` switches to one. A model of another agent starts that agent in place of this one, under the same name, and the whole conversation goes to it with your next prompt. Until it's ready, the agent you have carries on, and if anything goes wrong it stays. The new agent never starts in a looser permission mode than the old one had: unless booth knows a mode that allows no more, it starts in `default` (or the agent's `ask_mode` in [config](#config)), which asks. From `auto` that means pressing shift+tab if you want `auto` back. A conversation of more than about 300 KB is refused; use `:handoff` for those. Earlier sessions then list the conversation once, under the new model.
 
 ## Find an earlier session
 
@@ -143,7 +143,7 @@ Settings the agent offers, such as `:mode` and `:model`, show up in the list whe
 
 ## Config
 
-Optional, at `~/.config/booth/config.toml`. `command` is the program and its arguments, run directly without a shell. `mode` is the mode to switch to at the start. An entry named `claude` or `gemini` replaces the built-in one completely, so set `mode` again if you want it.
+Optional, at `~/.config/booth/config.toml`. `command` is the program and its arguments, run directly without a shell. `mode` is the mode to switch to at the start. `ask_mode` is the mode that asks for permission before changes, used when `:model` moves a conversation to this agent (defaults to `default`; set this for agents whose asking mode has another name, such as OpenCode's `build` when configured to ask). An entry named `claude` or `gemini` replaces the built-in one completely, so set `mode` again if you want it.
 
 ```toml
 [agents.gemini]

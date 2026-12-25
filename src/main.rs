@@ -461,6 +461,7 @@ fn start(
     });
     let Launch { agent, resume, model, folder: cwd, .. } = launch;
     let mut app = app::App::new(agent, cwd.clone(), config.mode.clone(), command_tx, Box::new(app::pbcopy));
+    app.ask_mode = config.ask_mode.clone();
     app.quota = status::Quota::for_agent(&config.command, &cwd);
     app.context = context.filter(|_| resume.is_none());
     app.resumed = resume.clone();
