@@ -71,7 +71,7 @@ Commands with `:` are booth's, and those with `/` belong to the agent. The [guid
 - **Agents can influence each other.** One that was misled by a web page or a file can pass that on in a message. Messages are marked as requests from another agent, not from you, but that is advice to a model and not a guarantee. booth approves its own messaging tools without asking.
 - **Conversations are copied in plain text.** The search index and the messages between agents are in `~/.local/share/booth`, readable only by your user, and hold any secrets that were in them.
 
-Please report a security problem privately, with "Report a vulnerability" on the repo's Security tab, and not in a public issue.
+Please report a security problem privately, with "Report a vulnerability" on the repo's Security tab, and not in a public issue. While I am a security student and tried to keep security in mind throughout this project, I make no guarantees about the harness's security.
 
 ## Contributing
 
