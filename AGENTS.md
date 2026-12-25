@@ -14,8 +14,8 @@ A native Rust TUI that runs any ACP agent, showing one agent per terminal window
 - Expected load: about 6 windows, 20-30 agents running in all (one window must cope with all of them), and a few hundred past conversations. No fixed cap on agents per window.
 
 ## Workflow
-`just check`, `just test` and `just clippy` must pass before a commit. Always run tests in the worktree/branch before merging to `main`. `just install` updates the copy in daily use.
+`just check`, `just test` and `just clippy` must pass before a commit. Work on `dev`, or on a branch from it that merges back into `dev`. `main` is what people install: it only gets merges from `dev`, after those checks and `just smoke` pass there. `just install` updates the copy in daily use.
 
 What comes next is in `ROADMAP.md`. Update it when something ships.
 
-When a security risk comes up, log it in `~/llm-wiki/wiki/projects/booth/booth-security-notes.md`, following the wiki's `AGENTS.md`.
+When a security risk comes up, log it in `~/llm-wiki/wiki/projects/booth/booth-security-notes.md`, following the wiki's `AGENTS.md`. Skip this on machines without that folder.
