@@ -593,6 +593,9 @@ impl Live {
         Self::with(resume, &[])
     }
     fn with(resume: Option<&str>, args: &[&str]) -> Self {
+        Self::example("mock_agent", resume, args)
+    }
+    fn example(name: &str, resume: Option<&str>, args: &[&str]) -> Self {
         let mut rig = Rig::new(60, 40);
         let (commands, rx) = unbounded_channel();
         let (tx, events) = unbounded_channel();
@@ -600,8 +603,8 @@ impl Live {
         rig.app = App::new("mock".into(), "/".into(), Some("auto".into()), commands, clipboard);
         // Cargo puts examples next to the folder holding the test binary.
         let exe = std::env::current_exe().unwrap();
-        let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
-        let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
+        let agent = exe.parent().unwrap().parent().unwrap().join("examples").join(name);
+        let command = [agent.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
         let config = crate::config::AgentConfig { command, mode: None };
         let agent = tokio::spawn(crate::agent::run(config, "/".into(), resume.map(Into::into), None, None, rx, tx));
         Self { rig, events, agent }
@@ -628,6 +631,55 @@ impl Live {
         self.rig.kind(text);
         self.rig.press(KeyCode::Enter);
     }
+}
+
+/// Every step the guide of `booth tour` asks for, up to those that need two agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tour_goes_on_when_the_user_does_what_the_guide_says() {
+    let mut l = Live::example("guide", None, &[]);
+    l.see("1 of 5").await;
+
+    l.prompt("fix the failing test");
+    l.see("Run the tests").await;
+    settle();
+    l.rig.press(KeyCode::Char('1'));
+    l.see("2 of 5").await;
+    l.see("ready").await;
+
+    l.prompt("plan a coupon feature");
+    l.see("Review your plan").await;
+    settle();
+    (0..3).for_each(|_| l.rig.press(KeyCode::Down));
+    l.rig.press(KeyCode::Char('c'));
+    l.rig.kind("in which order?");
+    l.rig.press(KeyCode::Enter);
+    l.rig.press(KeyCode::Char('s'));
+    l.see("Step 2 changed").await;
+    settle();
+    l.rig.press(KeyCode::Char('a'));
+    l.rig.press(KeyCode::Char('a'));
+    settle();
+    l.rig.press(KeyCode::Char('1'));
+    l.see("3 of 5").await;
+    l.see("ready").await;
+
+    l.prompt("use subagents to check the code");
+    l.see("tests ● working").await;
+    l.see("4 of 5").await;
+    l.see("ready").await;
+
+    l.prompt("next");
+    l.see("5 of 5").await;
+    l.see("ready").await;
+    // Without a reviewer, the tour goes back a step.
+    l.prompt("ask reviewer to check the fix");
+    l.see("no agent called reviewer yet").await;
+    l.see("ready").await;
+
+    l.prompt("fix it");
+    l.see("working").await;
+    l.rig.press(KeyCode::Esc);
+    l.see("Stopped.").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

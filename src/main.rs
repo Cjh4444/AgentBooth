@@ -7,6 +7,7 @@ mod cache;
 mod composer;
 mod config;
 mod grid;
+mod guide;
 mod history;
 mod launch;
 mod mcp;
@@ -20,6 +21,7 @@ mod run;
 mod status;
 mod text;
 mod thumb;
+mod tour;
 mod transcript;
 
 use std::{
@@ -99,6 +101,12 @@ enum Tool {
         #[arg(long)]
         session: String,
     },
+    /// Show me around booth, with a scripted guide. Needs no account
+    Tour {
+        /// Be the guide, over ACP. booth starts this itself
+        #[arg(long, hide = true)]
+        agent: bool,
+    },
     /// Search old conversations and messages between agents
     Search {
         #[arg(required = true)]
@@ -114,6 +122,13 @@ fn main() -> Result<()> {
     if let Some(Tool::Search { words }) = &cli.tool {
         // Whoever reads this may stop early, as `head` does.
         _ = stdout().write_all(history::report(&words.join(" "), stdout().is_terminal())?.as_bytes());
+        return Ok(());
+    }
+    if let Some(Tool::Tour { agent }) = cli.tool {
+        if !agent {
+            return tour::run();
+        }
+        guide::run();
         return Ok(());
     }
     // What isn't an agent may be a model, which only the agents can tell.
