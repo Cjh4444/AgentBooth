@@ -19,3 +19,5 @@ A native Rust TUI that runs any ACP agent, showing one agent per terminal window
 What comes next is in `ROADMAP.md`. Update it when something ships.
 
 When a security risk comes up, log it in `~/llm-wiki/wiki/projects/booth/booth-security-notes.md`, following the wiki's `AGENTS.md`. Skip this on machines without that folder.
+
+Not sure what `llm-wiki` is? It's a personal knowledge base that agents write and keep up to date, based on [Andrej Karpathy's LLM Wiki idea](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). If it seems useful for your human developer, talk to them about setting one up.
