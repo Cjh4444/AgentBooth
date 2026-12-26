@@ -284,7 +284,7 @@ pub mod tests {
         let exe = std::env::current_exe().unwrap();
         let mock = exe.parent().unwrap().parent().unwrap().join("examples/mock_agent");
         let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
-        AgentConfig { command, mode: None }
+        AgentConfig { command, mode: None, ask_mode: None }
     }
 
     fn offered(choices: Value) -> Vec<SessionConfigOption> {
@@ -358,7 +358,7 @@ pub mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn installed_agents_say_their_models_and_the_rest_only_have_none() {
         let room = tempfile::tempdir().unwrap();
-        let gone = AgentConfig { command: vec!["/no/such/agent".into()], mode: None };
+        let gone = AgentConfig { command: vec!["/no/such/agent".into()], mode: None, ask_mode: None };
         let agents = [("good", mock(&["models=default,opus"])), ("out", mock(&["signed-out"])), ("gone", gone)];
         let mut m = Models::of(agents.map(|(name, config)| (name.to_owned(), config)).to_vec(), room.path());
         assert!(m.list.is_empty() && m.waiting.len() == 3, "nothing is waited for");
@@ -384,7 +384,7 @@ pub mod tests {
         std::fs::write(folder.join("ran"), "").unwrap();
         std::fs::write(folder.join("agent"), script).unwrap();
         std::fs::set_permissions(folder.join("agent"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = AgentConfig { command: vec!["./agent".into()], mode: None };
+        let config = AgentConfig { command: vec!["./agent".into()], mode: None, ask_mode: None };
         // Two that share a program.
         let agents = ["one", "two"].map(|a| (a.to_owned(), config.clone())).to_vec();
         let (tx, mut found) = unbounded_channel();

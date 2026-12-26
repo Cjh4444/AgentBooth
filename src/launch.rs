@@ -352,7 +352,7 @@ mod tests {
         let room = tempfile::tempdir().unwrap();
         let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
         let open = |name| {
-            let config = AgentConfig { command: vec!["x".into()], mode: None };
+            let config = AgentConfig { command: vec!["x".into()], mode: None, ask_mode: None };
             launch("mock", None, name, folder).prepare_asked(config, &store)
         };
         let first = open(Some("reviewer")).unwrap().2.unwrap();
@@ -371,7 +371,7 @@ mod tests {
     fn an_open_session_is_refused_and_a_replaced_agent_hands_over_its_name() {
         let room = tempfile::tempdir().unwrap();
         let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
-        let config = || AgentConfig { command: vec!["x".into()], mode: None };
+        let config = || AgentConfig { command: vec!["x".into()], mode: None, ask_mode: None };
         let open = |resume| launch("mock", resume, None, folder).prepare(config(), &store);
         let first = open(None).unwrap().2.unwrap();
         first.ready("s1").unwrap();
@@ -399,7 +399,7 @@ mod tests {
         let room = tempfile::tempdir().unwrap();
         let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
         let open = || {
-            let config = AgentConfig { command: vec!["x".into()], mode: None };
+            let config = AgentConfig { command: vec!["x".into()], mode: None, ask_mode: None };
             launch("mock", Some("held"), None, folder).prepare(config, &store)
         };
         open().unwrap().2.unwrap();
@@ -423,7 +423,7 @@ mod tests {
     fn a_session_open_in_another_window_is_refused_once_it_had_time_to_close() {
         let room = tempfile::tempdir().unwrap();
         let (store, folder) = (room.path().join("booth.db"), room.path().to_str().unwrap());
-        let config = || AgentConfig { command: vec!["x".into()], mode: None };
+        let config = || AgentConfig { command: vec!["x".into()], mode: None, ask_mode: None };
         let list = || ["free", "held"].map(|id| (launch("mock", Some(id), None, folder), config())).to_vec();
         let other = launch("mock", Some("held"), None, folder).prepare(config(), &store).unwrap().2.unwrap();
         let start = Instant::now();

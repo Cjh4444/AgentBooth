@@ -22,6 +22,7 @@ use agent_client_protocol::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
+    agy,
     app::choices,
     attach::Found,
     config::AgentConfig,
@@ -172,6 +173,8 @@ async fn connect(
         None => AcpAgentConfig::new(&config.command[0]).args(&config.command[1..]),
     };
     let agent = AcpAgent::new(program);
+    // Where agy keeps what it doesn't say about its subagents.
+    let home = agy::is_acp(&config.command).then(|| crate::config::home().ok()).flatten();
     let (updates, permissions, questions) = (events.clone(), events.clone(), events.clone());
     Client
         .v1()
@@ -258,6 +261,11 @@ async fn connect(
                 }
             };
             _ = events.send(FromAgent::Ready { session: session.to_string(), options: options.unwrap_or_default() });
+            // Ends with the connection.
+            let mut watching = tokio::task::JoinSet::new();
+            if let Some(home) = home {
+                watching.spawn(agy::follow(home, session.to_string(), events.clone()));
+            }
             let mut context = None;
             while let Some(command) = commands.recv().await {
                 match command {

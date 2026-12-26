@@ -40,7 +40,7 @@ ctrl+t opens a grid of the agents in this window, and so does ← with the curso
 | delete, then enter | stop the agent; the card says what would be lost |
 | esc, or ← in the left column | go back |
 
-Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. If its turn is over and only subagents are still working, esc stops those, also after a second press. This needs an agent that reports its subagents, as Claude does.
+Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. If its turn is over and only subagents are still working, esc stops those, also after a second press. This needs an agent that reports its subagents, as Claude does. Gemini's `agy` doesn't, so booth reads them from the files `agy` keeps of its conversations; they can't be stopped one by one.
 
 After switching agents, enter, esc and ctrl+c are ignored for half a second, so a key meant for one agent can't act on another.
 
@@ -73,7 +73,7 @@ Agents open in the same project (the same git repository, or the same folder out
 
 ## Change the model
 
-`:model` lists the models of every installed agent, and `:model <model>` switches to one. A model of another agent starts that agent in place of this one, under the same name, and the whole conversation goes to it with your next prompt. Until it's ready, the agent you have carries on, and if anything goes wrong it stays. The new agent never starts in a looser permission mode than the old one had: unless booth knows a mode that allows no more, it starts in `default`, which asks. From `auto` that means pressing shift+tab if you want `auto` back. A conversation of more than about 300 KB is refused; use `:handoff` for those. Earlier sessions then list the conversation once, under the new model.
+`:model` lists the models of every installed agent, and `:model <model>` switches to one. A model of another agent starts that agent in place of this one, under the same name, and the whole conversation goes to it with your next prompt. Until it's ready, the agent you have carries on, and if anything goes wrong it stays. The new agent never starts in a looser permission mode than the old one had: unless booth knows a mode that allows no more, it starts in `default` (or the agent's `ask_mode` in [config](#config)), which asks. From `auto` that means pressing shift+tab if you want `auto` back. A conversation of more than about 300 KB is refused; use `:handoff` for those. Earlier sessions then list the conversation once, under the new model.
 
 ## Find an earlier session
 
@@ -143,7 +143,7 @@ Settings the agent offers, such as `:mode` and `:model`, show up in the list whe
 
 ## Config
 
-Optional, at `~/.config/booth/config.toml`. `command` is the program and its arguments, run directly without a shell. `mode` is the mode to switch to at the start. An entry named `claude` or `gemini` replaces the built-in one completely, so set `mode` again if you want it.
+Optional, at `~/.config/booth/config.toml`. `command` is the program and its arguments, run directly without a shell. `mode` is the mode to switch to at the start. `ask_mode` is the mode that asks for permission before changes, used when `:model` moves a conversation to this agent (defaults to `default`; set this for agents whose asking mode has another name, such as OpenCode's `build` when configured to ask). An entry named `claude` or `gemini` replaces the built-in one completely, so set `mode` again if you want it.
 
 ```toml
 [agents.gemini]

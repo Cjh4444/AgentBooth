@@ -26,10 +26,16 @@ struct Window {
     events: UnboundedReceiver<Tagged>,
 }
 
-fn open(room: &tempfile::TempDir, agent: &str, args: &[&str], name: Option<&str>) -> crate::launch::Prepared {
+fn open(
+    room: &tempfile::TempDir,
+    agent: &str,
+    args: &[&str],
+    name: Option<&str>,
+    ask_mode: Option<&str>,
+) -> crate::launch::Prepared {
     let mock = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/mock_agent");
     let command = [mock.to_str().unwrap()].iter().chain(args).map(|a| a.to_string()).collect();
-    let config = config::AgentConfig { command, mode: Some("auto".into()) };
+    let config = config::AgentConfig { command, mode: Some("auto".into()), ask_mode: ask_mode.map(Into::into) };
     let (name, folder) = (name.map(Into::into), room.path().into());
     let resume = None;
     Launch { agent: agent.into(), resume, name, model: None, folder }
@@ -42,7 +48,7 @@ const CLAUDE: [&str; 1] = ["models=opus,haiku"];
 impl Window {
     async fn new() -> Self {
         let room = tempfile::tempdir().unwrap();
-        let (app, events, task) = crate::start(open(&room, "claude", &CLAUDE, Some("critic")), None);
+        let (app, events, task) = crate::start(open(&room, "claude", &CLAUDE, Some("critic"), None), None);
         let (agents, events) = Agents::new(app, events, task);
         let mut w = Self { room, agents, events };
         w.agents.shown().models = vec![model("claude", "opus"), model("gemini", "flash"), model("gemini", "broken")];
@@ -70,8 +76,12 @@ impl Window {
     }
     /// Do what the main loop does when the user has asked for another model.
     fn start(&mut self, args: &[&str]) {
+        self.start_asking(args, None);
+    }
+    fn start_asking(&mut self, args: &[&str], ask_mode: Option<&str>) {
         let to = self.agents.shown().move_to.take().expect("it was refused");
-        let (app, events, task) = crate::start(open(&self.room, &to.agent, args, None), Some("the notes".into()));
+        let (app, events, task) =
+            crate::start(open(&self.room, &to.agent, args, None, ask_mode), Some("the notes".into()));
         let by = self.agents.shown_id();
         self.agents.start_move(by, app, events, task, to);
     }
@@ -356,6 +366,37 @@ fn permissions_never_get_looser() {
         let new = moved(&mut old, to, "auto");
         assert_eq!(new.app.mode().as_deref(), Some(now), "{was} of {from} in {to}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_a_configured_ask_mode_can_take_over_a_conversation() {
+    let mut w = Window::new().await;
+    w.agents.shown().models.push(model("local", "nemochonk"));
+    w.run("hello");
+    w.see("[ Copy ]").await;
+    w.see("ready").await;
+    let old = w.session();
+
+    // Without ask_mode, an agent with only `build` and `plan` is refused.
+    w.run(":model nemochonk");
+    w.start_asking(&["models=nemochonk", "modes=build,plan"], None);
+    w.see("which of its modes asks for permission").await;
+    assert_eq!(w.session(), old);
+
+    // An ask_mode the agent doesn't offer is also refused.
+    w.run(":model nemochonk");
+    w.start_asking(&["models=nemochonk", "modes=build,plan"], Some("missing"));
+    w.see("ask_mode \"missing\"").await;
+    assert_eq!(w.session(), old);
+
+    // With ask_mode = "build", the switch succeeds and puts the new agent into `build`.
+    w.run(":model nemochonk");
+    w.start_asking(&["models=nemochonk", "modes=plan,build"], Some("build"));
+    let screen = w.see("Switched from Opus to NEMOCHONK").await;
+    assert!(screen.contains("permission mode is build now"), "{screen}");
+    let app = w.agents.shown();
+    assert_eq!((app.agent.as_str(), app.mode().as_deref()), ("local", Some("build")));
+    w.agents.close().await;
 }
 
 #[test]

@@ -97,6 +97,8 @@ pub struct App {
     cwd: PathBuf,
     branch: String,
     wanted_mode: Option<String>,
+    /// Mode that asks for permission before changes, from config.toml.
+    pub ask_mode: Option<String>,
     commands: UnboundedSender<ToAgent>,
     clipboard: Rc<CopyText>,
     /// The date and time messages and actions are stamped with. Tests fix it.
@@ -261,6 +263,7 @@ impl App {
             cwd,
             branch: String::new(),
             wanted_mode,
+            ask_mode: None,
             commands,
             clipboard: clipboard.into(),
             clock: crate::status::local_now,
