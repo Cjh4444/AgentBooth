@@ -281,7 +281,7 @@ fn typed(text: &str) -> Option<String> {
 }
 
 /// A tool call in a few words: its name and what it was for, never its whole input.
-fn tool_title(name: &Value, input: &Value) -> String {
+pub fn tool_title(name: &Value, input: &Value) -> String {
     const PARTS: [&str; 12] = [
         "description",
         "toolSummary",

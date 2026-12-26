@@ -4535,3 +4535,123 @@ impl Rig {
         assert!(matches!(self.sent.try_recv(), Ok(ToAgent::Prompt(_))));
     }
 }
+
+// ---- Subagents of agy, which only its files tell of ----
+
+/// A home folder with agy's files in it.
+struct AgyHome(tempfile::TempDir);
+
+impl AgyHome {
+    fn new() -> Self {
+        let home = Self(tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(home.0.path().join(".gemini/antigravity-cli")).unwrap();
+        home.db()
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, agent_name text NOT NULL,
+                     parent_conversation_id text NOT NULL, status text NOT NULL, last_modified_time datetime NOT NULL,
+                     not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false)",
+            )
+            .unwrap();
+        home
+    }
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.0.path().join(".gemini/antigravity-cli/conversation_summaries.db")).unwrap()
+    }
+    fn is(&self, id: &str, parent: &str, status: &str, changed: &str) {
+        let status = format!("CASCADE_RUN_STATUS_{status}");
+        let row = [id, "research", parent, &status, changed];
+        self.db()
+            .execute("INSERT OR REPLACE INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)", row)
+            .unwrap();
+    }
+    fn write(&self, id: &str, text: &str) {
+        use std::io::Write;
+        let folder = self.0.path().join(".gemini/antigravity-cli/brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("transcript_full.jsonl");
+        let mut file = std::fs::File::options().create(true).append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+    fn line(&self, id: &str, line: Value) {
+        self.write(id, &format!("{line}\n"));
+    }
+    /// The agent starts a subagent, as its own transcript has it.
+    fn launch(&self, step: u64, id: &str, role: &str) {
+        let args = json!({"Role": role, "TypeName": "research", "Prompt": "look"});
+        let calls = json!([{"name": "read_file", "args": {}}, {"name": "invoke_subagent", "args": args}]);
+        self.line("s1", json!({"step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls}));
+        let made = json!({"conversationId": id});
+        let text =
+            format!("Created At: x\nCompleted At: y\nCreated the following subagent:\n{made}\nThe subagent will");
+        self.line("s1", json!({"step_index": step + 2, "type": "GENERIC", "status": "DONE", "content": text}));
+    }
+    fn follow(&self) -> (Live, UnboundedSender<FromAgent>) {
+        let (tx, events) = unbounded_channel();
+        let agent = tokio::spawn(crate::agy::follow(self.0.path().into(), "s1".into(), tx.clone()));
+        (Live { rig: Rig::new(100, 40), events, agent }, tx)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subagents_of_agy_show_from_its_own_files() {
+    let home = AgyHome::new();
+    home.is("old", "s1", "IDLE", "1");
+    home.is("stuck", "s1", "RUNNING", "1");
+    home.is("other", "s2", "RUNNING", "1");
+    home.launch(1, "old", "Old one");
+    let (mut l, _events) = home.follow();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    home.launch(7, "kid", "Evil\u{1b}]0;OWNED\u{7} auditor");
+    home.is("../../kid", "s1", "RUNNING", "2");
+    home.is("kid", "s1", "RUNNING", "2");
+    let told = "The following is\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=s1 priority=HIGH content=audit the\ntests\n</SYSTEM_MESSAGE>";
+    home.line("kid", json!({"step_index": 0, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": told}));
+    let calls = json!([{"name": "run_command", "args": {"CommandLine": "just test"}}]);
+    home.line("kid", json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls}));
+    let screen = l.see("Evil auditor ● working").await;
+    for bad in ["Old one", "2 subagents", "OWNED", "just test"] {
+        assert!(!screen.contains(bad), "{bad}: {screen}");
+    }
+
+    let result = json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Created At: x\nall pass"});
+    home.line("kid", result);
+    let args = json!({"Recipient": "s1", "Message": "the tests are fine\u{1b}[2J"});
+    let calls = json!([{"name": "send_message", "args": args}]);
+    let report =
+        json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls}).to_string();
+    // A line that is still being written waits for its end.
+    let (start, end) = report.split_at(40);
+    home.write("kid", start);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    home.write("kid", &format!("{end}\n"));
+    home.line("kid", json!({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "I sent it."}));
+    home.is("kid", "s1", "IDLE", "3");
+    let screen = l.see("Evil auditor ✓ done").await;
+    assert!(screen.contains("◂ Result from Evil auditor") && screen.contains("the tests are fine"), "{screen}");
+    assert!(!screen.contains("I sent it."), "its report is its result:\n{screen}");
+    let child = draw(&mut l.rig.app.children[0]);
+    for part in ["Told to do", "audit the", "just test", "Reported back", "I sent it."] {
+        assert!(child.contains(part), "{part}: {child}");
+    }
+
+    // One it starts itself belongs to it, and an old one counts once it works again.
+    home.is("deep", "kid", "RUNNING", "4");
+    home.is("old", "s1", "RUNNING", "4");
+    l.see("2 subagents working").await;
+    assert_eq!((l.rig.app.children.len(), l.rig.app.running()), (3, 2));
+    assert!(draw(&mut l.rig.app.children[0]).contains("▸ 1 subagent · research ● working"));
+    l.agent.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_problem_with_agys_files_is_told_once() {
+    let home = AgyHome::new();
+    home.db().execute_batch("DROP TABLE conversation_summaries").unwrap();
+    let (mut l, _events) = home.follow();
+    l.see("Some subagents may not show").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(l.events.try_recv().is_err());
+    l.agent.abort();
+}

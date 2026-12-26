@@ -40,7 +40,7 @@ ctrl+t opens a grid of the agents in this window, and so does ← with the curso
 | delete, then enter | stop the agent; the card says what would be lost |
 | esc, or ← in the left column | go back |
 
-Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. If its turn is over and only subagents are still working, esc stops those, also after a second press. This needs an agent that reports its subagents, as Claude does.
+Subagents have their own conversations. The main one shows a single line for them, which you can click to open them in the grid. You can answer a subagent's approvals and stop it with esc, but not send it prompts. Stopping the main agent can stop its subagents too, so booth asks for a second esc. If its turn is over and only subagents are still working, esc stops those, also after a second press. This needs an agent that reports its subagents, as Claude does. Gemini's `agy` doesn't, so booth reads them from the files `agy` keeps of its conversations; they can't be stopped one by one.
 
 After switching agents, enter, esc and ctrl+c are ignored for half a second, so a key meant for one agent can't act on another.
 

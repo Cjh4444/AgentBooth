@@ -403,11 +403,7 @@ fn parse_agy_usage(bytes: &[u8]) -> Option<Vec<QuotaGroup>> {
 
 /// If `command` runs `agy acp` (or `antigravity acp`), returns the program and args to query quota.
 fn agy_usage_command(command: &[String], cwd: &Path) -> Option<(PathBuf, Vec<String>)> {
-    let program = command.first()?;
-    let name = Path::new(program).file_name()?.to_str()?;
-    if !matches!(name, "agy" | "antigravity") || !command[1..].iter().any(|a| a == "acp") {
-        return None;
-    }
+    let program = command.first().filter(|_| crate::agy::is_acp(command))?;
     let resolved = if program.contains('/') { cwd.join(program) } else { PathBuf::from(program) };
     Some((resolved, vec!["usage".into(), "--json".into()]))
 }
